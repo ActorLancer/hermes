@@ -1,0 +1,186 @@
+name: data-trading-platform-dev
+
+services:
+    postgres:
+        image: postgres:16-alpine
+        container_name: dtp-postgres
+        restart: unless-stopped
+        environment:
+            POSTGRES_DB: ${POSTGRES_DB:-data_trading}
+            POSTGRES_USER: ${POSTGRES_USER:-postgres}
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+            TZ: ${TZ:-Asia/Tokyo}
+        ports:
+            - "${POSTGRES_HOST_PORT:-15432}:5432"
+        volumes:
+            - postgres_data:/var/lib/postgresql/data
+            - ./infra/docker/postgres/init:/docker-entrypoint-initdb.d:ro
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-data_trading}",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        networks:
+            - dtp-net
+
+    redis:
+        image: redis:7-alpine
+        container_name: dtp-redis
+        restart: unless-stopped
+        command:
+            - redis-server
+            - --appendonly
+            - "yes"
+            - --requirepass
+            - "${REDIS_PASSWORD:-redis}"
+        ports:
+            - "${REDIS_HOST_PORT:-16379}:6379"
+        volumes:
+            - redis_data:/data
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "redis-cli -a ${REDIS_PASSWORD:-redis} ping | grep PONG",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        networks:
+            - dtp-net
+
+    nats:
+        image: nats:2.10-alpine
+        container_name: dtp-nats
+        restart: unless-stopped
+        command:
+            - "-js"
+            - "-sd"
+            - "/data"
+            - "-m"
+            - "8222"
+        ports:
+            - "${NATS_HOST_PORT:-14222}:4222"
+            - "${NATS_MONITOR_HOST_PORT:-18222}:8222"
+        volumes:
+            - nats_data:/data
+        healthcheck:
+            test:
+                [
+                    "CMD",
+                    "wget",
+                    "--spider",
+                    "-q",
+                    "http://localhost:8222/healthz",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        networks:
+            - dtp-net
+
+    minio:
+        image: minio/minio:latest
+        container_name: dtp-minio
+        restart: unless-stopped
+        command: server /data --console-address ":9001"
+        environment:
+            MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+            MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+            TZ: ${TZ:-Asia/Tokyo}
+        ports:
+            - "${MINIO_API_HOST_PORT:-19000}:9000"
+            - "${MINIO_CONSOLE_HOST_PORT:-19001}:9001"
+        volumes:
+            - minio_data:/data
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "curl -fsS http://127.0.0.1:9000/minio/health/live > /dev/null",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        networks:
+            - dtp-net
+
+    minio-init:
+        image: minio/mc:latest
+        container_name: dtp-minio-init
+        depends_on:
+            minio:
+                condition: service_started
+        entrypoint: >
+            /bin/sh -c "
+            until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin}; do
+              echo 'Waiting for MinIO...';
+              sleep 2;
+            done;
+            mc mb -p local/${S3_BUCKET_DATA_ASSETS:-data-assets} || true;
+            mc mb -p local/${S3_BUCKET_SAMPLES:-data-samples} || true;
+            mc mb -p local/${S3_BUCKET_QUALITY_REPORTS:-quality-reports} || true;
+            mc mb -p local/${S3_BUCKET_EXPORTS:-exports} || true;
+            mc anonymous set none local/${S3_BUCKET_DATA_ASSETS:-data-assets} || true;
+            mc anonymous set none local/${S3_BUCKET_SAMPLES:-data-samples} || true;
+            mc anonymous set none local/${S3_BUCKET_QUALITY_REPORTS:-quality-reports} || true;
+            mc anonymous set none local/${S3_BUCKET_EXPORTS:-exports} || true;
+            echo 'MinIO buckets initialized.';
+            "
+        networks:
+            - dtp-net
+        restart: "no"
+
+    mailpit:
+        image: axllent/mailpit:latest
+        container_name: dtp-mailpit
+        restart: unless-stopped
+        ports:
+            - "${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
+            - "${MAILPIT_WEB_HOST_PORT:-8025}:8025"
+        networks:
+            - dtp-net
+
+    anvil:
+        image: ghcr.io/foundry-rs/foundry:latest
+        container_name: dtp-anvil
+        restart: unless-stopped
+        entrypoint: []
+        command: >
+            anvil --host 0.0.0.0 --port 8545 --chain-id ${ANVIL_CHAIN_ID:-31337}
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "cast chain-id --rpc-url http://127.0.0.1:8545 | grep -q '^31337$'",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        ports:
+            - "${ANVIL_HOST_PORT:-8545}:8545"
+        volumes:
+            - anvil_data:/data
+        networks:
+            - dtp-net
+
+networks:
+    dtp-net:
+        name: dtp-net
+        driver: bridge
+
+volumes:
+    postgres_data:
+        name: dtp-postgres-data
+    redis_data:
+        name: dtp-redis-data
+    nats_data:
+        name: dtp-nats-data
+    minio_data:
+        name: dtp-minio-data
+    anvil_data:
+        name: dtp-anvil-data
