@@ -1,0 +1,12 @@
+[package]
+name = "infra-config"
+version = "0.1.0"
+edition = "2024"
+description = "Configuration and secrets loader"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

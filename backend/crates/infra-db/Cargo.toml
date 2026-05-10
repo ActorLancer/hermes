@@ -1,0 +1,36 @@
+[package]
+name = "infra-db"
+version.workspace = true
+edition.workspace = true
+description = "Database adapter implementations"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Domain crates
+domain-kernel = { path = "../domain-kernel" }
+domain-identity = { path = "../domain-identity" }
+domain-assets = { path = "../domain-assets" }
+domain-marketplace = { path = "../domain-marketplace" }
+domain-orders = { path = "../domain-orders" }
+domain-licenses = { path = "../domain-licenses" }
+domain-access = { path = "../domain-access" }
+domain-audit = { path = "../domain-audit" }
+domain-notifications = { path = "../domain-notifications" }
+
+# Ports
+ports = { path = "../ports" }
+
+# ORM / SQL (use workspace versions)
+sea-orm = { workspace = true }
+sqlx = { workspace = true }
+
+# Common utilities from workspace
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "infra-nats"
+version = "0.1.0"
+edition = "2024"
+description = "NATS JetStream client adapter"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

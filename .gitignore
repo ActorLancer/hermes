@@ -1,0 +1,14 @@
+/target
+/Cargo.lock
+target
+Cargo.lock
+
+node_modules/
+.next
+/dist
+/build
+
+.env
+
+/.idea
+/.vscode

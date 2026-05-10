@@ -1,0 +1,12 @@
+[package]
+name = "infra-redis"
+version = "0.1.0"
+edition = "2024"
+description = "Redis adapter for caching, rate-limiting, locks"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

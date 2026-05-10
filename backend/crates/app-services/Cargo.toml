@@ -1,0 +1,12 @@
+[package]
+name = "app-services"
+version = "0.1.0"
+edition = "2024"
+description = "Application service layer (use-case implementations)"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

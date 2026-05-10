@@ -1,0 +1,12 @@
+[package]
+name = "infra-chain-evm"
+version = "0.1.0"
+edition = "2024"
+description = "EVM chain provider and contract bindings"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

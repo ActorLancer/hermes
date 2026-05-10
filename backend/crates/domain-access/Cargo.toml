@@ -1,0 +1,12 @@
+[package]
+name = "domain-access"
+version = "0.1.0"
+edition = "2024"
+description = "Library crate for domain-access"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

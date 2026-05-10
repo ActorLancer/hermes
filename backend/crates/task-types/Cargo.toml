@@ -1,0 +1,12 @@
+[package]
+name = "task-types"
+version = "0.1.0"
+edition = "2024"
+description = "Shared task types used by workers and outbox"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

@@ -1,0 +1,13 @@
+[package]
+name = "worker-chain"
+version = "0.1.0"
+edition = "2024"
+description = "Worker that builds and submits chain transactions"
+publish = false
+
+[[bin]]
+name = "worker-chain"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

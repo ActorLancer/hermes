@@ -1,0 +1,12 @@
+[package]
+name = "infra-email"
+version = "0.1.0"
+edition = "2024"
+description = "Email sending and template rendering adapter"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

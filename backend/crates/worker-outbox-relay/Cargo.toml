@@ -1,0 +1,13 @@
+[package]
+name = "worker-outbox-relay"
+version = "0.1.0"
+edition = "2024"
+description = "Worker that relays outbox messages to message bus"
+publish = false
+
+[[bin]]
+name = "worker-outbox-relay"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace dependencies are inherited

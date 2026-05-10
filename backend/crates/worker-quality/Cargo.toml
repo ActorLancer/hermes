@@ -1,0 +1,13 @@
+[package]
+name = "worker-quality"
+version = "0.1.0"
+edition = "2024"
+description = "Worker that inspects uploaded assets for quality"
+publish = false
+
+[[bin]]
+name = "worker-quality"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace dependencies are inherited
