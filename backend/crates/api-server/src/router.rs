@@ -1,5 +1,5 @@
 use axum::{Router, routing::get};
-use infrastructure_observability::http::{make_http_span, on_http_failure, on_http_response};
+use infra_observability::http::{make_http_span, on_http_failure, on_http_response};
 use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
@@ -50,7 +50,7 @@ mod tests {
         body::Body,
         http::{HeaderValue, Request, StatusCode},
     };
-    use domain_kernel::config::AppConfig;
+    use infra_config::AppConfig;
     use tower::ServiceExt;
 
     use crate::state::AppState;

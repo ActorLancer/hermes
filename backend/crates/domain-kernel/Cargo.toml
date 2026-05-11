@@ -6,8 +6,6 @@ description = "Shared kernel types and configuration for Hermes backend"
 
 [dependencies]
 anyhow.workspace = true
-config = { version = "0.15.22", features = ["toml"] }
-dotenvy = "0.15.7"
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

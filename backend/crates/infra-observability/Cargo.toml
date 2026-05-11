@@ -1,15 +1,16 @@
 [package]
-name = "infrastructure-observability"
+name = "infra-observability"
 version.workspace = true
 edition.workspace = true
 description = "Runtime logging and HTTP observability support"
 
 [dependencies]
+
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
-domain-kernel = { path = "../domain-kernel" }
+infra-config = { path = "../infra-config" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

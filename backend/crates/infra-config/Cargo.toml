@@ -1,0 +1,13 @@
+[package]
+name = "infra-config"
+version.workspace = true
+edition.workspace = true
+description = "Unified configuration reading and environment variable resolution"
+
+[dependencies]
+config.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+dotenvy.workspace = true
+anyhow.workspace = true

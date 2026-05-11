@@ -1,4 +1,4 @@
-use domain_kernel::config::AppConfig;
+use infra_config::AppConfig;
 
 #[derive(Debug, Clone)]
 pub struct AppState {

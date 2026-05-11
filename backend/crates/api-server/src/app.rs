@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use anyhow::Context;
 use axum::serve;
-use domain_kernel::config::AppConfig;
+use infra_config::AppConfig;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::info;

@@ -5,11 +5,12 @@ edition.workspace = true
 description = "Hermes backend bootstrap entrypoint"
 
 [dependencies]
+infra-config = { path = "../infra-config" }
 anyhow.workspace = true
 api-server = { path = "../api-server" }
 clap.workspace = true
 domain-kernel = { path = "../domain-kernel" }
-infrastructure-observability = { path = "../infrastructure-observability" }
+infra-observability = { path = "../infra-observability" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing.workspace = true
 

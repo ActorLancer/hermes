@@ -7,8 +7,9 @@ description = "Hermes backend web service skeleton"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+infra-config = { path = "../infra-config" }
 domain-kernel = { path = "../domain-kernel" }
-infrastructure-observability = { path = "../infrastructure-observability" }
+infra-observability = { path = "../infra-observability" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

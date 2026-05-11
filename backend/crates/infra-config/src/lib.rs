@@ -1,3 +1,4 @@
+pub mod errors;
 mod logging;
 mod submodels;
 mod validator;

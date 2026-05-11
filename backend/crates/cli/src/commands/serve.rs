@@ -1,6 +1,6 @@
 use anyhow::Context;
-use domain_kernel::config::AppConfig;
-use infrastructure_observability::{init::init_observability, panic::install_panic_hook};
+use infra_config::AppConfig;
+use infra_observability::{init::init_observability, panic::install_panic_hook};
 use tracing::info;
 
 use crate::cli::ServeArgs;
