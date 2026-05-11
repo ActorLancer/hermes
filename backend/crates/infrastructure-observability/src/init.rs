@@ -13,6 +13,7 @@ use tracing_appender_localtime::{
 use tracing_error::ErrorLayer;
 use tracing_subscriber::{
     EnvFilter,
+    filter::LevelFilter,
     fmt::{self, time::OffsetTime},
     layer::SubscriberExt,
 };
@@ -33,7 +34,7 @@ impl ObservabilityGuard {
 }
 
 pub fn init_observability(config: LoggingConfig) -> Result<ObservabilityGuard, ObservabilityError> {
-    let env_filter = build_env_filter(&config.rust_log);
+    let env_filter = build_env_filter(&config.rust_log, config.log_level);
 
     match config.log_output {
         LogOutput::Stdout => {
@@ -45,9 +46,10 @@ pub fn init_observability(config: LoggingConfig) -> Result<ObservabilityGuard, O
     }
 }
 
-fn build_env_filter(raw: &str) -> EnvFilter {
-    EnvFilter::try_new(raw)
-        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info,hyper=warn,h2=warn"))
+fn build_env_filter(raw: &str, level: tracing::Level) -> EnvFilter {
+    let base = EnvFilter::try_new(raw)
+        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info,hyper=warn,h2=warn"));
+    base.add_directive(LevelFilter::from_level(level).into())
 }
 
 // 时区解析，返回时区偏移量

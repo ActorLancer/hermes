@@ -26,9 +26,38 @@ pub fn mask_token(value: &str) -> String {
     format!("{prefix}...[REDACTED]...{suffix}")
 }
 
+pub fn is_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "password",
+        "token",
+        "authorization",
+        "cookie",
+        "database_url",
+        "private_key",
+        "secret",
+        "mnemonic",
+        "jwt",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
+pub fn redact_field(key: &str, value: &str) -> String {
+    if is_sensitive_key(key) {
+        return redact_secret(value).to_string();
+    }
+
+    if key.to_ascii_lowercase().contains("token") {
+        return mask_token(value);
+    }
+
+    value.to_string()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{mask_token, redact_secret};
+    use super::{is_sensitive_key, mask_token, redact_field, redact_secret};
 
     #[test]
     fn redact_secret_masks_non_empty_values() {
@@ -48,5 +77,19 @@ mod tests {
         let masked = mask_token("abcd1234efgh5678");
         assert_eq!(masked, "abcd...[REDACTED]...5678");
         assert!(!masked.contains("1234efgh"));
+    }
+
+    #[test]
+    fn detects_sensitive_keys() {
+        assert!(is_sensitive_key("database_url"));
+        assert!(is_sensitive_key("Authorization"));
+        assert!(is_sensitive_key("user_private_key"));
+        assert!(!is_sensitive_key("request_id"));
+    }
+
+    #[test]
+    fn redact_field_uses_key_policy() {
+        assert_eq!(redact_field("password", "abc"), "[REDACTED]");
+        assert_eq!(redact_field("request_id", "req-1"), "req-1");
     }
 }

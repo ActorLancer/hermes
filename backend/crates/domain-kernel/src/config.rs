@@ -348,7 +348,10 @@ impl AppConfig {
             "logging.file.non_blocking",
         )?;
 
+        let mut rust_log_overridden = false;
+
         if let Ok(v) = env::var("RUST_LOG") {
+            rust_log_overridden = true;
             builder = builder
                 .set_override("logging.rust_log", v.clone())
                 .map_err(ConfigError::Build)?;
@@ -366,8 +369,13 @@ impl AppConfig {
 
         if let Ok(v) = env::var("LOG_LEVEL") {
             builder = builder
-                .set_override("logging.log_level", v)
+                .set_override("logging.log_level", v.clone())
                 .map_err(ConfigError::Build)?;
+            if !rust_log_overridden {
+                builder = builder
+                    .set_override("logging.rust_log", v)
+                    .map_err(ConfigError::Build)?;
+            }
         }
 
         Ok(builder)

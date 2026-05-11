@@ -36,6 +36,8 @@ pub fn make_http_span(request: &Request<Body>) -> Span {
         user_agent = %user_agent,
         status_code = Empty,    // 动态填充，响应时记录
         latency_ms = Empty,     // 动态填充，业务逻辑中记录
+        error_class = Empty,
+        error_message = Empty,
         user_id = Empty,
         tenant_id = Empty,
         role = Empty,

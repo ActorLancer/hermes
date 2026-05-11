@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::redact::redact_field;
+
 #[derive(Debug, Error)]
 pub enum ObservabilityError {
     #[error("failed to initialize tracing subscriber: {0}")]
@@ -23,6 +25,25 @@ pub fn log_error<E: std::fmt::Display>(error: E, operation: &'static str) {
     tracing::error!(
         error = %error,
         operation,
+        "operation failed"
+    );
+}
+
+pub fn log_error_with_fields<E: std::fmt::Display>(
+    error: E,
+    operation: &'static str,
+    fields: &[(&str, &str)],
+) {
+    let fields = fields
+        .iter()
+        .map(|(k, v)| format!("{k}={}", redact_field(k, v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    tracing::error!(
+        error = %error,
+        operation,
+        fields = %fields,
         "operation failed"
     );
 }
