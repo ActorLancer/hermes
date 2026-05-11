@@ -1,4 +1,0 @@
-{"timestamp":"2026-05-11T18:05:47.003775024+08:00","level":"INFO","fields":{"message":"application starting","app_name":"data-trading-platform","app_version":"0.1.0","environment":"Local"},"target":"hermes_backend"}
-{"timestamp":"2026-05-11T18:05:47.003804006+08:00","level":"INFO","fields":{"message":"http server listening","address":"127.0.0.1:8080"},"target":"hermes_backend"}
-{"timestamp":"2026-05-11T18:05:47.004186015+08:00","level":"INFO","fields":{"message":"api-server listening","address":"127.0.0.1:8080"},"target":"api_server::app"}
-{"timestamp":"2026-05-11T18:05:56.389864898+08:00","level":"INFO","fields":{"message":"shutdown signal received"},"target":"api_server::app"}
