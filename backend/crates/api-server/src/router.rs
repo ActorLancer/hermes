@@ -8,7 +8,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    openapi::{HealthApiDoc, write_openapi_file as _write_openapi_file},
+    openapi::HealthApiDoc,
     routes::health::{health, ready},
     state::AppState,
 };
@@ -42,18 +42,6 @@ pub fn build_router(state: AppState) -> Router {
         .layer(trace_layer) // 记录请求追踪信息
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid)) // 将请求 ID 传播到下游服务
         .with_state(state)
-}
-
-// Write OpenAPI docs when explicitly needed by tooling.
-#[allow(dead_code)]
-fn write_openapi_file<T: OpenApi>(path: impl AsRef<std::path::Path>) -> anyhow::Result<()> {
-    if std::path::Path::new("openapi").exists() {
-        std::fs::remove_dir_all("openapi")?;
-    }
-    std::fs::create_dir_all("openapi")?;
-
-    _write_openapi_file::<T>(path)?;
-    Ok(())
 }
 
 #[cfg(test)]
