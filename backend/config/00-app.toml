@@ -1,0 +1,22 @@
+[app]
+app_name = "hermes-backend"
+app_env = "development"
+tz = "Asia/Shanghai"
+
+[http]
+host = "127.0.0.1"
+port = 8080
+api_base_url = "http://localhost:8080"
+frontend_base_url = "http://localhost:3000"
+
+[security]
+jwt_access_token_ttl_seconds = 900
+jwt_refresh_token_ttl_seconds = 2592000
+# jwt_secret = "dev-only-change-me-please"
+jwt_secret = "5686"
+# password_pepper = "dev-only-password-pepper-change-me"
+password_pepper = "5686"
+
+[logging]
+log_level = "info"
+log_format = "pretty"

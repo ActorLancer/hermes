@@ -1,13 +1,17 @@
 [package]
 name = "cli"
-version = "0.1.0"
-edition = "2024"
-description = "Command-line utilities for the project"
-publish = false
-
-[[bin]]
-name = "cli"
-path = "src/main.rs"
+version.workspace = true
+edition.workspace = true
+description = "Hermes backend bootstrap entrypoint"
 
 [dependencies]
-# Workspace dependencies are inherited
+anyhow.workspace = true
+api-server = { path = "../api-server" }
+domain-kernel = { path = "../domain-kernel" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+
+[[bin]]
+name = "hermes-backend"
+path = "src/main.rs"

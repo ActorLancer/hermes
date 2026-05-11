@@ -1,0 +1,21 @@
+# MinIO Console:
+# http://localhost:19001
+# username: minioadmin
+# password: minioadmin
+
+[storage]
+minio_root_user = "minioadmin"
+minio_root_password = "minioadmin"
+minio_api_host_port = 19000
+minio_console_host_port = 19001
+
+[storage.s3]
+endpoint = "http://localhost:19000"
+region = "us-east-1"
+access_key = "minioadmin"
+secret_key = "minioadmin"
+force_path_style = true
+bucket_data_assets = "data-assets"
+bucket_samples = "data-samples"
+bucket_quality_reports = "quality-reports"
+bucket_exports = "exports"

@@ -1,0 +1,4 @@
+[redis]
+password = "redis"
+host_port = 16379
+url = "redis://:redis@localhost:16379"

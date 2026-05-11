@@ -1,0 +1,11 @@
+# Mailpit Web UI:
+# http://localhost:8025
+
+[smtp]
+mailpit_smtp_host_port = 1025
+mailpit_web_host_port = 8025
+smtp_host = "localhost"
+smtp_port = 1025
+smtp_username = ""
+smtp_password = ""
+smtp_from = "no-reply@datatrading.local"

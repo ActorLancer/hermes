@@ -1,0 +1,6 @@
+[database]
+postgres_db = "data_trading"
+postgres_user = "postgres"
+postgres_password = "postgres"
+postgres_host_port = 15432
+url = "postgres://postgres:postgres@localhost:15432/data_trading"

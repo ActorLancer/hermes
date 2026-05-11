@@ -1,0 +1,7 @@
+# NATS monitoring:
+# http://localhost:18222
+
+[nats]
+host_port = 14222
+monitor_host_port = 18222
+url = "nats://localhost:14222"

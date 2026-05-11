@@ -12,3 +12,7 @@ node_modules/
 
 /.idea
 /.vscode
+
+.claude
+.agents
+skills-lock.json

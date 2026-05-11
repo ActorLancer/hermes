@@ -1,12 +1,13 @@
 [package]
 name = "domain-kernel"
-version = "0.1.0"
-edition = "2024"
-description = "Library crate for domain-kernel"
-publish = false
-
-[lib]
-path = "src/lib.rs"
+version.workspace = true
+edition.workspace = true
+description = "Shared kernel types and configuration for Hermes backend"
 
 [dependencies]
-# Workspace dependencies are inherited
+anyhow.workspace = true
+config = { version = "0.15.22", features = ["toml"] }
+dotenvy = "0.15.7"
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
