@@ -1,27 +1,20 @@
-use serde::{Deserialize, Deserializer};
-use std::{net::IpAddr, str::FromStr};
-use tracing::Level;
+use serde::Deserialize;
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppEnv {
-    Local,
-    Development,
-    Test,
-    Staging,
-    Production,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LogFormat {
-    Pretty,
-    Json,
+    Local,       // 本地开发
+    Development, // 开发服务器
+    Test,        // 测试环境
+    Staging,     // 预发布环境
+    Production,  // 生产环境
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct AppMetaConfig {
     pub app_name: String,
+    pub app_version: String,
     pub app_env: AppEnv,
     pub tz: String,
 }
@@ -104,21 +97,4 @@ pub struct SecurityConfig {
     pub jwt_refresh_token_ttl_seconds: u64,
     pub jwt_secret: String,
     pub password_pepper: String,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct LoggingConfig {
-    #[serde(deserialize_with = "deserialize_level")]
-    pub log_level: Level,
-    pub log_format: LogFormat,
-}
-
-fn deserialize_level<'de, D>(deserializer: D) -> Result<Level, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let input = String::deserialize(deserializer)?;
-    Level::from_str(input.trim()).map_err(|_| {
-        serde::de::Error::custom("invalid log level, expected error|warn|info|debug|trace")
-    })
 }

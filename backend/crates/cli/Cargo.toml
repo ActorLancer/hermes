@@ -8,9 +8,9 @@ description = "Hermes backend bootstrap entrypoint"
 anyhow.workspace = true
 api-server = { path = "../api-server" }
 domain-kernel = { path = "../domain-kernel" }
+infrastructure-observability = { path = "../infrastructure-observability" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 
 [[bin]]
 name = "hermes-backend"

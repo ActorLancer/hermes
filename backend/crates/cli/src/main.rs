@@ -1,29 +1,25 @@
 use anyhow::Context;
-use domain_kernel::config::{AppConfig, LogFormat};
+use domain_kernel::config::AppConfig;
+use infrastructure_observability::{init::init_observability, panic::install_panic_hook};
 use tracing::info;
-use tracing_subscriber::fmt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::load().context("failed to load app config")?;
 
-    match config.logging.log_format {
-        LogFormat::Pretty => {
-            fmt()
-                .with_max_level(config.logging.log_level)
-                .compact()
-                .init();
-        }
-        LogFormat::Json => {
-            fmt().with_max_level(config.logging.log_level).json().init();
-        }
-    }
+    let _observability_guard =
+        init_observability(config.logging.clone()).context("failed to initialize observability")?;
+
+    install_panic_hook();
 
     info!(
-        app_name = %config.app.app_name,
-        app_env = ?config.app.app_env,
-        "starting backend via cli entrypoint"
+        app_name = %config.logging.app_name,
+        app_version = %config.logging.app_version,
+        environment = ?config.logging.environment,
+        "application starting"
     );
+
+    info!(address = %config.bind_addr(), "http server listening");
 
     api_server::app::run(config).await
 }

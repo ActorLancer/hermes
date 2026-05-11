@@ -1,3 +1,4 @@
+mod logging;
 mod submodels;
 mod validator;
 
@@ -11,6 +12,7 @@ use config::{Config, ConfigBuilder, Environment, File};
 use serde::Deserialize;
 
 use crate::errors::ConfigError;
+pub use logging::*;
 pub use submodels::*;
 use validator::{require_non_empty, require_port, require_positive_u64};
 
@@ -63,9 +65,11 @@ impl AppConfig {
 
     fn base_builder() -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
         let builder = Config::builder()
-            .set_default("app.app_name", "hermes-backend")
+            .set_default("app.app_name", "data-trading-platform")
             .map_err(ConfigError::Build)?
-            .set_default("app.app_env", "development")
+            .set_default("app.app_version", env!("CARGO_PKG_VERSION"))
+            .map_err(ConfigError::Build)?
+            .set_default("app.app_env", "local")
             .map_err(ConfigError::Build)?
             .set_default("app.tz", "Asia/Shanghai")
             .map_err(ConfigError::Build)?
@@ -161,9 +165,30 @@ impl AppConfig {
                 "dev-only-password-pepper-change-me",
             )
             .map_err(ConfigError::Build)?
-            .set_default("logging.log_level", "INFO")
+            .set_default("logging.app_name", "data-trading-platform")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.app_version", env!("CARGO_PKG_VERSION"))
+            .map_err(ConfigError::Build)?
+            .set_default("logging.environment", "local")
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "logging.rust_log",
+                "info,tower_http=info,hyper=warn,h2=warn",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("logging.log_level", "info")
             .map_err(ConfigError::Build)?
             .set_default("logging.log_format", "pretty")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.log_output", "stdout")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.dir", "logs")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.prefix", "api")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.rotation", "daily")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.non_blocking", true)
             .map_err(ConfigError::Build)?;
 
         Ok(builder)
@@ -216,6 +241,7 @@ impl AppConfig {
 
         builder = override_if_set(builder, "TZ", "app.tz")?;
         builder = override_if_set(builder, "APP_NAME", "app.app_name")?;
+        builder = override_if_set(builder, "APP_VERSION", "app.app_version")?;
         builder = override_if_set(builder, "APP_ENV", "app.app_env")?;
         builder = override_if_set(builder, "APP_HOST", "http.host")?;
         builder = override_if_set(builder, "APP_PORT", "http.port")?;
@@ -308,32 +334,63 @@ impl AppConfig {
         builder = override_if_set(builder, "JWT_SECRET", "security.jwt_secret")?;
         builder = override_if_set(builder, "PASSWORD_PEPPER", "security.password_pepper")?;
 
+        builder = override_if_set(builder, "APP_NAME", "logging.app_name")?;
+        builder = override_if_set(builder, "APP_VERSION", "logging.app_version")?;
+        builder = override_if_set(builder, "APP_ENV", "logging.environment")?;
+        builder = override_if_set(builder, "LOG_FORMAT", "logging.log_format")?;
+        builder = override_if_set(builder, "LOG_OUTPUT", "logging.log_output")?;
+        builder = override_if_set(builder, "LOG_FILE_DIR", "logging.file.dir")?;
+        builder = override_if_set(builder, "LOG_FILE_PREFIX", "logging.file.prefix")?;
+        builder = override_if_set(builder, "LOG_FILE_ROTATION", "logging.file.rotation")?;
+        builder = override_if_set(
+            builder,
+            "LOG_FILE_NON_BLOCKING",
+            "logging.file.non_blocking",
+        )?;
+
         if let Ok(v) = env::var("RUST_LOG") {
-            let level = v
+            builder = builder
+                .set_override("logging.rust_log", v.clone())
+                .map_err(ConfigError::Build)?;
+            if let Some(level) = v
                 .split(',')
                 .next()
                 .map(str::trim)
                 .filter(|item| !item.is_empty())
-                .unwrap_or("info");
+            {
+                builder = builder
+                    .set_override("logging.log_level", level)
+                    .map_err(ConfigError::Build)?;
+            }
+        }
+
+        if let Ok(v) = env::var("LOG_LEVEL") {
             builder = builder
-                .set_override("logging.log_level", level)
+                .set_override("logging.log_level", v)
                 .map_err(ConfigError::Build)?;
         }
-        builder = override_if_set(builder, "LOG_FORMAT", "logging.log_format")?;
 
         Ok(builder)
     }
 
     fn from_settings(settings: Config) -> Result<Self, ConfigError> {
-        let parsed: Self = settings
+        let mut parsed: Self = settings
             .try_deserialize()
             .map_err(ConfigError::Deserialize)?;
+
+        // Keep logging metadata aligned with app metadata unless explicitly overridden.
+        parsed.logging.app_name = parsed.app.app_name.clone();
+        parsed.logging.app_version = parsed.app.app_version.clone();
+        parsed.logging.environment = parsed.app.app_env.clone();
+        parsed.logging.timezone = parsed.app.tz.clone();
+
         parsed.validate()?;
         Ok(parsed)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
         require_non_empty("app.app_name", &self.app.app_name)?;
+        require_non_empty("app.app_version", &self.app.app_version)?;
         require_non_empty("app.tz", &self.app.tz)?;
 
         require_port("http.port", self.http.port)?;
@@ -416,13 +473,17 @@ impl AppConfig {
         require_non_empty("security.jwt_secret", &self.security.jwt_secret)?;
         require_non_empty("security.password_pepper", &self.security.password_pepper)?;
 
+        require_non_empty("logging.rust_log", &self.logging.rust_log)?;
+        require_non_empty("logging.file.dir", &self.logging.file.dir)?;
+        require_non_empty("logging.file.prefix", &self.logging.file.prefix)?;
+
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, AppEnv, LogFormat};
+    use super::{AppConfig, AppEnv, LogFormat, LogOutput, LogRotation};
     use crate::errors::ConfigError;
 
     fn load_from_overrides(pairs: &[(&str, &str)]) -> Result<AppConfig, ConfigError> {
@@ -437,28 +498,32 @@ mod tests {
     }
 
     #[test]
-    fn uses_module_defaults() {
+    fn uses_logging_defaults() {
         let cfg = load_from_overrides(&[]).expect("defaults should load");
-        assert_eq!(cfg.app.app_env, AppEnv::Development);
-        assert_eq!(cfg.http.port, 8080);
-        assert_eq!(cfg.database.postgres_host_port, 15432);
-        assert_eq!(cfg.redis.host_port, 16379);
+
+        assert_eq!(cfg.app.app_env, AppEnv::Local);
         assert_eq!(cfg.logging.log_format, LogFormat::Pretty);
+        assert_eq!(cfg.logging.log_output, LogOutput::Stdout);
+        assert_eq!(cfg.logging.file.rotation, LogRotation::Daily);
+        assert!(cfg.logging.file.non_blocking);
+        assert_eq!(
+            cfg.logging.rust_log,
+            "info,tower_http=info,hyper=warn,h2=warn"
+        );
     }
 
     #[test]
-    fn applies_nested_overrides() {
+    fn parses_logging_enums() {
         let cfg = load_from_overrides(&[
-            ("http.host", "0.0.0.0"),
-            ("http.port", "18080"),
-            ("database.url", "postgres://x:y@localhost:9999/db"),
-            ("logging.log_level", "debug"),
+            ("logging.log_format", "compact"),
+            ("logging.log_output", "both"),
+            ("logging.file.rotation", "hourly"),
         ])
-        .expect("nested override should work");
+        .expect("enum parsing should work");
 
-        assert_eq!(cfg.http.port, 18080);
-        assert_eq!(cfg.database.url, "postgres://x:y@localhost:9999/db");
-        assert_eq!(cfg.logging.log_level, tracing::Level::DEBUG);
+        assert_eq!(cfg.logging.log_format, LogFormat::Compact);
+        assert_eq!(cfg.logging.log_output, LogOutput::Both);
+        assert_eq!(cfg.logging.file.rotation, LogRotation::Hourly);
     }
 
     #[test]

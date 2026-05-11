@@ -1,6 +1,7 @@
 [app]
-app_name = "hermes-backend"
-app_env = "development"
+app_name = "data-trading-platform"
+app_version = "0.1.0"
+app_env = "local"
 tz = "Asia/Shanghai"
 
 [http]
@@ -18,5 +19,13 @@ jwt_secret = "5686"
 password_pepper = "5686"
 
 [logging]
+rust_log = "info,tower_http=info,hyper=warn,h2=warn"
 log_level = "info"
-log_format = "pretty"
+log_format = "json"
+log_output = "both"
+
+[logging.file]
+dir = "logs"
+prefix = "api"
+rotation = "minutely"
+non_blocking = true

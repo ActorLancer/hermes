@@ -6,14 +6,16 @@ description = "Hermes backend web service skeleton"
 
 [dependencies]
 anyhow.workspace = true
-axum = "0.8.9"
+axum.workspace = true
 domain-kernel = { path = "../domain-kernel" }
+infrastructure-observability = { path = "../infrastructure-observability" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.27.0"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
-tower-http = { version = "0.6.10", features = ["trace", "request-id"] }
+tower.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 utoipa = { version = "5.5.0", features = ["axum_extras"] }
