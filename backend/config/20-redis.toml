@@ -1,6 +1,5 @@
 [redis]
 enabled = true
-required = true
 url = "redis://:redis@localhost:16379/0"
 max_connections = 20
 connect_timeout_secs = 5

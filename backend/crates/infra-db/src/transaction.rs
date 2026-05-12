@@ -1,5 +1,5 @@
 //! 数据库事务
-//! 
+//!
 //! 数据库持久层的事务控制模块
 
 pub use sea_orm::TransactionTrait;

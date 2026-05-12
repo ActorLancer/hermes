@@ -110,8 +110,6 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("redis.enabled", true)
             .map_err(ConfigError::Build)?
-            .set_default("redis.required", true)
-            .map_err(ConfigError::Build)?
             .set_default("redis.url", "redis://:redis@localhost:16379/0")
             .map_err(ConfigError::Build)?
             .set_default("redis.max_connections", 20)
@@ -317,7 +315,6 @@ impl AppConfig {
         )?;
 
         builder = override_if_set(builder, "REDIS_ENABLED", "redis.enabled")?;
-        builder = override_if_set(builder, "REDIS_REQUIRED", "redis.required")?;
         builder = override_if_set(builder, "REDIS_URL", "redis.url")?;
         builder = override_if_set(builder, "REDIS_MAX_CONNECTIONS", "redis.max_connections")?;
         builder = override_if_set(

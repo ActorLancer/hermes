@@ -46,7 +46,6 @@ pub struct DatabaseConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RedisConfig {
     pub enabled: bool,
-    pub required: bool,
     pub url: SecretString,
     pub max_connections: usize,
     pub connect_timeout_secs: u64,

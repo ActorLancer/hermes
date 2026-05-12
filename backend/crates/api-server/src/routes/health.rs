@@ -54,8 +54,7 @@ pub async fn live() -> Json<HealthResponse> {
 )]
 pub async fn ready(State(state): State<AppState>) -> Json<ReadinessResponse> {
     let db_result = check_database_health(&state.db).await;
-    let redis_result =
-        check_redis_health(state.redis.as_deref(), state.config.redis.required).await;
+    let redis_result = check_redis_health(state.redis.as_deref()).await;
 
     let db_check = ServiceCheck {
         status: check_to_string(&db_result.status),
@@ -78,12 +77,10 @@ pub async fn ready(State(state): State<AppState>) -> Json<ReadinessResponse> {
     };
 
     let overall_status = if matches!(db_result.status, DbCheckState::Error)
-        || (state.config.redis.required && matches!(redis_result.status, RedisCheckState::Error))
+        || matches!(redis_result.status, RedisCheckState::Error)
     {
         "error"
-    } else if matches!(redis_result.status, RedisCheckState::Degraded)
-        || matches!(redis_result.status, RedisCheckState::Skipped)
-    {
+    } else if matches!(redis_result.status, RedisCheckState::Degraded) {
         "degraded"
     } else {
         "ok"

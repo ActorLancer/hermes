@@ -48,15 +48,14 @@ impl HealthCheckResult {
     }
 }
 
-pub async fn check_redis_health(redis: Option<&RedisState>, required: bool) -> HealthCheckResult {
+pub async fn check_redis_health(redis: Option<&RedisState>) -> HealthCheckResult {
     let Some(redis) = redis else {
         return HealthCheckResult::skipped("redis disabled");
     };
 
     match redis.ping().await {
         Ok(_) => HealthCheckResult::ok(),
-        Err(err) if required => HealthCheckResult::error(format!("redis ping failed: {err}")),
-        Err(err) => HealthCheckResult::degraded(format!("redis ping failed: {err}")),
+        Err(err) => HealthCheckResult::error(format!("redis ping failed: {err}")),
     }
 }
 
@@ -73,7 +72,7 @@ mod tests {
             .await
             .expect("redis connect should succeed");
 
-        let result = check_redis_health(redis.as_ref(), true).await;
+        let result = check_redis_health(redis.as_ref()).await;
         assert!(matches!(result.status, super::CheckState::Ok));
     }
 }

@@ -7,7 +7,7 @@ use infra_db::{check_database_health, connect_database, run_migrations};
 use infra_redis::connect_redis;
 use tokio::net::TcpListener;
 use tokio::signal;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{router::build_router, state::AppState};
 
@@ -22,16 +22,9 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
             .context("failed to run database migrations")?;
     }
 
-    let redis = match connect_redis(&config.redis).await {
-        Ok(redis) => redis,
-        Err(err) if config.redis.required => {
-            return Err(err).context("failed to connect required redis");
-        }
-        Err(err) => {
-            warn!(error = %err, "optional redis connection failed, continue without redis");
-            None
-        }
-    };
+    let redis = connect_redis(&config.redis)
+        .await
+        .context("failed to initialize redis")?;
 
     let db_health = check_database_health(&db).await;
     info!(status = ?db_health.status, "database warmup health check completed");
