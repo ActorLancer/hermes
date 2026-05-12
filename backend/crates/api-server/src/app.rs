@@ -3,14 +3,40 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use axum::serve;
 use infra_config::AppConfig;
+use infra_db::{check_database_health, connect_database, run_migrations};
+use infra_redis::connect_redis;
 use tokio::net::TcpListener;
 use tokio::signal;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{router::build_router, state::AppState};
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
-    let state = AppState::new(config.clone());
+    let db = connect_database(&config.database)
+        .await
+        .context("failed to connect database")?;
+
+    if config.database.auto_migrate {
+        run_migrations(&db.orm)
+            .await
+            .context("failed to run database migrations")?;
+    }
+
+    let redis = match connect_redis(&config.redis).await {
+        Ok(redis) => redis,
+        Err(err) if config.redis.required => {
+            return Err(err).context("failed to connect required redis");
+        }
+        Err(err) => {
+            warn!(error = %err, "optional redis connection failed, continue without redis");
+            None
+        }
+    };
+
+    let db_health = check_database_health(&db).await;
+    info!(status = ?db_health.status, "database warmup health check completed");
+
+    let state = AppState::new(config.clone(), db, redis);
     let app = build_router(state);
     let addr: SocketAddr = config
         .bind_addr()
@@ -45,6 +71,7 @@ async fn shutdown_signal() {
             .await;
     };
 
+    // TODO: 多平台优化
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 

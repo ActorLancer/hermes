@@ -10,6 +10,8 @@ axum.workspace = true
 infra-config = { path = "../infra-config" }
 domain-kernel = { path = "../domain-kernel" }
 infra-observability = { path = "../infra-observability" }
+infra-db = { path = "../infra-db" }
+infra-redis = { path = "../infra-redis" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

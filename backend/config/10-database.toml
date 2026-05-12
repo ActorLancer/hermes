@@ -1,6 +1,12 @@
 [database]
-postgres_db = "data_trading"
-postgres_user = "postgres"
-postgres_password = "postgres"
-postgres_host_port = 15432
 url = "postgres://postgres:postgres@localhost:15432/data_trading"
+max_connections = 16
+min_connections = 2
+connect_timeout_secs = 5
+acquire_timeout_secs = 5  # 等待空闲连接超时
+idle_timeout_secs = 300   # 空闲连接超时
+max_lifetime_secs = 1800  # 连接最大生命周期，定期轮换连接
+sql_logging = true
+auto_migrate = true       # 启动时自动执行数据库 migration
+enable_sqlx_pool = true
+sqlx_max_connections = 4

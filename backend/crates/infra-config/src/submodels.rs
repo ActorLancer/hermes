@@ -1,3 +1,4 @@
+use secrecy::SecretString;
 use serde::Deserialize;
 use std::net::IpAddr;
 
@@ -27,20 +28,31 @@ pub struct HttpConfig {
     pub frontend_base_url: String,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
-    pub url: String,
-    pub postgres_db: String,
-    pub postgres_user: String,
-    pub postgres_password: String,
-    pub postgres_host_port: u16,
+    pub url: SecretString,
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub connect_timeout_secs: u64,
+    pub acquire_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub max_lifetime_secs: u64,
+    pub sql_logging: bool,
+    pub auto_migrate: bool,
+    pub enable_sqlx_pool: bool,
+    pub sqlx_max_connections: u32,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RedisConfig {
-    pub url: String,
-    pub password: String,
-    pub host_port: u16,
+    pub enabled: bool,
+    pub required: bool,
+    pub url: SecretString,
+    pub max_connections: usize,
+    pub connect_timeout_secs: u64,
+    pub command_timeout_secs: u64,
+    pub pool_timeout_secs: u64,
+    pub key_prefix: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

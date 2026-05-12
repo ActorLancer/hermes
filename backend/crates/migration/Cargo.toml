@@ -1,0 +1,20 @@
+[package]
+name = "migration"
+version.workspace = true
+edition.workspace = true
+description = "SeaORM migrations for Hermes backend"
+
+[lib]
+name = "migration"
+path = "src/lib.rs"
+
+[[bin]]
+name = "migration"
+path = "src/main.rs"
+
+[dependencies]
+sea-orm-migration.workspace = true
+async-trait = "0.1"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+infra-config = { path = "../infra-config" }
+secrecy.workspace = true

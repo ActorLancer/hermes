@@ -17,4 +17,5 @@ node_modules/
 .agents
 skills-lock.json
 
-/logs
+backend/logs/
+backend/openapi/

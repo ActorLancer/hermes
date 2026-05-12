@@ -1,13 +1,13 @@
 use super::{ApiDocProvider, OpenApi};
-use crate::routes::health::HealthResponse;
+use crate::routes::health::{HealthResponse, ReadinessChecks, ReadinessResponse, ServiceCheck};
 
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        crate::routes::health::health,
+        crate::routes::health::live,
         crate::routes::health::ready
     ),
-    components(schemas(HealthResponse)),
+    components(schemas(HealthResponse, ReadinessResponse, ReadinessChecks, ServiceCheck)),
     tags((name = "system", description = "System health endpoints"))
 )]
 pub struct HealthApiDoc;

@@ -1,0 +1,242 @@
+//! Redis operations implementation for RedisState.
+//!
+//! This module contains the core Redis operations implemented as methods on `RedisState`.
+//! It provides a high-level API for interacting with Redis, including string operations,
+//! JSON serialization, and atomic increments with TTL.
+
+use std::time::Duration;
+
+use deadpool_redis::Connection;
+use redis::AsyncCommands;
+use serde::{Serialize, de::DeserializeOwned};
+use tracing::debug;
+
+use crate::{connection::RedisState, error::InfraRedisError};
+
+impl RedisState {
+    // 从连接池获取一个 Redis 连接
+    async fn get_conn(&self) -> Result<Connection, InfraRedisError> {
+        self.pool.get().await.map_err(InfraRedisError::from)
+    }
+
+    // 发送 PING 命令测试连接可用性
+    pub async fn ping(&self) -> Result<(), InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let pong: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .map_err(InfraRedisError::from)?;
+
+        if pong == "PONG" {
+            Ok(())
+        } else {
+            Err(InfraRedisError::Command(format!(
+                "unexpected ping response: {pong}"
+            )))
+        }
+    }
+
+    /// 获取字符串值
+    pub async fn get_string(&self, key: &str) -> Result<Option<String>, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        debug!(key = %k, "redis get string");
+        conn.get(k).await.map_err(InfraRedisError::from)
+    }
+
+    // 设置字符串值
+    pub async fn set_string(&self, key: &str, value: &str) -> Result<(), InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        debug!(key = %k, "redis set string");
+        conn.set(k, value).await.map_err(InfraRedisError::from)
+    }
+
+    // 设置字符串值并指定过期时间
+    pub async fn set_string_ex(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Duration,
+    ) -> Result<(), InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        debug!(key = %k, ttl_secs = ttl.as_secs(), "redis set string ex");
+        conn.set_ex(k, value, ttl.as_secs())
+            .await
+            .map_err(InfraRedisError::from)
+    }
+
+    // 删除键，返回被删除的键数量
+    pub async fn del(&self, key: &str) -> Result<u64, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        debug!(key = %k, "redis del");
+        conn.del(k).await.map_err(InfraRedisError::from)
+    }
+
+    // 检查键是否存在
+    pub async fn exists(&self, key: &str) -> Result<bool, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        conn.exists(k).await.map_err(InfraRedisError::from)
+    }
+
+    // 设置键的过期时间
+    pub async fn expire(&self, key: &str, ttl: Duration) -> Result<(), InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        conn.expire(k, ttl.as_secs() as i64)
+            .await
+            .map_err(InfraRedisError::from)
+    }
+
+    // 简单递增键的整数值，返回递增后的值
+    pub async fn incr(&self, key: &str) -> Result<i64, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        conn.incr(k, 1).await.map_err(InfraRedisError::from)
+    }
+
+    // 带 TTL 的递增（使用 Lua 脚本）
+    //
+    // 这个方法使用 Lua 脚本实现原子递增并设置过期时间的功能。它首先执行 INCR 命令，如果返回值为 1（表示键之前不存在），则设置过期时间。
+    // 这种方式避免了 INCR 和 EXPIRE 之间的竞态条件，确保了操作的原子性。
+    // 注意：如果键已经存在且不是整数类型，INCR 命令会返回错误。
+    // 这个方法适用于需要计数器功能且希望自动过期的场景，例如限流、访问统计等。
+    pub async fn incr_with_ttl(&self, key: &str, ttl: Duration) -> Result<i64, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+
+        let script = redis::Script::new(
+            r#"
+            local current = redis.call('INCR', KEYS[1])
+            if current == 1 then
+              redis.call('EXPIRE', KEYS[1], ARGV[1])
+            end
+            return current
+            "#,
+        );
+
+        script
+            .key(k)
+            .arg(ttl.as_secs() as i64)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(InfraRedisError::from)
+    }
+
+    // 获取 JSON 对象
+    pub async fn get_json<T>(&self, key: &str) -> Result<Option<T>, InfraRedisError>
+    where
+        T: DeserializeOwned,
+    {
+        let payload = self.get_string(key).await?;
+        payload
+            .map(|v| serde_json::from_str::<T>(&v).map_err(InfraRedisError::from))
+            .transpose()
+    }
+
+    // 保存 JSON 对象
+    pub async fn set_json<T>(&self, key: &str, value: &T) -> Result<(), InfraRedisError>
+    where
+        T: Serialize,
+    {
+        let data = serde_json::to_string(value).map_err(InfraRedisError::from)?;
+        self.set_string(key, &data).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use infra_config::AppConfig;
+    use serde::{Deserialize, Serialize};
+
+    use crate::connect_redis;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct DemoValue {
+        message: String,
+        code: u32,
+    }
+
+    async fn redis_state() -> crate::RedisState {
+        let cfg = AppConfig::load().expect("app config should load");
+        connect_redis(&cfg.redis)
+            .await
+            .expect("redis connect should succeed")
+            .expect("redis should be enabled")
+    }
+
+    #[tokio::test]
+    async fn ping_works() {
+        let redis = redis_state().await;
+        redis.ping().await.expect("ping should succeed");
+    }
+
+    #[tokio::test]
+    async fn set_get_del_works() {
+        let redis = redis_state().await;
+        let key = "test:set_get_del";
+
+        redis.set_string(key, "v1").await.expect("set should work");
+        let value = redis.get_string(key).await.expect("get should work");
+        assert_eq!(value.as_deref(), Some("v1"));
+
+        let deleted = redis.del(key).await.expect("del should work");
+        assert_eq!(deleted, 1);
+    }
+
+    #[tokio::test]
+    async fn incr_with_ttl_sets_expiration() {
+        let redis = redis_state().await;
+        let key = "test:incr_ttl";
+        let full_key = redis.prefixed_key(key);
+
+        let _ = redis.del(key).await;
+
+        let first = redis
+            .incr_with_ttl(key, Duration::from_secs(30))
+            .await
+            .expect("incr_with_ttl should work");
+        assert_eq!(first, 1);
+
+        let second = redis
+            .incr_with_ttl(key, Duration::from_secs(30))
+            .await
+            .expect("incr_with_ttl should work");
+        assert_eq!(second, 2);
+
+        let mut conn = redis.pool.get().await.expect("pool get should succeed");
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(full_key)
+            .query_async(&mut conn)
+            .await
+            .expect("ttl should be queryable");
+
+        assert!(ttl > 0);
+    }
+
+    #[tokio::test]
+    async fn json_roundtrip_works() {
+        let redis = redis_state().await;
+        let key = "test:json";
+        let payload = DemoValue {
+            message: "hello".to_string(),
+            code: 7,
+        };
+
+        redis
+            .set_json(key, &payload)
+            .await
+            .expect("set json should work");
+        let actual = redis
+            .get_json::<DemoValue>(key)
+            .await
+            .expect("get json should work");
+
+        assert_eq!(actual, Some(payload));
+    }
+}

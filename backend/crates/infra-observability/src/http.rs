@@ -35,9 +35,10 @@ pub fn make_http_span(request: &Request<Body>) -> Span {
         version = ?request.version(),
         user_agent = %user_agent,
         status_code = Empty,    // 动态填充，响应时记录
-        latency_ms = Empty,     // 动态填充，业务逻辑中记录
+        latency_us = Empty,     // 动态填充，业务逻辑中记录
         error_class = Empty,
         error_message = Empty,
+        // TODO: 后期业务逻辑需要动态填充字段信息
         user_id = Empty,
         tenant_id = Empty,
         role = Empty,
@@ -46,19 +47,19 @@ pub fn make_http_span(request: &Request<Body>) -> Span {
 
 // 记录响应成功并填充 Span 动态字段
 pub fn on_http_response(response: &Response<Body>, latency: std::time::Duration, span: &Span) {
-    //     // `span.record()` 将之前的 Empty 字段替换为实际的响应状态码和延迟，保存到 span 上下文
+    // `span.record()` 将之前的 Empty 字段替换为实际的响应状态码和延迟，保存到 span 上下文
     span.record("status_code", response.status().as_u16());
-    span.record("latency_ms", latency.as_millis() as u64);
+    span.record("latency_us", latency.as_micros() as u64);
 
     info!(
         status_code = response.status().as_u16(),
-        latency_ms = latency.as_millis() as u64,
+        latency_us = latency.as_micros() as u64,
         "http request completed"
     );
 }
 
 pub fn on_http_failure(error: ServerErrorsFailureClass, latency: std::time::Duration, span: &Span) {
-    span.record("latency_ms", latency.as_millis() as u64);
+    span.record("latency_us", latency.as_micros() as u64);
 
     match &error {
         ServerErrorsFailureClass::StatusCode(code) => {
@@ -68,7 +69,7 @@ pub fn on_http_failure(error: ServerErrorsFailureClass, latency: std::time::Dura
 
             warn!(
                 status_code = code.as_u16(),
-                latency_ms = latency.as_millis() as u64,
+                latency_us = latency.as_micros() as u64,
                 error_class = "status_code",
                 error_message = %code,
                 "http request failed"
@@ -79,7 +80,7 @@ pub fn on_http_failure(error: ServerErrorsFailureClass, latency: std::time::Dura
             span.record("error_message", message.as_str());
 
             warn!(
-                latency_ms = latency.as_millis() as u64,
+                latency_us = latency.as_micros() as u64,
                 error_class = "internal_error",
                 error_message = %message,
                 "http request failed"

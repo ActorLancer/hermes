@@ -9,7 +9,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     openapi::HealthApiDoc,
-    routes::health::{health, ready},
+    routes::health::{live, ready},
     state::AppState,
 };
 
@@ -33,8 +33,8 @@ pub fn build_router(state: AppState) -> Router {
         .on_failure(on_http_failure); // 在请求失败时记录错误日志
 
     Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
+        .route("/health/live", get(live))
+        .route("/health/ready", get(ready))
         .merge(SwaggerUi::new("/swagger-ui").url("/health.json", health_api))
         // Axum applies layers inside-out, so this order yields:
         // SetRequestId -> TraceLayer -> PropagateRequestId
@@ -51,22 +51,35 @@ mod tests {
         http::{HeaderValue, Request, StatusCode},
     };
     use infra_config::AppConfig;
+    use infra_db::connect_database;
+    use infra_redis::connect_redis;
     use tower::ServiceExt;
 
     use crate::state::AppState;
 
     use super::build_router;
 
-    #[tokio::test]
-    async fn health_returns_200() {
+    async fn test_state() -> AppState {
         let app_config = AppConfig::load().expect("config should load");
-        let app = build_router(AppState::new(app_config));
+        let db = connect_database(&app_config.database)
+            .await
+            .expect("db should connect");
+        let redis = connect_redis(&app_config.redis)
+            .await
+            .expect("redis connection should succeed");
+
+        AppState::new(app_config, db, redis)
+    }
+
+    #[tokio::test]
+    async fn health_live_returns_200() {
+        let app = build_router(test_state().await);
 
         let response = app
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/health")
+                    .uri("/health/live")
                     .body(Body::empty())
                     .expect("request should build"),
             )
@@ -77,15 +90,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_response_contains_request_id_header() {
-        let app_config = AppConfig::load().expect("config should load");
-        let app = build_router(AppState::new(app_config));
+    async fn health_ready_returns_200() {
+        let app = build_router(test_state().await);
 
         let response = app
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/health")
+                    .uri("/health/ready")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_live_response_contains_request_id_header() {
+        let app = build_router(test_state().await);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health/live")
                     .body(Body::empty())
                     .expect("request should build"),
             )
@@ -96,16 +126,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_reuses_existing_request_id() {
-        let app_config = AppConfig::load().expect("config should load");
-        let app = build_router(AppState::new(app_config));
+    async fn health_live_reuses_existing_request_id() {
+        let app = build_router(test_state().await);
 
         let request_id = HeaderValue::from_static("custom-request-id");
         let response = app
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/health")
+                    .uri("/health/live")
                     .header("x-request-id", request_id.clone())
                     .body(Body::empty())
                     .expect("request should build"),

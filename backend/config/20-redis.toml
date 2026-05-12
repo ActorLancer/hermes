@@ -1,4 +1,9 @@
 [redis]
-password = "redis"
-host_port = 16379
-url = "redis://:redis@localhost:16379"
+enabled = true
+required = true
+url = "redis://:redis@localhost:16379/0"
+max_connections = 20
+connect_timeout_secs = 5
+command_timeout_secs = 3
+pool_timeout_secs = 5
+key_prefix = "dtp:dev"    # Redis key 会自动带前缀，区分环境防止 key 冲突

@@ -10,6 +10,7 @@ use std::{
 };
 
 use config::{Config, ConfigBuilder, Environment, File};
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 
 use crate::errors::ConfigError;
@@ -17,7 +18,7 @@ pub use logging::*;
 pub use submodels::*;
 use validator::{require_non_empty, require_port, require_positive_u64};
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
     pub app: AppMetaConfig,
     pub http: HttpConfig,
@@ -87,19 +88,41 @@ impl AppConfig {
                 "postgres://postgres:postgres@localhost:15432/data_trading",
             )
             .map_err(ConfigError::Build)?
-            .set_default("database.postgres_db", "data_trading")
+            .set_default("database.max_connections", 16)
             .map_err(ConfigError::Build)?
-            .set_default("database.postgres_user", "postgres")
+            .set_default("database.min_connections", 2)
             .map_err(ConfigError::Build)?
-            .set_default("database.postgres_password", "postgres")
+            .set_default("database.connect_timeout_secs", 5)
             .map_err(ConfigError::Build)?
-            .set_default("database.postgres_host_port", 15432)
+            .set_default("database.acquire_timeout_secs", 5)
             .map_err(ConfigError::Build)?
-            .set_default("redis.url", "redis://:redis@localhost:16379")
+            .set_default("database.idle_timeout_secs", 300)
             .map_err(ConfigError::Build)?
-            .set_default("redis.password", "redis")
+            .set_default("database.max_lifetime_secs", 1800)
             .map_err(ConfigError::Build)?
-            .set_default("redis.host_port", 16379)
+            .set_default("database.sql_logging", true)
+            .map_err(ConfigError::Build)?
+            .set_default("database.auto_migrate", true)
+            .map_err(ConfigError::Build)?
+            .set_default("database.enable_sqlx_pool", true)
+            .map_err(ConfigError::Build)?
+            .set_default("database.sqlx_max_connections", 4)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.required", true)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.url", "redis://:redis@localhost:16379/0")
+            .map_err(ConfigError::Build)?
+            .set_default("redis.max_connections", 20)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.connect_timeout_secs", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.command_timeout_secs", 3)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.pool_timeout_secs", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.key_prefix", "dtp:dev")
             .map_err(ConfigError::Build)?
             .set_default("nats.url", "nats://localhost:14222")
             .map_err(ConfigError::Build)?
@@ -249,15 +272,70 @@ impl AppConfig {
         builder = override_if_set(builder, "API_BASE_URL", "http.api_base_url")?;
         builder = override_if_set(builder, "FRONTEND_BASE_URL", "http.frontend_base_url")?;
 
-        builder = override_if_set(builder, "POSTGRES_DB", "database.postgres_db")?;
-        builder = override_if_set(builder, "POSTGRES_USER", "database.postgres_user")?;
-        builder = override_if_set(builder, "POSTGRES_PASSWORD", "database.postgres_password")?;
-        builder = override_if_set(builder, "POSTGRES_HOST_PORT", "database.postgres_host_port")?;
         builder = override_if_set(builder, "DATABASE_URL", "database.url")?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_MAX_CONNECTIONS",
+            "database.max_connections",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_MIN_CONNECTIONS",
+            "database.min_connections",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_CONNECT_TIMEOUT_SECS",
+            "database.connect_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_ACQUIRE_TIMEOUT_SECS",
+            "database.acquire_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_IDLE_TIMEOUT_SECS",
+            "database.idle_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_MAX_LIFETIME_SECS",
+            "database.max_lifetime_secs",
+        )?;
+        builder = override_if_set(builder, "DATABASE_SQL_LOGGING", "database.sql_logging")?;
+        builder = override_if_set(builder, "DATABASE_AUTO_MIGRATE", "database.auto_migrate")?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_ENABLE_SQLX_POOL",
+            "database.enable_sqlx_pool",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_SQLX_MAX_CONNECTIONS",
+            "database.sqlx_max_connections",
+        )?;
 
-        builder = override_if_set(builder, "REDIS_PASSWORD", "redis.password")?;
-        builder = override_if_set(builder, "REDIS_HOST_PORT", "redis.host_port")?;
+        builder = override_if_set(builder, "REDIS_ENABLED", "redis.enabled")?;
+        builder = override_if_set(builder, "REDIS_REQUIRED", "redis.required")?;
         builder = override_if_set(builder, "REDIS_URL", "redis.url")?;
+        builder = override_if_set(builder, "REDIS_MAX_CONNECTIONS", "redis.max_connections")?;
+        builder = override_if_set(
+            builder,
+            "REDIS_CONNECT_TIMEOUT_SECS",
+            "redis.connect_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "REDIS_COMMAND_TIMEOUT_SECS",
+            "redis.command_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "REDIS_POOL_TIMEOUT_SECS",
+            "redis.pool_timeout_secs",
+        )?;
+        builder = override_if_set(builder, "REDIS_KEY_PREFIX", "redis.key_prefix")?;
 
         builder = override_if_set(builder, "NATS_HOST_PORT", "nats.host_port")?;
         builder = override_if_set(builder, "NATS_MONITOR_HOST_PORT", "nats.monitor_host_port")?;
@@ -406,21 +484,47 @@ impl AppConfig {
         require_non_empty("http.api_base_url", &self.http.api_base_url)?;
         require_non_empty("http.frontend_base_url", &self.http.frontend_base_url)?;
 
-        require_non_empty("database.url", &self.database.url)?;
-        require_non_empty("database.postgres_db", &self.database.postgres_db)?;
-        require_non_empty("database.postgres_user", &self.database.postgres_user)?;
-        require_non_empty(
-            "database.postgres_password",
-            &self.database.postgres_password,
+        require_non_empty("database.url", self.database.url.expose_secret())?;
+        require_positive_u64(
+            "database.max_connections",
+            u64::from(self.database.max_connections),
         )?;
-        require_port(
-            "database.postgres_host_port",
-            self.database.postgres_host_port,
+        require_positive_u64(
+            "database.min_connections",
+            u64::from(self.database.min_connections),
+        )?;
+        require_positive_u64(
+            "database.connect_timeout_secs",
+            self.database.connect_timeout_secs,
+        )?;
+        require_positive_u64(
+            "database.acquire_timeout_secs",
+            self.database.acquire_timeout_secs,
+        )?;
+        require_positive_u64(
+            "database.idle_timeout_secs",
+            self.database.idle_timeout_secs,
+        )?;
+        require_positive_u64(
+            "database.max_lifetime_secs",
+            self.database.max_lifetime_secs,
+        )?;
+        require_positive_u64(
+            "database.sqlx_max_connections",
+            u64::from(self.database.sqlx_max_connections),
         )?;
 
-        require_non_empty("redis.url", &self.redis.url)?;
-        require_non_empty("redis.password", &self.redis.password)?;
-        require_port("redis.host_port", self.redis.host_port)?;
+        require_non_empty("redis.url", self.redis.url.expose_secret())?;
+        require_positive_u64("redis.max_connections", self.redis.max_connections as u64)?;
+        require_positive_u64(
+            "redis.connect_timeout_secs",
+            self.redis.connect_timeout_secs,
+        )?;
+        require_positive_u64(
+            "redis.command_timeout_secs",
+            self.redis.command_timeout_secs,
+        )?;
+        require_positive_u64("redis.pool_timeout_secs", self.redis.pool_timeout_secs)?;
 
         require_non_empty("nats.url", &self.nats.url)?;
         require_port("nats.host_port", self.nats.host_port)?;
