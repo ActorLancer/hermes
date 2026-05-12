@@ -21,9 +21,19 @@ pub struct DbState {
 
 // 配置 SeaORM 和 SQLx 连接池参数并连接
 pub async fn connect_database(config: &DatabaseConfig) -> Result<DbState, InfraDbError> {
+    connect_database_with_schema(config, None).await
+}
+
+pub async fn connect_database_with_schema(
+    config: &DatabaseConfig,
+    schema: Option<&str>,
+) -> Result<DbState, InfraDbError> {
     let database_url = config.url.expose_secret();
 
     let mut options = ConnectOptions::new(database_url.to_owned());
+    if let Some(schema) = schema.filter(|v| !v.trim().is_empty()) {
+        options.set_schema_search_path(schema.to_string());
+    }
     options
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)

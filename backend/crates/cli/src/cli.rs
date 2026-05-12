@@ -2,6 +2,7 @@ use std::{net::IpAddr, path::PathBuf};
 
 use api_server::openapi::OpenApiOutputFormat;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use sea_orm_cli::MigrateSubcommands;
 
 #[derive(Debug, Parser)]
 #[command(name = "hermes-backend", version, about = "Hermes backend CLI")]
@@ -16,6 +17,8 @@ pub enum Commands {
     Serve(ServeArgs),
     /// OpenAPI-related tooling
     Openapi(OpenApiArgs),
+    /// Database-related tooling
+    Db(DbArgs),
 }
 
 #[derive(Debug, Args, Default)]
@@ -38,6 +41,42 @@ pub struct OpenApiArgs {
 pub enum OpenApiCommands {
     /// Export all OpenAPI documents to files
     Export(OpenApiExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DbArgs {
+    #[command(subcommand)]
+    pub command: DbCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DbCommands {
+    /// Run database migrations
+    Migrate(DbMigrateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DbMigrateArgs {
+    /// Show debug output while executing migration commands
+    #[arg(short = 'v', long, global = true)]
+    pub verbose: bool,
+    /// Migration source directory (used by init/generate)
+    #[arg(
+        short = 'd',
+        long,
+        env = "MIGRATION_DIR",
+        default_value = "crates/migration"
+    )]
+    pub migration_dir: String,
+    /// Database schema for PostgreSQL (default: public)
+    #[arg(short = 's', long, env = "DATABASE_SCHEMA")]
+    pub database_schema: Option<String>,
+    /// Database URL override
+    #[arg(short = 'u', long, env = "DATABASE_URL", hide_env_values = true)]
+    pub database_url: Option<String>,
+    /// Migration subcommand (default: up)
+    #[command(subcommand)]
+    pub command: Option<MigrateSubcommands>,
 }
 
 #[derive(Debug, Args)]

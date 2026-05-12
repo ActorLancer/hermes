@@ -8,7 +8,7 @@ pub mod repository;
 pub mod transaction;
 
 pub use config::DatabaseConfig;
-pub use connection::{DbState, connect_database};
+pub use connection::{DbState, connect_database, connect_database_with_schema};
 pub use error::InfraDbError;
 pub use health::{CheckState, HealthCheckResult, check_database_health};
 pub use migration::run_migrations;
