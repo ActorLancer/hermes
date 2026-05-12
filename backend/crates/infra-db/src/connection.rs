@@ -52,11 +52,11 @@ pub async fn connect_database_with_schema(
 
     let orm = Database::connect(options)
         .await
-        .map_err(|err| InfraDbError::Connect(err.to_string()))?;
+        .map_err(|err| InfraDbError::Connection(err.to_string()))?;
 
     orm.ping()
         .await
-        .map_err(|err| InfraDbError::Connect(err.to_string()))?;
+        .map_err(|err| InfraDbError::Connection(err.to_string()))?;
 
     let sqlx = if config.enable_sqlx_pool {
         let pool = PgPoolOptions::new()
@@ -67,12 +67,12 @@ pub async fn connect_database_with_schema(
             .max_lifetime(Duration::from_secs(config.max_lifetime_secs))
             .connect(database_url)
             .await
-            .map_err(|err| InfraDbError::Pool(err.to_string()))?;
+            .map_err(|err| InfraDbError::Connection(err.to_string()))?;
 
         sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(&pool)
             .await
-            .map_err(|err| InfraDbError::Pool(err.to_string()))?;
+            .map_err(|err| InfraDbError::Query(err.to_string()))?;
 
         info!(
             max_connections = config.sqlx_max_connections,

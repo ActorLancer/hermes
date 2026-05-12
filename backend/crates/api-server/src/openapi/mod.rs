@@ -91,3 +91,27 @@ pub fn write_all_openapi_files(path: impl AsRef<Path>, format: OpenApiOutputForm
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::{OpenApiOutputFormat, get_api_docs_registry, write_all_openapi_files};
+
+    #[test]
+    fn registry_contains_health_doc_provider() {
+        let registry = get_api_docs_registry();
+        assert!(!registry.is_empty());
+        assert_eq!(registry[0].get_name(), "HealthApiDoc");
+    }
+
+    #[test]
+    fn writes_openapi_files_for_all_registered_docs() {
+        let dir = tempdir().expect("temp dir");
+        write_all_openapi_files(dir.path(), OpenApiOutputFormat::Json)
+            .expect("openapi export should succeed");
+
+        let generated = dir.path().join("HealthApiDoc.json");
+        assert!(generated.exists());
+    }
+}

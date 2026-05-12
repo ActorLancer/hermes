@@ -9,6 +9,9 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Arc<DbState>,
     pub redis: Option<Arc<RedisState>>,
+    // TODO:
+    // Future business services (e.g. auth application service) can be added here
+    // as additional Arc fields without changing the router state type.
 }
 
 impl AppState {

@@ -190,6 +190,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_string_ex_sets_ttl() {
+        let redis = redis_state().await;
+        let key = "test:set_ex";
+        let full_key = redis.prefixed_key(key);
+
+        redis
+            .set_string_ex(key, "v1", Duration::from_secs(30))
+            .await
+            .expect("set ex should work");
+
+        let mut conn = redis.pool.get().await.expect("pool get should succeed");
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(full_key)
+            .query_async(&mut conn)
+            .await
+            .expect("ttl should be queryable");
+
+        assert!(ttl > 0);
+    }
+
+    #[tokio::test]
     async fn incr_with_ttl_sets_expiration() {
         let redis = redis_state().await;
         let key = "test:incr_ttl";
@@ -217,6 +238,44 @@ mod tests {
             .expect("ttl should be queryable");
 
         assert!(ttl > 0);
+    }
+
+    #[tokio::test]
+    async fn incr_with_ttl_does_not_reset_existing_ttl() {
+        let redis = redis_state().await;
+        let key = "test:incr_ttl_not_reset";
+        let full_key = redis.prefixed_key(key);
+        let _ = redis.del(key).await;
+
+        let first = redis
+            .incr_with_ttl(key, Duration::from_secs(30))
+            .await
+            .expect("first incr should work");
+        assert_eq!(first, 1);
+
+        let mut conn = redis.pool.get().await.expect("pool get should succeed");
+        let ttl_before: i64 = redis::cmd("TTL")
+            .arg(&full_key)
+            .query_async(&mut conn)
+            .await
+            .expect("ttl should be queryable");
+        assert!(ttl_before > 0);
+
+        let second = redis
+            .incr_with_ttl(key, Duration::from_secs(120))
+            .await
+            .expect("second incr should work");
+        assert_eq!(second, 2);
+
+        let ttl_after: i64 = redis::cmd("TTL")
+            .arg(&full_key)
+            .query_async(&mut conn)
+            .await
+            .expect("ttl should be queryable");
+
+        // If TTL is reset to 120, ttl_after would jump up close to 120.
+        assert!(ttl_after <= ttl_before);
+        assert!(ttl_after > 0);
     }
 
     #[tokio::test]

@@ -1,228 +1,277 @@
-你现在要在当前 Rust workspace 中实现“基础运行日志模块”。(请完整阅读 docs/design/basic-runtime-logging-design.md 文件）
+你现在是一个资深 Rust 后端架构开发 Agent，请在当前项目中完成“认证模块前置基础设施补强”阶段的开发实现。
 
-项目背景：
-这是一个数据交易平台，目前项目还处于早期阶段。当前已经完成：
-- cli-main 基本入口程序
-- api-service-health 基础骨架
-- domain-kernel-config 基础配置骨架
-- docker-compose 已部署 postgres、redis、minio、nats、anvil
+【项目背景】
+这是一个数据交易平台后端，使用 Rust workspace 多 crate 架构。当前后端已经完成基础可运行骨架，包括：
+- cli：命令入口，支持 serve/openapi/db migrate 等命令；
+- api-server：Axum Web 服务、健康检查、OpenAPI、路由装配、AppState；
+- infra-config：配置加载，支持 config/*.toml、环境变量覆盖、配置校验；
+- infra-observability：tracing 日志、HTTP trace、panic hook、脱敏；
+- infra-db：SeaORM 主连接、可选 SQLx pool、迁移、健康检查、pagination、transaction/repository/error 基础占位；
+- infra-redis：deadpool Redis、PING 健康检查、key prefix、常用 ops；
+- migration：SeaORM migration crate，目前只有 pgcrypto 初始迁移；
+- domain-kernel：目前基本还是占位，errors.rs 尚未形成可用错误模型。
 
-本次任务只实现“基础运行日志模块”，不要实现业务审计日志，不要实现 OpenTelemetry，不要引入 Loki/Grafana/Prometheus/Jaeger/Tempo，不要修改 docker-compose 增加观测服务。
+【本阶段目标】
+本阶段只做“认证模块之前的前置基础设施补强”，不要实现认证模块本身。
 
 目标：
-实现生产可用的基础运行日志能力，包括：
-1. tracing 初始化
-2. RUST_LOG / LOG_LEVEL 日志过滤
-3. LOG_FORMAT=pretty/json/compact
-4. LOG_OUTPUT=stdout/file/both
-5. 可选 rolling file，支持 never/minutely/hourly/daily
-6. HTTP request_id
-7. HTTP 访问日志
-8. 响应头回传 x-request-id
-9. panic hook 结构化日志
-10. 基础脱敏工具
-11. 错误日志辅助函数
-12. 所有代码 cargo fmt/check/test/clippy 通过
+1. 让 domain-kernel 形成最小可用领域基础；
+2. 让 infra-db 的事务能力可以被后续业务模块使用；
+3. 让 infra-db 具备稳定数据库错误映射；
+4. 让 api-server 的统一错误响应可以承载后续认证错误；
+5. 确认 AppState 可以扩展注入后续业务服务；
+6. 确认 infra-config / infra-redis / OpenAPI 的扩展点可用；
+7. 保证 fmt/check/test/clippy 全部通过。
 
-请根据当前项目实际目录结构实施，如果实际 crate 名称与下面描述略有不同，以当前项目为准，但不要大规模重构现有项目。
+【严格禁止范围】
+本阶段不要实现任何认证模块本身内容。禁止：
+- 不要新增 AuthConfig / JwtConfig / PasswordConfig / CookieConfig；
+- 不要新增 config/70-auth.toml；
+- 不要新增 users / user_credentials / refresh_tokens / login_attempts 等认证表；
+- 不要新增认证 migration；
+- 不要实现 JWT；
+- 不要实现 Argon2id 密码哈希；
+- 不要实现注册接口；
+- 不要实现登录接口；
+- 不要实现 /auth/me；
+- 不要实现 /auth/refresh；
+- 不要实现 /auth/logout；
+- 不要实现认证中间件；
+- 不要实现 RBAC 权限表；
+- 不要实现邮箱验证、忘记密码、重置密码；
+- 不要引入 NATS/outbox/邮件发送等异步业务能力。
 
-建议新增或修改的 crate：
-1. crates/domain-kernel-config
-   - 增加 logging.rs
-   - 定义 LoggingConfig、LogFormat、LogOutput、LogFileConfig、LogRotation
-   - 支持从环境变量读取：
-     APP_NAME
-     APP_VERSION
-     APP_ENV
-     RUST_LOG
-     LOG_FORMAT
-     LOG_OUTPUT
-     LOG_FILE_DIR
-     LOG_FILE_PREFIX
-     LOG_FILE_ROTATION
-     LOG_FILE_NON_BLOCKING
-   - 默认值：
-     APP_NAME=data-trading-platform
-     APP_ENV=local
-     RUST_LOG=info,tower_http=info,hyper=warn,h2=warn
-     LOG_FORMAT=pretty
-     LOG_OUTPUT=stdout
-     LOG_FILE_DIR=logs
-     LOG_FILE_PREFIX=api
-     LOG_FILE_ROTATION=daily
-     LOG_FILE_NON_BLOCKING=true
+【实施原则】
+1. 优先阅读现有代码，沿用项目已有风格。
+2. 只做最小必要改动，不要重写已有基础设施。
+3. 不要做过度抽象。
+4. domain-kernel 不允许依赖 Axum、SeaORM、Redis、api-server。
+5. app/api 层错误不能直接暴露底层数据库原始错误。
+6. 所有新增代码必须有合理单元测试。
+7. 所有改动不能破坏现有 CLI serve、health check、OpenAPI 导出、DB migrate。
+8. 如果当前项目已有类似能力，请补强现有实现，而不是重复新建一套。
 
-2. 新增 crates/infrastructure-observability
-   目录结构建议：
-   crates/infrastructure-observability/
-     Cargo.toml
-     src/lib.rs
-     src/config.rs
-     src/init.rs
-     src/http.rs
-     src/panic.rs
-     src/redact.rs
-     src/error.rs
+【需要重点阅读的文件】
+请先阅读：
+- docs/design/FoundationHardening_for_ Auth.md
+- backend/Cargo.toml
+- crates/domain-kernel/src/lib.rs
+- crates/domain-kernel/src/errors.rs
+- crates/infra-db/src/lib.rs
+- crates/infra-db/src/error.rs
+- crates/infra-db/src/transaction.rs
+- crates/infra-db/src/repository.rs
+- crates/api-server/src/error.rs
+- crates/api-server/src/state.rs
+- crates/api-server/src/router.rs
+- crates/infra-config/src/lib.rs
+- crates/infra-config/src/submodels.rs
+- crates/infra-config/src/validator.rs
+- crates/infra-redis/src/key.rs
+- crates/infra-redis/src/ops.rs
+- crates/api-server/src/openapi/mod.rs
+- crates/api-server/src/openapi/health.rs
+- crates/migration/src/lib.rs
 
-   依赖建议：
-   tracing
-   tracing-subscriber
-   tracing-appender
-   tracing-log
-   tracing-error
-   tower
-   tower-http
-   axum
-   uuid
-   serde
-   serde_json
-   time
-   thiserror
-   anyhow
+【任务 1：补齐 domain-kernel 最小能力】
+在 crates/domain-kernel/src 中补齐：
+- errors.rs
+- id.rs
+- time.rs
+- validation.rs
+- lib.rs exports
 
-   Cargo.toml 中优先使用 workspace.dependencies，如果当前 workspace 已经集中管理依赖，则沿用 workspace 风格。
+要求：
+1. 提供 DomainError 和 DomainResult<T>。
+2. DomainError 至少支持：
+   - Validation { field, code, message }
+   - InvariantViolation { code, message }
+   - InvalidState { code, message }
+   - Conflict { code, message }
+   - NotFound { resource }
+3. 提供 TypedUuid<T>，基于 uuid::Uuid，支持：
+   - new()
+   - from_uuid()
+   - as_uuid()
+   - Clone / Copy / Debug / Eq / Hash / Serialize / Deserialize
+4. 提供 time 工具：
+   - Timestamp 类型别名或 wrapper
+   - now_utc()
+   - expires_at_after_seconds(seconds)
+5. 提供基础 validation helper：
+   - ensure_not_blank(field, value)
+   - ensure_max_len(field, value, max)
+6. 不要在 domain-kernel 中实现 UserId、AuthError、Password、Email 等认证/用户专属类型。
+7. 为以上能力补单元测试。
 
-3. infrastructure-observability::init
-   实现：
-   pub fn init_observability(config: LoggingConfig) -> Result<ObservabilityGuard, ObservabilityError>
+【任务 2：补强 infra-db 错误模型】
+在 crates/infra-db/src/error.rs 中补强或实现：
+- InfraDbError
+- InfraDbResult<T>
+- From<sea_orm::DbErr>
 
-   要求：
-   - 使用 tracing_subscriber::registry()
-   - 使用 EnvFilter
-   - 支持 pretty/json/compact
-   - 支持 stdout/file/both
-   - file 输出使用 tracing_appender::rolling
-   - file 输出支持 never/minutely/hourly/daily
-   - file 输出默认使用 tracing_appender::non_blocking
-   - 返回 ObservabilityGuard，内部持有 tracing_appender::non_blocking::WorkerGuard，防止日志丢失
-   - 不要让 WorkerGuard 提前 drop
-   - 初始化 tracing 失败时返回错误，不要 panic
-   - 如果多次初始化可能失败，需要给出清晰错误处理
+InfraDbError 至少支持：
+- Connection(String)
+- Transaction(String)
+- Query(String)
+- UniqueViolation { constraint: Option<String> }
+- ForeignKeyViolation { constraint: Option<String> }
+- NotNullViolation { column: Option<String> }
+- NotFound { resource: &'static str }
+- Migration(String)
+- Unknown(String)
 
-4. infrastructure-observability::http
-   实现 HTTP observability layer：
-   - 使用 tower-http 的 request-id 和 trace 功能
-   - 使用 x-request-id
-   - 如果请求已有 x-request-id，则复用
-   - 如果没有，则用 UUID v4 生成
-   - 响应头必须回传 x-request-id
-   - TraceLayer 必须能记录：
-     request_id
-     method
-     uri
-     version
-     user_agent
-     status_code
-     latency_ms
-   - span 中预留：
-     user_id = Empty
-     tenant_id = Empty
-     role = Empty
+要求：
+1. 尽量从 SeaORM/Postgres 错误中识别 unique / foreign key / not null。
+2. 如果当前错误类型不方便精确识别，可以先做保守映射，但要保留这些变体。
+3. 不要让底层 SeaORM 错误直接穿透到 api-server。
+4. 补充 Display / mapping 的单元测试。
 
-   注意中间件顺序：
-   SetRequestIdLayer -> TraceLayer -> PropagateRequestIdLayer
-   也就是必须先生成/读取 request id，再让 TraceLayer 创建 span，最后回写 response header。
+【任务 3：补强 infra-db 事务能力】
+在 crates/infra-db/src/transaction.rs 中补强：
+1. 提供 begin_transaction(db: &DatabaseConnection) -> InfraDbResult<DatabaseTransaction>。
+2. 如果当前项目已有 Db wrapper，则为 wrapper 提供 begin() 方法。
+3. 事务实现应基于 SeaORM 的 TransactionTrait。
+4. 不要实现复杂 UnitOfWork。
+5. 不要实现 outbox。
+6. 不要实现任何用户/认证 repository。
+7. 在 repository.rs 中写清 repository 约定：
+   - repository 方法应尽量接收 impl ConnectionTrait；
+   - repository 不负责 HTTP 错误；
+   - repository 不负责业务规则；
+   - repository 应将底层错误映射为 InfraDbError；
+   - repository 不依赖 api-server。
 
-   如果返回类型太复杂，允许把 layer 构造逻辑直接内联到 api-service-health 的 router 中；优先保证 cargo check 通过。
+【任务 4：补强 api-server 统一错误响应】
+在 crates/api-server/src/error.rs 中检查并补强统一错误响应。
 
-5. infrastructure-observability::panic
-   实现：
-   pub fn install_panic_hook()
-   要求 panic 时输出结构化 error 日志，包含：
-   panic.message
-   panic.file
-   panic.line
-   panic.column
+要求：
+1. ApiErrorResponse 至少包含：
+   - code: String
+   - message: String
+   - request_id: Option<String>
+   - details: Option<serde_json::Value>
+2. ApiError 至少能表达：
+   - 400 Bad Request
+   - 401 Unauthorized
+   - 403 Forbidden
+   - 404 Not Found
+   - 409 Conflict
+   - 422 Unprocessable Entity
+   - 429 Too Many Requests
+   - 500 Internal Server Error
+3. 实现 IntoResponse。
+4. 不要在响应中泄露内部数据库错误、堆栈、secret、token。
+5. 保持现有 health 接口兼容。
+6. 补测试，验证每类 ApiError 对应正确 HTTP status 和 JSON code。
 
-6. infrastructure-observability::redact
-   实现：
-   pub fn redact_secret(value: &str) -> &'static str
-   pub fn mask_token(value: &str) -> String
+【任务 5：确认 AppState 可扩展】
+检查 crates/api-server/src/state.rs。
 
-   要求：
-   - password/token/authorization/cookie/database_url/private_key 等敏感数据不能原文输出
-   - 添加单元测试
+要求：
+1. AppState 必须可 Clone。
+2. AppState 必须继续支持当前 config/db/redis。
+3. 保持 router.with_state(state) 可用。
+4. 不要新增 AuthState。
+5. 可以添加注释或轻量结构，为后续注入 auth service 留出空间。
+6. 不要破坏现有 app.rs 启动流程。
 
-7. infrastructure-observability::error
-   实现简单错误日志辅助函数，例如：
-   pub fn log_error<E: std::fmt::Display>(error: E, operation: &'static str)
+【任务 6：确认 infra-config 扩展能力】
+检查 infra-config：
+- lib.rs
+- submodels.rs
+- validator.rs
 
-8. cli-main 接入
-   在 main 函数最早阶段：
-   - 读取 AppConfig / LoggingConfig
-   - 调用 infrastructure_observability::init_observability(...)
-   - 用变量持有返回的 ObservabilityGuard，例如：
-     let _observability_guard = init_observability(config.logging.clone())?;
-   - 调用 install_panic_hook()
-   - 输出 application starting 日志
-   - 启动 axum server 时输出 listening 日志
+要求：
+1. 不要新增 AuthConfig。
+2. 不要新增 70-auth.toml。
+3. 确认当前配置加载机制支持未来新增 config/*.toml。
+4. 如果缺少测试，请补一个不会引入 auth 字段的配置合并/校验测试。
+5. 保持现有配置文件兼容。
 
-9. api-service-health 接入
-   - 确保 /health 可以正常访问
-   - Router 挂载 HTTP observability layer
-   - GET /health 返回 200
-   - 响应头包含 x-request-id
-   - 请求完成后日志中包含 method、uri、status_code、latency_ms、request_id
+【任务 7：确认 infra-redis key/ops 能力】
+检查 infra-redis：
+- key.rs
+- ops.rs
 
-10. 测试
-   必须新增或完善测试：
-   - LoggingConfig 默认值测试
-   - LogFormat / LogOutput / LogRotation 解析测试
-   - redact_secret / mask_token 测试
-   - /health 响应 200 测试
-   - /health 响应头包含 x-request-id 测试
-   - 请求自带 x-request-id 时响应复用该 request id 的测试
+要求：
+1. 确认或补齐：
+   - set string with ttl
+   - get string
+   - delete key
+   - incr_with_ttl
+   - key prefix 拼接
+2. incr_with_ttl 语义：
+   - key 不存在时 INCR 后设置 EXPIRE；
+   - key 已存在时 INCR，不重置 TTL。
+3. 不要实现 auth 专属 key。
+4. Redis 集成测试如果依赖外部服务，可标记 ignored；纯函数测试必须正常运行。
 
-11. 验收命令
-   完成后必须运行并修复所有问题：
-   cargo fmt --all
-   cargo check --workspace
-   cargo test --workspace
-   cargo clippy --workspace --all-targets -- -D warnings
+【任务 8：确认 OpenAPI 扩展点】
+检查 api-server/openapi：
+- mod.rs
+- health.rs
 
-12. 手动验收命令
-   stdout + pretty：
-   RUST_LOG=debug LOG_FORMAT=pretty LOG_OUTPUT=stdout cargo run -p cli-main
+要求：
+1. 不要新增 auth.rs。
+2. 不要新增 bearerAuth。
+3. 确认 OpenAPI 构建方式后续可以追加 tag/path/schema/security scheme。
+4. 保持现有 OpenAPI 导出命令可用。
+5. 不破坏 Swagger UI。
 
-   请求：
-   curl -i http://127.0.0.1:8080/health
+【依赖要求】
+如果 workspace 已有依赖，优先使用 workspace 版本。
+如缺少，可在 workspace dependencies 中补充：
+- thiserror
+- serde
+- serde_json
+- uuid，features 至少包含 serde 和 v7
+- time，features 至少包含 serde/formatting/parsing，按现有项目风格决定
+- sea-orm
+- axum
+- utoipa
+- tracing
 
-   期望：
-   - HTTP 200
-   - 响应头存在 x-request-id
-   - 终端日志包含 http request completed
-   - 日志包含 method=GET、uri=/health、status_code=200、latency_ms、request_id
+不要新增认证相关依赖：
+- 不要新增 argon2
+- 不要新增 jsonwebtoken
+- 不要新增 hmac/sha2/base64ct
+- 不要新增 lettre
+除非它们已经存在，也不要在本阶段使用它们。
 
-   file + json：
-   LOG_FORMAT=json LOG_OUTPUT=file LOG_FILE_DIR=logs LOG_FILE_ROTATION=daily cargo run -p cli-main
+【测试与质量门禁】
+完成后必须执行并修复所有问题：
+1. cargo fmt --all -- --check
+2. cargo check --workspace
+3. cargo test --workspace
+4. cargo clippy --workspace --all-targets -- -D warnings
 
-   期望：
-   - logs/ 下生成日志文件
-   - 日志为 JSON 格式
+如果项目当前有已知命令，也请验证：
+- cargo run -p cli -- openapi
+- cargo run -p cli -- db status
+- cargo run -p cli -- serve
 
-   both：
-   LOG_FORMAT=json LOG_OUTPUT=both LOG_FILE_DIR=logs cargo run -p cli-main
+如果某命令依赖本地 PostgreSQL/Redis 未启动，请说明原因，但代码层面的 check/test/clippy 必须通过。
 
-   期望：
-   - 终端有日志
-   - logs/ 下也有日志文件
+【最终交付内容】
+请完成代码实现后，输出：
+1. 修改了哪些文件；
+2. 每个文件做了什么；
+3. 新增了哪些依赖；
+4. 新增了哪些测试；
+5. 哪些内容明确没有实现，因为它们属于后续认证模块；
+6. 质量门禁执行结果；
+7. 下一阶段建议进入 AuthConfig + 认证表 + domain-user + app-auth + auth routes。
 
-实现限制：
-- 不要实现 audit_logs 表
-- 不要实现业务审计日志
-- 不要实现 OpenTelemetry
-- 不要新增 Loki/Grafana/Prometheus/Jaeger/Tempo 等容器
-- 不要大规模重构业务目录
-- 不要在日志中打印 password、token、authorization、cookie、database_url、private_key、mnemonic、MinIO secret 等敏感数据
-- 优先保证代码简单、清晰、可编译、可测试
-
-完成标准：
-- cargo fmt/check/test/clippy 全部通过
-- cli-main 启动日志正常
-- /health 访问日志正常
-- x-request-id 生成与传播正常
-- pretty/json/compact 三种格式可配置
-- stdout/file/both 三种输出可配置
-- rolling file 可配置
-- panic hook 可用
-- 脱敏工具有测试
+【验收标准】
+本任务完成后必须满足：
+1. domain-kernel 具备最小可用领域基础。
+2. infra-db 事务可以被后续 repository 使用。
+3. infra-db 错误模型稳定，不直接暴露底层数据库错误。
+4. api-server 统一错误响应支持 400/401/403/404/409/422/429/500。
+5. AppState 后续可以扩展注入认证服务。
+6. infra-config 可继续扩展配置模块。
+7. infra-redis key/ops 能支撑后续认证限流和短期缓存。
+8. OpenAPI 现有能力不被破坏。
+9. 没有实现认证模块本身。
+10. fmt/check/test/clippy 全部通过。

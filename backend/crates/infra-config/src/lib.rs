@@ -593,6 +593,8 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    use config::{File, FileFormat};
+
     use super::{AppConfig, AppEnv, LogFormat, LogOutput, LogRotation};
     use crate::errors::ConfigError;
 
@@ -643,5 +645,18 @@ mod tests {
             ConfigError::Deserialize(_) => {}
             other => panic!("unexpected error type: {other:?}"),
         }
+    }
+
+    #[test]
+    fn later_toml_sources_override_earlier_sources() {
+        let base = AppConfig::base_builder().expect("base builder");
+        let settings = base
+            .add_source(File::from_str("http.port = 8080", FileFormat::Toml))
+            .add_source(File::from_str("http.port = 18080", FileFormat::Toml))
+            .build()
+            .expect("settings should build");
+
+        let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
+        assert_eq!(cfg.http.port, 18080);
     }
 }
