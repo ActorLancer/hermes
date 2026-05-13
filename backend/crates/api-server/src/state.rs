@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use app_auth::AuthService;
+use app_authz::DefaultAuthorizationService;
 use infra_config::AppConfig;
 use infra_db::DbState;
 use infra_redis::RedisState;
@@ -11,6 +12,7 @@ pub struct AppState {
     pub db: Arc<DbState>,
     pub redis: Option<Arc<RedisState>>,
     pub auth_service: Arc<AuthService>,
+    pub authz_service: Arc<DefaultAuthorizationService>,
 }
 
 impl AppState {
@@ -19,12 +21,14 @@ impl AppState {
         db: DbState,
         redis: Option<RedisState>,
         auth_service: AuthService,
+        authz_service: DefaultAuthorizationService,
     ) -> Self {
         Self {
             config: Arc::new(config),
             db: Arc::new(db),
             redis: redis.map(Arc::new),
             auth_service: Arc::new(auth_service),
+            authz_service: Arc::new(authz_service),
         }
     }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "app-authz"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain-authz = { path = "../domain-authz" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

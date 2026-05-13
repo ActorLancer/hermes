@@ -9,6 +9,11 @@ infra-config = { path = "../infra-config" }
 infra-db = { path = "../infra-db" }
 infra-nats = { path = "../infra-nats" }
 infra-outbox-pg = { path = "../infra-outbox-pg" }
+infra-authz-redis = { path = "../infra-authz-redis" }
+infra-redis = { path = "../infra-redis" }
+domain-authz = { path = "../domain-authz" }
+domain-events = { path = "../domain-events" }
+app-authz = { path = "../app-authz" }
 anyhow.workspace = true
 axum.workspace = true
 tokio.workspace = true
@@ -18,6 +23,7 @@ uuid.workspace = true
 clap.workspace = true
 sqlx.workspace = true
 futures-util.workspace = true
+async-trait.workspace = true
 
 [lib]
 name = "worker_main"

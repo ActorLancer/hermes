@@ -1,0 +1,1239 @@
+use std::{collections::HashSet, sync::Arc};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::warn;
+use uuid::Uuid;
+
+use domain_authz::{
+    Actor, AuthzDecision, AuthzError, AuthzRequest, PermissionCode, ResourceContext, ResourceKind,
+    ResourceSensitivity, RoleCode,
+};
+
+use crate::ports::{AuthzCache, AuthzRepository, DecisionLogInput, ResourceResolver};
+
+#[async_trait]
+pub trait AuthorizationService: Send + Sync {
+    async fn can(&self, req: AuthzRequest) -> Result<AuthzDecision, AuthzError>;
+    async fn require(&self, req: AuthzRequest) -> Result<(), AuthzError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct PermissionSnapshot {
+    pub user_id: Uuid,
+    pub roles: Vec<RoleCode>,
+    pub permissions: Vec<PermissionCode>,
+    pub policy_version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleAssignmentView {
+    pub role_code: RoleCode,
+}
+
+#[derive(Clone, Default)]
+pub struct StubAssetResourceResolver;
+
+#[async_trait]
+impl ResourceResolver for StubAssetResourceResolver {
+    async fn resolve(
+        &self,
+        _resource: &domain_authz::ResourceRef,
+    ) -> Result<ResourceContext, AuthzError> {
+        Err(AuthzError::ResourceNotFoundOrHidden)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct TestResourceResolver {
+    pub context: Option<ResourceContext>,
+}
+
+#[async_trait]
+impl ResourceResolver for TestResourceResolver {
+    async fn resolve(
+        &self,
+        _resource: &domain_authz::ResourceRef,
+    ) -> Result<ResourceContext, AuthzError> {
+        self.context
+            .clone()
+            .ok_or(AuthzError::ResourceNotFoundOrHidden)
+    }
+}
+
+#[derive(Clone)]
+pub struct DefaultAuthorizationService {
+    pub repo: Arc<dyn AuthzRepository>,
+    pub cache: Option<Arc<dyn AuthzCache>>,
+    pub resolver: Arc<dyn ResourceResolver>,
+    pub cache_user_roles_ttl_seconds: u64,
+    pub cache_user_permissions_ttl_seconds: u64,
+    pub cache_resource_grants_ttl_seconds: u64,
+    pub cache_policy_version_ttl_seconds: u64,
+    pub audit_deny_enabled: bool,
+    pub audit_admin_action_enabled: bool,
+}
+
+impl DefaultAuthorizationService {
+    pub async fn get_user_permission_snapshot(
+        &self,
+        user_id: Uuid,
+    ) -> Result<PermissionSnapshot, AuthzError> {
+        let policy_version = self.policy_version().await?;
+        let roles = self.load_roles(user_id, policy_version).await?;
+        let permissions = self.load_permissions(user_id, policy_version).await?;
+        Ok(PermissionSnapshot {
+            user_id,
+            roles,
+            permissions,
+            policy_version,
+        })
+    }
+
+    pub async fn list_roles(&self) -> Result<Vec<crate::ports::RoleRecord>, AuthzError> {
+        self.repo.list_roles().await
+    }
+
+    pub async fn list_permissions(
+        &self,
+    ) -> Result<Vec<crate::ports::PermissionRecord>, AuthzError> {
+        self.repo.list_permissions().await
+    }
+
+    pub async fn list_user_roles(&self, user_id: Uuid) -> Result<Vec<RoleCode>, AuthzError> {
+        self.repo.list_user_roles(user_id).await
+    }
+
+    pub async fn assign_role(
+        &self,
+        actor: &Actor,
+        user_id: Uuid,
+        role_code: RoleCode,
+        reason: Option<&str>,
+    ) -> Result<(), AuthzError> {
+        if user_id == actor.user_id && role_code == RoleCode::Admin {
+            return Err(AuthzError::Forbidden(
+                "cannot self assign admin".to_string(),
+            ));
+        }
+        self.repo
+            .assign_role(user_id, role_code, actor.user_id, reason)
+            .await
+    }
+
+    pub async fn revoke_role(
+        &self,
+        actor: &Actor,
+        user_id: Uuid,
+        role_code: RoleCode,
+        reason: Option<&str>,
+    ) -> Result<(), AuthzError> {
+        if user_id == actor.user_id && role_code == RoleCode::Admin {
+            return Err(AuthzError::Forbidden(
+                "cannot self revoke admin role".to_string(),
+            ));
+        }
+        self.repo
+            .revoke_role(user_id, role_code, actor.user_id, reason)
+            .await
+    }
+
+    async fn policy_version(&self) -> Result<i64, AuthzError> {
+        if let Some(cache) = &self.cache {
+            match cache.get_policy_version().await {
+                Ok(Some(version)) => return Ok(version),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "authz cache get policy version failed, fallback db")
+                }
+            }
+        }
+
+        let version = self.repo.get_policy_version().await?;
+        if let Some(cache) = &self.cache {
+            if let Err(err) = cache
+                .set_policy_version(version, self.cache_policy_version_ttl_seconds)
+                .await
+            {
+                warn!(error = %err, "authz cache set policy version failed");
+            }
+        }
+        Ok(version)
+    }
+
+    async fn load_roles(&self, user_id: Uuid, version: i64) -> Result<Vec<RoleCode>, AuthzError> {
+        if let Some(cache) = &self.cache {
+            match cache.get_user_roles(user_id, version).await {
+                Ok(Some(roles)) => return Ok(roles),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, user_id = %user_id, "authz cache get roles failed, fallback db")
+                }
+            }
+        }
+
+        let roles = self.repo.load_user_roles(user_id).await?;
+        if let Some(cache) = &self.cache {
+            if let Err(err) = cache
+                .set_user_roles(user_id, version, &roles, self.cache_user_roles_ttl_seconds)
+                .await
+            {
+                warn!(error = %err, user_id = %user_id, "authz cache set roles failed");
+            }
+        }
+        Ok(roles)
+    }
+
+    async fn load_permissions(
+        &self,
+        user_id: Uuid,
+        version: i64,
+    ) -> Result<Vec<PermissionCode>, AuthzError> {
+        if let Some(cache) = &self.cache {
+            match cache.get_user_permissions(user_id, version).await {
+                Ok(Some(permissions)) => return Ok(permissions),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, user_id = %user_id, "authz cache get permissions failed, fallback db")
+                }
+            }
+        }
+
+        let permissions = self.repo.load_user_permissions(user_id).await?;
+        if let Some(cache) = &self.cache {
+            if let Err(err) = cache
+                .set_user_permissions(
+                    user_id,
+                    version,
+                    &permissions,
+                    self.cache_user_permissions_ttl_seconds,
+                )
+                .await
+            {
+                warn!(error = %err, user_id = %user_id, "authz cache set permissions failed");
+            }
+        }
+        Ok(permissions)
+    }
+
+    fn is_sensitive_action(action: &str) -> bool {
+        const SENSITIVE: &[&str] = &[
+            "asset:create",
+            "asset:update_own",
+            "asset:submit_review_own",
+            "asset:approve",
+            "asset:reject",
+            "asset:suspend",
+            "asset_file:upload_own",
+            "asset_file:download_raw_own",
+            "authz:role_assign",
+            "authz:role_revoke",
+        ];
+        SENSITIVE.contains(&action)
+    }
+
+    fn should_log_decision(&self, decision: &AuthzDecision, actor: &Actor, action: &str) -> bool {
+        (!decision.allowed && self.audit_deny_enabled)
+            || (self.audit_admin_action_enabled
+                && actor.roles.contains(&RoleCode::Admin)
+                && Self::is_sensitive_action(action))
+    }
+
+    fn state_guard_denies(context: &ResourceContext, action: &str) -> bool {
+        let Some(status) = context.status.as_deref() else {
+            return false;
+        };
+
+        if context.kind == ResourceKind::Asset && action == "asset:update_own" {
+            return matches!(status, "approved" | "published" | "suspended");
+        }
+
+        false
+    }
+
+    async fn load_resource_context(
+        &self,
+        req: &AuthzRequest,
+    ) -> Result<Option<ResourceContext>, AuthzError> {
+        if req.resource.id.is_none() {
+            return Ok(None);
+        }
+        if let Some(ctx) = &req.context {
+            return Ok(Some(ctx.clone()));
+        }
+
+        let resolved = self.resolver.resolve(&req.resource).await?;
+        Ok(Some(resolved))
+    }
+
+    async fn maybe_log(&self, actor: &Actor, req: &AuthzRequest, decision: &AuthzDecision) {
+        if !self.should_log_decision(decision, actor, &req.action) {
+            return;
+        }
+
+        let input = DecisionLogInput {
+            decision: if decision.allowed { "allow" } else { "deny" },
+            reason_code: decision.reason_code.clone(),
+            reason_detail: decision.reason_detail.clone(),
+            actor_user_id: Some(actor.user_id),
+            actor_roles: actor.roles.iter().map(ToString::to_string).collect(),
+            action: req.action.clone(),
+            resource_kind: Some(req.resource.kind.as_str().to_string()),
+            resource_id: req.resource.id,
+            request_id: None,
+            correlation_id: None,
+            metadata: json!({}),
+        };
+
+        if let Err(err) = self.repo.insert_decision_log(input).await {
+            warn!(error = %err, "authz decision log write failed");
+        }
+    }
+}
+
+#[async_trait]
+impl AuthorizationService for DefaultAuthorizationService {
+    async fn can(&self, req: AuthzRequest) -> Result<AuthzDecision, AuthzError> {
+        if req.action.trim().is_empty() {
+            return Err(AuthzError::UnknownPermission("blank action".to_string()));
+        }
+
+        let Some(actor) = req.actor.clone() else {
+            return Err(AuthzError::Unauthorized);
+        };
+        if !actor.is_active {
+            let decision = AuthzDecision::deny("actor_inactive", None);
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        if Self::is_sensitive_action(&req.action) && !actor.is_email_verified {
+            let decision = AuthzDecision::deny("email_not_verified", None);
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        let version = self.policy_version().await?;
+        let roles = self.load_roles(actor.user_id, version).await?;
+        if roles.is_empty() {
+            let decision = AuthzDecision::deny("no_active_role", None);
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        let permissions = self.load_permissions(actor.user_id, version).await?;
+        let permission_set: HashSet<&str> = permissions.iter().map(|p| p.as_str()).collect();
+
+        if !permission_set.contains(req.action.as_str()) {
+            let decision = AuthzDecision::deny("permission_missing", None);
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        if roles.contains(&RoleCode::Admin)
+            && matches!(
+                req.action.as_str(),
+                "asset_file:download_raw_own" | "asset_file:download_raw_purchased"
+            )
+        {
+            let decision = AuthzDecision::deny(
+                "admin_raw_data_forbidden",
+                Some("admin cannot download raw data".to_string()),
+            );
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        if req.resource.id.is_none() {
+            let decision = AuthzDecision::allow("rbac_allow");
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        if let Some(context) = self.load_resource_context(&req).await? {
+            if Self::state_guard_denies(&context, &req.action) {
+                let decision = AuthzDecision::deny("resource_state_forbidden", None);
+                self.maybe_log(&actor, &req, &decision).await;
+                return Ok(decision);
+            }
+
+            if req.action.ends_with("_own")
+                && context.owner_user_id.is_some()
+                && context.owner_user_id != Some(actor.user_id)
+            {
+                let decision = AuthzDecision::deny("resource_owner_mismatch", None);
+                self.maybe_log(&actor, &req, &decision).await;
+                return Ok(decision);
+            }
+
+            if context.sensitivity == ResourceSensitivity::RawData
+                && roles.contains(&RoleCode::Admin)
+            {
+                let decision = AuthzDecision::deny(
+                    "admin_raw_data_forbidden",
+                    Some("admin cannot access raw data sensitivity resources".to_string()),
+                );
+                self.maybe_log(&actor, &req, &decision).await;
+                return Ok(decision);
+            }
+
+            if let Some(resource_id) = context.id {
+                let grants = if let Some(cache) = &self.cache {
+                    match cache
+                        .get_resource_grants(context.kind, resource_id, version)
+                        .await
+                    {
+                        Ok(Some(v)) => v,
+                        Ok(None) => {
+                            let values = self
+                                .repo
+                                .load_resource_grants(context.kind, resource_id)
+                                .await?;
+                            let _ = cache
+                                .set_resource_grants(
+                                    context.kind,
+                                    resource_id,
+                                    version,
+                                    &values,
+                                    self.cache_resource_grants_ttl_seconds,
+                                )
+                                .await;
+                            values
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "authz cache get resource grants failed, fallback db");
+                            self.repo
+                                .load_resource_grants(context.kind, resource_id)
+                                .await?
+                        }
+                    }
+                } else {
+                    self.repo
+                        .load_resource_grants(context.kind, resource_id)
+                        .await?
+                };
+
+                let grant_allow = grants.iter().any(|g| {
+                    g.principal_user_id == Some(actor.user_id)
+                        || g.principal_role_code
+                            .as_ref()
+                            .map(|r| roles.contains(r))
+                            .unwrap_or(false)
+                }) && grants
+                    .iter()
+                    .any(|g| g.actions.is_empty() || g.actions.iter().any(|a| a == &req.action));
+
+                if grant_allow {
+                    let decision = AuthzDecision::allow("resource_grant_allow");
+                    self.maybe_log(&actor, &req, &decision).await;
+                    return Ok(decision);
+                }
+            }
+            // All resource-level checks passed (state guard, ownership, sensitivity).
+            let decision = AuthzDecision::allow("rbac_allow");
+            self.maybe_log(&actor, &req, &decision).await;
+            return Ok(decision);
+        }
+
+        Ok(AuthzDecision::deny(
+            "no_matching_rule",
+            Some("no authorization rule granted access".to_string()),
+        ))
+    }
+
+    async fn require(&self, req: AuthzRequest) -> Result<(), AuthzError> {
+        let decision = self.can(req).await?;
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(AuthzError::Forbidden(decision.reason_code))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Mutex};
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::ports::{
+        AuthzCache, AuthzRepository, PermissionRecord, PolicyMutationInput, PrincipalKind,
+        ResourceGrantRecord, ResourceResolver, RoleRecord,
+    };
+
+    #[derive(Default)]
+    struct MockRepo {
+        roles: Mutex<HashMap<Uuid, Vec<RoleCode>>>,
+        perms: Mutex<HashMap<Uuid, Vec<PermissionCode>>>,
+    }
+
+    #[async_trait]
+    impl AuthzRepository for MockRepo {
+        async fn load_user_roles(&self, user_id: Uuid) -> Result<Vec<RoleCode>, AuthzError> {
+            Ok(self
+                .roles
+                .lock()
+                .expect("lock")
+                .get(&user_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn load_user_permissions(
+            &self,
+            user_id: Uuid,
+        ) -> Result<Vec<PermissionCode>, AuthzError> {
+            Ok(self
+                .perms
+                .lock()
+                .expect("lock")
+                .get(&user_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn list_roles(&self) -> Result<Vec<RoleRecord>, AuthzError> {
+            Ok(vec![])
+        }
+
+        async fn list_permissions(&self) -> Result<Vec<PermissionRecord>, AuthzError> {
+            Ok(vec![])
+        }
+
+        async fn list_user_roles(&self, _user_id: Uuid) -> Result<Vec<RoleCode>, AuthzError> {
+            Ok(vec![])
+        }
+
+        async fn assign_role(
+            &self,
+            _user_id: Uuid,
+            _role_code: RoleCode,
+            _assigned_by: Uuid,
+            _reason: Option<&str>,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+
+        async fn revoke_role(
+            &self,
+            _user_id: Uuid,
+            _role_code: RoleCode,
+            _revoked_by: Uuid,
+            _reason: Option<&str>,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+
+        async fn load_resource_grants(
+            &self,
+            _resource_kind: ResourceKind,
+            _resource_id: Uuid,
+        ) -> Result<Vec<ResourceGrantRecord>, AuthzError> {
+            Ok(vec![])
+        }
+
+        async fn grant_resource(&self, _input: PolicyMutationInput) -> Result<(), AuthzError> {
+            Ok(())
+        }
+
+        async fn revoke_resource_grant(
+            &self,
+            _input: PolicyMutationInput,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+
+        async fn insert_decision_log(&self, _input: DecisionLogInput) -> Result<(), AuthzError> {
+            Ok(())
+        }
+
+        async fn get_policy_version(&self) -> Result<i64, AuthzError> {
+            Ok(1)
+        }
+
+        async fn increment_policy_version(
+            &self,
+            _input: PolicyMutationInput,
+        ) -> Result<i64, AuthzError> {
+            Ok(2)
+        }
+    }
+
+    struct NoopCache;
+
+    #[async_trait]
+    impl AuthzCache for NoopCache {
+        async fn get_user_roles(
+            &self,
+            _user_id: Uuid,
+            _version: i64,
+        ) -> Result<Option<Vec<RoleCode>>, AuthzError> {
+            Ok(None)
+        }
+        async fn set_user_roles(
+            &self,
+            _user_id: Uuid,
+            _version: i64,
+            _roles: &[RoleCode],
+            _ttl_seconds: u64,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn del_user_roles(&self, _user_id: Uuid) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn get_user_permissions(
+            &self,
+            _user_id: Uuid,
+            _version: i64,
+        ) -> Result<Option<Vec<PermissionCode>>, AuthzError> {
+            Ok(None)
+        }
+        async fn set_user_permissions(
+            &self,
+            _user_id: Uuid,
+            _version: i64,
+            _permissions: &[PermissionCode],
+            _ttl_seconds: u64,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn del_user_permissions(&self, _user_id: Uuid) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn get_resource_grants(
+            &self,
+            _resource_kind: ResourceKind,
+            _resource_id: Uuid,
+            _version: i64,
+        ) -> Result<Option<Vec<ResourceGrantRecord>>, AuthzError> {
+            Ok(None)
+        }
+        async fn set_resource_grants(
+            &self,
+            _resource_kind: ResourceKind,
+            _resource_id: Uuid,
+            _version: i64,
+            _grants: &[ResourceGrantRecord],
+            _ttl_seconds: u64,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn get_policy_version(&self) -> Result<Option<i64>, AuthzError> {
+            Ok(None)
+        }
+        async fn set_policy_version(
+            &self,
+            _version: i64,
+            _ttl_seconds: u64,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn invalidate_user(&self, _user_id: Uuid) -> Result<(), AuthzError> {
+            Ok(())
+        }
+        async fn invalidate_all_policy(&self) -> Result<(), AuthzError> {
+            Ok(())
+        }
+    }
+
+    struct TestResolver {
+        ctx: Option<ResourceContext>,
+    }
+
+    #[async_trait]
+    impl ResourceResolver for TestResolver {
+        async fn resolve(
+            &self,
+            _resource: &domain_authz::ResourceRef,
+        ) -> Result<ResourceContext, AuthzError> {
+            self.ctx.clone().ok_or(AuthzError::ResourceNotFoundOrHidden)
+        }
+    }
+
+    fn service(repo: Arc<MockRepo>, ctx: Option<ResourceContext>) -> DefaultAuthorizationService {
+        DefaultAuthorizationService {
+            repo,
+            cache: Some(Arc::new(NoopCache)),
+            resolver: Arc::new(TestResolver { ctx }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: true,
+            audit_admin_action_enabled: true,
+        }
+    }
+
+    fn actor(role: RoleCode) -> Actor {
+        Actor {
+            user_id: Uuid::now_v7(),
+            roles: vec![role],
+            is_active: true,
+            is_email_verified: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn deny_by_default_when_permission_missing() {
+        let repo = Arc::new(MockRepo::default());
+        let a = actor(RoleCode::Buyer);
+        repo.roles
+            .lock()
+            .expect("lock")
+            .insert(a.user_id, vec![RoleCode::Buyer]);
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a),
+                action: "asset:create".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "permission_missing");
+    }
+
+    #[tokio::test]
+    async fn inactive_user_denied() {
+        let repo = Arc::new(MockRepo::default());
+        let mut a = actor(RoleCode::Buyer);
+        a.is_active = false;
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a),
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "actor_inactive");
+    }
+
+    #[tokio::test]
+    async fn admin_raw_data_denied() {
+        let repo = Arc::new(MockRepo::default());
+        let a = actor(RoleCode::Admin);
+        repo.roles
+            .lock()
+            .expect("lock")
+            .insert(a.user_id, vec![RoleCode::Admin]);
+        repo.perms.lock().expect("lock").insert(
+            a.user_id,
+            vec![PermissionCode::new("asset_file:download_raw_own").expect("valid code")],
+        );
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a),
+                action: "asset_file:download_raw_own".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::AssetFile,
+                    id: None,
+                },
+                context: Some(ResourceContext {
+                    kind: ResourceKind::AssetFile,
+                    id: Some(Uuid::now_v7()),
+                    owner_user_id: Some(Uuid::now_v7()),
+                    status: Some("published".to_string()),
+                    sensitivity: ResourceSensitivity::RawData,
+                    metadata: Value::Null,
+                }),
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "admin_raw_data_forbidden");
+    }
+
+    #[tokio::test]
+    async fn owner_allow() {
+        let repo = Arc::new(MockRepo::default());
+        let a = actor(RoleCode::Seller);
+        repo.roles
+            .lock()
+            .expect("lock")
+            .insert(a.user_id, vec![RoleCode::Seller]);
+        repo.perms.lock().expect("lock").insert(
+            a.user_id,
+            vec![PermissionCode::new("asset:update_own").expect("valid code")],
+        );
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a.clone()),
+                action: "asset:update_own".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                },
+                context: Some(ResourceContext {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                    owner_user_id: Some(a.user_id),
+                    status: Some("draft".to_string()),
+                    sensitivity: ResourceSensitivity::PrivateMetadata,
+                    metadata: Value::Null,
+                }),
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(decision.allowed);
+    }
+
+    #[tokio::test]
+    async fn non_owner_deny() {
+        let repo = Arc::new(MockRepo::default());
+        let a = actor(RoleCode::Seller);
+        repo.roles
+            .lock()
+            .expect("lock")
+            .insert(a.user_id, vec![RoleCode::Seller]);
+        repo.perms.lock().expect("lock").insert(
+            a.user_id,
+            vec![PermissionCode::new("asset:update_own").expect("valid code")],
+        );
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a),
+                action: "asset:update_own".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                },
+                context: Some(ResourceContext {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                    owner_user_id: Some(Uuid::now_v7()),
+                    status: Some("draft".to_string()),
+                    sensitivity: ResourceSensitivity::PrivateMetadata,
+                    metadata: Value::Null,
+                }),
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "resource_owner_mismatch");
+    }
+
+    #[tokio::test]
+    async fn status_guard_deny() {
+        let repo = Arc::new(MockRepo::default());
+        let a = actor(RoleCode::Seller);
+        repo.roles
+            .lock()
+            .expect("lock")
+            .insert(a.user_id, vec![RoleCode::Seller]);
+        repo.perms.lock().expect("lock").insert(
+            a.user_id,
+            vec![PermissionCode::new("asset:update_own").expect("valid code")],
+        );
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a),
+                action: "asset:update_own".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                },
+                context: Some(ResourceContext {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                    owner_user_id: Some(Uuid::now_v7()),
+                    status: Some("published".to_string()),
+                    sensitivity: ResourceSensitivity::PrivateMetadata,
+                    metadata: Value::Null,
+                }),
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "resource_state_forbidden");
+    }
+
+    #[tokio::test]
+    async fn unverified_email_sensitive_action_deny() {
+        let repo = Arc::new(MockRepo::default());
+        let mut a = actor(RoleCode::Seller);
+        a.is_email_verified = false;
+
+        let svc = service(repo, None);
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(a),
+                action: "asset:create".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "email_not_verified");
+    }
+
+    #[tokio::test]
+    async fn resource_grant_allow() {
+        struct GrantRepo;
+        #[async_trait]
+        impl AuthzRepository for GrantRepo {
+            async fn load_user_roles(&self, _user_id: Uuid) -> Result<Vec<RoleCode>, AuthzError> {
+                Ok(vec![RoleCode::Buyer])
+            }
+            async fn load_user_permissions(
+                &self,
+                _user_id: Uuid,
+            ) -> Result<Vec<PermissionCode>, AuthzError> {
+                Ok(vec![
+                    PermissionCode::new("asset:read_public").expect("valid code"),
+                ])
+            }
+            async fn list_roles(&self) -> Result<Vec<RoleRecord>, AuthzError> {
+                Ok(vec![])
+            }
+            async fn list_permissions(&self) -> Result<Vec<PermissionRecord>, AuthzError> {
+                Ok(vec![])
+            }
+            async fn list_user_roles(&self, _user_id: Uuid) -> Result<Vec<RoleCode>, AuthzError> {
+                Ok(vec![])
+            }
+            async fn assign_role(
+                &self,
+                _user_id: Uuid,
+                _role_code: RoleCode,
+                _assigned_by: Uuid,
+                _reason: Option<&str>,
+            ) -> Result<(), AuthzError> {
+                Ok(())
+            }
+            async fn revoke_role(
+                &self,
+                _user_id: Uuid,
+                _role_code: RoleCode,
+                _revoked_by: Uuid,
+                _reason: Option<&str>,
+            ) -> Result<(), AuthzError> {
+                Ok(())
+            }
+            async fn load_resource_grants(
+                &self,
+                kind: ResourceKind,
+                resource_id: Uuid,
+            ) -> Result<Vec<ResourceGrantRecord>, AuthzError> {
+                Ok(vec![ResourceGrantRecord {
+                    id: Uuid::now_v7(),
+                    resource_kind: kind,
+                    resource_id,
+                    principal_kind: PrincipalKind::User,
+                    principal_user_id: Some(Uuid::nil()),
+                    principal_role_code: None,
+                    relation: "viewer".to_string(),
+                    actions: vec!["asset:read_public".to_string()],
+                    conditions: Value::Null,
+                    expires_at: None,
+                }])
+            }
+            async fn grant_resource(&self, _input: PolicyMutationInput) -> Result<(), AuthzError> {
+                Ok(())
+            }
+            async fn revoke_resource_grant(
+                &self,
+                _input: PolicyMutationInput,
+            ) -> Result<(), AuthzError> {
+                Ok(())
+            }
+            async fn insert_decision_log(
+                &self,
+                _input: DecisionLogInput,
+            ) -> Result<(), AuthzError> {
+                Ok(())
+            }
+            async fn get_policy_version(&self) -> Result<i64, AuthzError> {
+                Ok(1)
+            }
+            async fn increment_policy_version(
+                &self,
+                _input: PolicyMutationInput,
+            ) -> Result<i64, AuthzError> {
+                Ok(2)
+            }
+        }
+
+        let actor = Actor {
+            user_id: Uuid::nil(),
+            roles: vec![RoleCode::Buyer],
+            is_active: true,
+            is_email_verified: true,
+        };
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(GrantRepo),
+            cache: None,
+            resolver: Arc::new(TestResolver {
+                ctx: Some(ResourceContext {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                    owner_user_id: Some(Uuid::now_v7()),
+                    status: None,
+                    sensitivity: ResourceSensitivity::PublicMetadata,
+                    metadata: Value::Null,
+                }),
+            }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: true,
+            audit_admin_action_enabled: true,
+        };
+
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(actor),
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                },
+                context: Some(ResourceContext {
+                    kind: ResourceKind::Asset,
+                    id: Some(Uuid::now_v7()),
+                    owner_user_id: Some(Uuid::now_v7()),
+                    status: None,
+                    sensitivity: ResourceSensitivity::PublicMetadata,
+                    metadata: Value::Null,
+                }),
+            })
+            .await
+            .expect("can should not error");
+
+        assert!(decision.allowed);
+    }
+
+    #[tokio::test]
+    async fn no_resource_id_pure_rbac_allows() {
+        let repo = MockRepo::default();
+        let user_id = Uuid::now_v7();
+        repo.roles
+            .lock()
+            .unwrap()
+            .insert(user_id, vec![RoleCode::Buyer]);
+        repo.perms.lock().unwrap().insert(
+            user_id,
+            vec![PermissionCode::new("asset:read_public").unwrap()],
+        );
+
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(repo),
+            cache: None,
+            resolver: Arc::new(TestResolver { ctx: None }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: true,
+            audit_admin_action_enabled: true,
+        };
+
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(Actor {
+                    user_id,
+                    roles: vec![RoleCode::Buyer],
+                    is_active: true,
+                    is_email_verified: true,
+                }),
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect("can should succeed");
+        assert!(
+            decision.allowed,
+            "pure RBAC should allow without resource id"
+        );
+        assert_eq!(decision.reason_code, "rbac_allow");
+    }
+
+    #[tokio::test]
+    async fn require_converts_deny_to_forbidden_error() {
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(MockRepo::default()),
+            cache: None,
+            resolver: Arc::new(TestResolver { ctx: None }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: false,
+            audit_admin_action_enabled: false,
+        };
+
+        let err = svc
+            .require(AuthzRequest {
+                actor: Some(Actor {
+                    user_id: Uuid::now_v7(),
+                    roles: vec![RoleCode::Buyer],
+                    is_active: true,
+                    is_email_verified: true,
+                }),
+                action: "asset:update_own".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect_err("require should error on missing permission");
+
+        assert!(matches!(err, AuthzError::Forbidden(_)));
+    }
+
+    #[tokio::test]
+    async fn missing_actor_returns_unauthorized() {
+        let repo = MockRepo::default();
+        let user_id = Uuid::now_v7();
+        repo.roles
+            .lock()
+            .unwrap()
+            .insert(user_id, vec![RoleCode::Buyer]);
+        repo.perms.lock().unwrap().insert(
+            user_id,
+            vec![PermissionCode::new("asset:read_public").unwrap()],
+        );
+
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(repo),
+            cache: None,
+            resolver: Arc::new(TestResolver { ctx: None }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: false,
+            audit_admin_action_enabled: false,
+        };
+
+        let err = svc
+            .can(AuthzRequest {
+                actor: None,
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect_err("no actor should be an error");
+        assert!(matches!(err, AuthzError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn blank_action_returns_unknown_permission_error() {
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(MockRepo::default()),
+            cache: None,
+            resolver: Arc::new(TestResolver { ctx: None }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: false,
+            audit_admin_action_enabled: false,
+        };
+
+        let err = svc
+            .can(AuthzRequest {
+                actor: Some(Actor {
+                    user_id: Uuid::now_v7(),
+                    roles: vec![RoleCode::Buyer],
+                    is_active: true,
+                    is_email_verified: true,
+                }),
+                action: "  ".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect_err("blank action should error");
+        assert!(matches!(err, AuthzError::UnknownPermission(_)));
+    }
+
+    #[tokio::test]
+    async fn no_active_role_denies() {
+        let repo = MockRepo::default();
+        let user_id = Uuid::now_v7();
+        repo.roles.lock().unwrap().insert(user_id, vec![]);
+
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(repo),
+            cache: None,
+            resolver: Arc::new(TestResolver { ctx: None }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: false,
+            audit_admin_action_enabled: false,
+        };
+
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(Actor {
+                    user_id,
+                    roles: vec![],
+                    is_active: true,
+                    is_email_verified: true,
+                }),
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+            })
+            .await
+            .expect("can should succeed (deny decision, not error)");
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "no_active_role");
+    }
+}

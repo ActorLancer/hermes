@@ -4,6 +4,7 @@ mod m20260511_000001_init_extensions;
 mod m20260512_000002_create_auth_tables;
 mod m20260512_000003_seed_bootstrap_admin;
 mod m20260513_000004_create_async_infra;
+mod m20260514_000005_create_authz_baseline;
 
 pub struct Migrator;
 
@@ -15,6 +16,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260512_000002_create_auth_tables::Migration),
             Box::new(m20260512_000003_seed_bootstrap_admin::Migration),
             Box::new(m20260513_000004_create_async_infra::Migration),
+            Box::new(m20260514_000005_create_authz_baseline::Migration),
         ]
     }
 }

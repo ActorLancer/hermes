@@ -11,6 +11,7 @@ use crate::{
     openapi::merged_openapi,
     routes::{
         auth::{admin_auth_router, auth_router},
+        authz::{admin_authz_router, me_authz_router},
         health::{live, ready},
     },
     state::AppState,
@@ -56,7 +57,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .nest("/api/v1/auth", auth_router(state.clone()))
+        .nest("/api/v1/me", me_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
+        .nest("/api/v1/admin", admin_authz_router(state.clone()))
         .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", api_doc))
         // Axum applies layers inside-out, so this order yields:
         // SetRequestId -> TraceLayer -> PropagateRequestId -> CorsLayer
@@ -69,15 +72,19 @@ pub fn build_router(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use app_authz::DefaultAuthorizationService;
     use axum::{
         body::Body,
         http::{HeaderValue, Request, StatusCode},
     };
+    use domain_authz::{AuthzError, ResourceContext, ResourceRef};
     use infra_auth::{
         Argon2PasswordHasher, HmacRefreshTokenGenerator, HmacVerificationCodeGenerator,
         JwtTokenIssuer, JwtTokenIssuerConfig, RedisAccessTokenBlacklist, RedisRateLimiter,
         SimpleRoleGuard,
     };
+    use infra_authz_pg::PgAuthzRepository;
+    use infra_authz_redis::RedisAuthzCache;
     use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
     use infra_config::AppConfig;
     use infra_db::connect_database;
@@ -89,6 +96,15 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{app::effective_captcha_config, state::AppState};
+
+    struct TestResolver;
+
+    #[async_trait::async_trait]
+    impl app_authz::ResourceResolver for TestResolver {
+        async fn resolve(&self, _resource: &ResourceRef) -> Result<ResourceContext, AuthzError> {
+            Err(AuthzError::ResourceNotFoundOrHidden)
+        }
+    }
 
     use super::build_router;
 
@@ -153,7 +169,31 @@ mod tests {
             email_code_daily_limit: app_config.auth.rate_limit.email_code_daily_limit,
         };
 
-        AppState::new(app_config, db, Some(redis_state), auth_service)
+        let authz_service = DefaultAuthorizationService {
+            repo: std::sync::Arc::new(PgAuthzRepository::new(
+                db.sqlx.clone().expect("sqlx should be enabled"),
+                app_config.nats.environment.clone(),
+            )),
+            cache: Some(std::sync::Arc::new(RedisAuthzCache::new(
+                redis_state.clone(),
+                app_config.nats.environment.clone(),
+            ))),
+            resolver: std::sync::Arc::new(TestResolver),
+            cache_user_roles_ttl_seconds: app_config.authz.cache_user_roles_ttl_seconds,
+            cache_user_permissions_ttl_seconds: app_config.authz.cache_user_permissions_ttl_seconds,
+            cache_resource_grants_ttl_seconds: app_config.authz.cache_resource_grants_ttl_seconds,
+            cache_policy_version_ttl_seconds: 300,
+            audit_deny_enabled: app_config.authz.audit_deny_enabled,
+            audit_admin_action_enabled: app_config.authz.audit_admin_action_enabled,
+        };
+
+        AppState::new(
+            app_config,
+            db,
+            Some(redis_state),
+            auth_service,
+            authz_service,
+        )
     }
 
     #[tokio::test]
@@ -247,6 +287,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn me_permissions_without_token_returns_401() {
+        let app = build_router(test_state().await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/me/permissions")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn auth_me_with_blacklisted_token_returns_401() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
@@ -309,6 +365,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_authz_roles_non_admin_returns_403() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(user_id, "buyer_user", "buyer", session_id, jti)
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/admin/authz/roles")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_authz_roles_admin_returns_200() {
+        let state = test_state().await;
+        let admin_id = Uuid::now_v7();
+        let sqlx_pool = state.db.sqlx.clone().expect("sqlx enabled");
+
+        sqlx::query(
+            "INSERT INTO users (id, username, email, email_normalized, display_name, role, status, email_verified_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, 'admin', 'active', now(), now(), now())
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(admin_id)
+        .bind(format!("admin_{admin_id}"))
+        .bind(format!("admin_{admin_id}@example.com"))
+        .bind(format!("admin_{admin_id}@example.com"))
+        .bind("admin")
+        .execute(&sqlx_pool)
+        .await
+        .expect("insert admin user");
+
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(admin_id, "admin_user", "admin", session_id, jti)
+            .await
+            .expect("issue token");
+
+        let app = build_router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/admin/authz/roles")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(admin_id)
+            .execute(&sqlx_pool)
+            .await;
+    }
+
+    #[tokio::test]
     async fn public_auth_route_works() {
         let app = build_router(test_state().await);
         let response = app
@@ -322,5 +455,65 @@ mod tests {
             .await
             .expect("response should be returned");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn me_permissions_with_token_returns_200() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(user_id, "buyer_test", "buyer", session_id, jti)
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/me/permissions")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn seller_profile_returns_501() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(user_id, "buyer_test", "buyer", session_id, jti)
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/me/seller-profile")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&serde_json::json!({"reason": "want to sell"}))
+                            .unwrap(),
+                    ))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

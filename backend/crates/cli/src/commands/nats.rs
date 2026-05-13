@@ -51,6 +51,7 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.chain.>"),
         format!("hermes.{env}.quality.>"),
         format!("hermes.{env}.file.>"),
+        format!("hermes.{env}.authz.>"),
     ]
 }
 
@@ -90,6 +91,13 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             filter_subject: format!("hermes.{env}.file.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(300),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "authz-worker".to_string(),
+            filter_subject: format!("hermes.{env}.authz.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(30),
         },
     ]
 }

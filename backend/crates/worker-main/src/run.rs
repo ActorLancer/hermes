@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use crate::authz_handler::AuthzCacheInvalidationHandler;
 use anyhow::Context;
 use app_worker::{
     AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
@@ -9,10 +10,12 @@ use app_worker::{
 };
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
+use infra_authz_redis::RedisAuthzCache;
 use infra_config::AppConfig;
 use infra_db::connect_database;
 use infra_nats::{ConsumerSpec, JetStreamAdmin, NatsRuntime, StreamSpec};
 use infra_outbox_pg::PgOutboxRepository;
+use infra_redis::connect_redis;
 use tokio::{net::TcpListener, time};
 use tracing::error;
 
@@ -114,6 +117,16 @@ pub async fn run_embedded(
     registry
         .register(Arc::new(FileScanRequestedHandler))
         .map_err(anyhow::Error::msg)?;
+
+    if let Some(redis) = connect_redis(&config.redis)
+        .await
+        .context("worker authz cache redis init failed")?
+    {
+        let authz_cache = Arc::new(RedisAuthzCache::new(redis, env.clone()));
+        registry
+            .register(Arc::new(AuthzCacheInvalidationHandler::new(authz_cache)))
+            .map_err(anyhow::Error::msg)?;
+    }
 
     let consumer = consumer_name.unwrap_or_else(|| config.worker.consumer.clone());
 
@@ -237,6 +250,7 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.chain.>"),
         format!("hermes.{env}.quality.>"),
         format!("hermes.{env}.file.>"),
+        format!("hermes.{env}.authz.>"),
     ]
 }
 
@@ -276,6 +290,13 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             filter_subject: format!("hermes.{env}.file.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(300),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "authz-worker".to_string(),
+            filter_subject: format!("hermes.{env}.authz.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(30),
         },
     ]
 }

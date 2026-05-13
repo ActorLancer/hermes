@@ -1,0 +1,54 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    Admin,
+    Asset,
+    AssetFile,
+    QualityProfile,
+    ReviewTask,
+    Authz,
+    Audit,
+}
+
+impl ResourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Asset => "asset",
+            Self::AssetFile => "asset_file",
+            Self::QualityProfile => "quality_profile",
+            Self::ReviewTask => "review_task",
+            Self::Authz => "authz",
+            Self::Audit => "audit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRef {
+    pub kind: ResourceKind,
+    pub id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceSensitivity {
+    PublicMetadata,
+    PrivateMetadata,
+    RawData,
+    AdminOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceContext {
+    pub kind: ResourceKind,
+    pub id: Option<Uuid>,
+    pub owner_user_id: Option<Uuid>,
+    pub status: Option<String>,
+    pub sensitivity: ResourceSensitivity,
+    pub metadata: Value,
+}

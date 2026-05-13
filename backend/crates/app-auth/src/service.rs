@@ -244,7 +244,7 @@ impl AuthService {
         let email = EmailAddress::parse(&req.email)
             .map_err(|e| AppAuthError::InvalidInput(e.to_string()))?;
 
-        if matches!(req.role, UserRole::Admin) {
+        if !matches!(req.role, UserRole::Buyer) {
             return Err(AppAuthError::PermissionDenied);
         }
 

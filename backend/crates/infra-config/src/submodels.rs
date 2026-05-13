@@ -214,3 +214,15 @@ pub struct CaptchaConfig {
     pub complexity: u8,
     pub image_format: CaptchaImageFormat,
 }
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AuthzConfig {
+    pub cache_enabled: bool,
+    pub cache_user_roles_ttl_seconds: u64,
+    pub cache_user_permissions_ttl_seconds: u64,
+    pub cache_resource_grants_ttl_seconds: u64,
+    pub decision_cache_enabled: bool,
+    pub decision_cache_ttl_seconds: u64,
+    pub audit_deny_enabled: bool,
+    pub audit_admin_action_enabled: bool,
+}

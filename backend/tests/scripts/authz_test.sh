@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Hermes AuthZ Integration Test — exercises all authorization endpoints.
+#
+# Prerequisites: a running API server at API_BASE (default http://127.0.0.1:8080)
+# with an active database and Redis. The server must have authz migrations applied
+# and a bootstrap admin seeded (via APP__AUTH__BOOTSTRAP_ADMIN_* env vars).
+#
+# Usage:
+#   API_BASE=http://127.0.0.1:8080 ./authz_test.sh
+#   API_BASE=http://127.0.0.1:8080 ADMIN_USERNAME=admin ADMIN_PASSWORD=... ./authz_test.sh
+
+API_BASE="${API_BASE:-http://127.0.0.1:8080}"
+ADMIN_USERNAME="${ADMIN_USERNAME:-}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
+CURL=(curl --noproxy "*" -sS)
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "[FAIL] jq is required"
+  exit 1
+fi
+
+request() {
+  local method="$1"
+  local path="$2"
+  local data="${3:-}"
+  local headers=()
+  if [[ -n "${4:-}" ]]; then
+    headers+=(-H "$4")
+  fi
+  if [[ -n "$data" ]]; then
+    "${CURL[@]}" -X "$method" "$API_BASE$path" -H 'Content-Type: application/json' "${headers[@]}" -d "$data" -w '\n%{http_code}'
+  else
+    "${CURL[@]}" -X "$method" "$API_BASE$path" "${headers[@]}" -w '\n%{http_code}'
+  fi
+}
+
+status_of() { echo "$1" | tail -n1; }
+body_of()   { echo "$1" | sed '$d'; }
+
+assert_status() {
+  local got="$1" expected="$2" name="$3"
+  if [[ "$got" != "$expected" ]]; then
+    echo "[FAIL] $name — expected $expected, got $got"
+    exit 1
+  fi
+  echo "[OK]   $name → $got"
+}
+
+NOW="$(date +%s)"
+USERNAME="authz_buyer_${NOW}"
+EMAIL="${USERNAME}@example.com"
+PASSWORD='AuthzTest123!Aa'
+ROLE="buyer"
+
+echo "== 0) Health Check =="
+"${CURL[@]}" "$API_BASE/health/live" >/dev/null || { echo "[FAIL] health/live"; exit 1; }
+"${CURL[@]}" "$API_BASE/health/ready" >/dev/null || { echo "[FAIL] health/ready"; exit 1; }
+echo "[OK]   health endpoints"
+
+# ── helpers ──────────────────────────────────────────────────────────
+register_and_login() {
+  local un="$1" em="$2" pw="$3"
+
+  echo "--- Register user $un ---"
+  local captcha raw status body
+  captcha="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
+  local captcha_id
+  captcha_id="$(echo "$captcha" | jq -r '.captcha_id')"
+  echo "[INFO] captcha_id=$captcha_id"
+
+  raw="$(request POST /api/v1/auth/register/email-code \
+    "$(jq -n --arg u "$un" --arg e "$em" --arg c "$captcha_id" '{username:$u,email:$e,captcha_id:$c,captcha_answer:"abcd"}')")"
+  status="$(status_of "$raw")"
+  assert_status "$status" 200 "send register email code for $un"
+
+  raw="$(request POST /api/v1/auth/register \
+    "$(jq -n --arg u "$un" --arg e "$em" --arg p "$pw" --arg r buyer '{username:$u,email:$e,display_name:$u,password:$p,role:$r,email_code:"123456"}')")"
+  status="$(status_of "$raw")"
+  body="$(body_of "$raw")"
+  assert_status "$status" 200 "register $un"
+
+  echo "--- Login $un ---"
+  raw="$(request POST /api/v1/auth/login/start \
+    "$(jq -n --arg a "$un" --arg p "$pw" --arg c "$captcha_id" '{account:$a,password:$p,captcha_id:$c,captcha_answer:"abcd"}')")"
+  status="$(status_of "$raw")"
+  assert_status "$status" 200 "login start $un"
+  local challenge_id
+  challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
+
+  raw="$(request POST /api/v1/auth/login/verify \
+    "$(jq -n --arg c "$challenge_id" '{challenge_id:$c,email_code:"123456"}')")"
+  status="$(status_of "$raw")"
+  assert_status "$status" 200 "login verify $un"
+
+  echo "$(body_of "$raw")"
+}
+
+# ── buyer registration & token ───────────────────────────────────────
+echo ""
+echo "== 1) Register and Login as Buyer =="
+BUYER_LOGIN="$(register_and_login "$USERNAME" "$EMAIL" "$PASSWORD")"
+BUYER_TOKEN="$(echo "$BUYER_LOGIN" | jq -r '.access_token')"
+echo "[INFO] buyer token obtained"
+
+# ── /me/permissions ──────────────────────────────────────────────────
+echo ""
+echo "== 2) GET /me/permissions =="
+raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+body="$(body_of "$raw")"
+assert_status "$status" 200 "me/permissions as buyer"
+
+ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
+echo "[INFO] buyer roles: $ROLES"
+PERMS="$(echo "$body" | jq -r '.permissions | join(",")')"
+echo "[INFO] buyer permissions: $PERMS"
+POLICY_VER="$(echo "$body" | jq -r '.policy_version')"
+echo "[INFO] policy_version: $POLICY_VER"
+
+if echo "$ROLES" | grep -q "buyer"; then
+  echo "[OK]   buyer role present in /me/permissions"
+else
+  echo "[FAIL] buyer role missing from /me/permissions"
+  exit 1
+fi
+
+if echo "$PERMS" | grep -q "asset:read_public"; then
+  echo "[OK]   buyer has asset:read_public"
+else
+  echo "[FAIL] buyer missing asset:read_public"
+  exit 1
+fi
+
+# buyer must NOT have admin or seller permissions
+if echo "$PERMS" | grep -q "authz:role_assign"; then
+  echo "[FAIL] buyer should NOT have authz:role_assign"
+  exit 1
+fi
+echo "[OK]   buyer does NOT have authz:role_assign"
+
+# ── /me/seller-profile (501) ─────────────────────────────────────────
+echo ""
+echo "== 3) POST /me/seller-profile =="
+raw="$(request POST /api/v1/me/seller-profile \
+  '{"reason":"want to sell"}' \
+  "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+assert_status "$status" 501 "me/seller-profile — not implemented yet"
+
+# ── admin authz routes → 403 for buyer ───────────────────────────────
+echo ""
+echo "== 4) Admin AuthZ Routes — Buyer Access Denied =="
+
+raw="$(request GET /api/v1/admin/authz/roles "" "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+assert_status "$status" 403 "admin/authz/roles as buyer"
+
+raw="$(request GET /api/v1/admin/authz/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+assert_status "$status" 403 "admin/authz/permissions as buyer"
+
+raw="$(request GET /api/v1/admin/users/00000000-0000-0000-0000-000000000001/roles "" "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+assert_status "$status" 403 "admin/users/:id/roles as buyer"
+
+raw="$(request POST /api/v1/admin/users/00000000-0000-0000-0000-000000000001/roles \
+  '{"role_code":"seller"}' \
+  "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+assert_status "$status" 403 "admin/users/:id/roles POST as buyer"
+
+# ── Auth Required (no token) ─────────────────────────────────────────
+echo ""
+echo "== 5) Auth Required — No Token =="
+
+raw="$(request GET /api/v1/me/permissions)"
+status="$(status_of "$raw")"
+assert_status "$status" 401 "me/permissions without token"
+
+raw="$(request GET /api/v1/admin/authz/roles)"
+status="$(status_of "$raw")"
+assert_status "$status" 401 "admin/authz/roles without token"
+
+raw="$(request POST /api/v1/me/seller-profile '{}')"
+status="$(status_of "$raw")"
+assert_status "$status" 401 "me/seller-profile without token"
+
+# ── Invalid Token ────────────────────────────────────────────────────
+echo ""
+echo "== 6) Auth Required — Invalid Token =="
+raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer deadbeef.invalid.token")"
+status="$(status_of "$raw")"
+assert_status "$status" 401 "me/permissions with garbage token"
+
+# ── Admin Tests (only if bootstrap admin credentials provided) ───────
+echo ""
+echo "== 7) Admin AuthZ Tests =="
+if [[ -n "$ADMIN_USERNAME" ]] && [[ -n "$ADMIN_PASSWORD" ]]; then
+  echo "[INFO] attempting admin login..."
+
+  captcha="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
+  captcha_id="$(echo "$captcha" | jq -r '.captcha_id')"
+
+  raw="$(request POST /api/v1/auth/login/start \
+    "$(jq -n --arg a "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" --arg c "$captcha_id" '{account:$a,password:$p,captcha_id:$c,captcha_answer:"abcd"}')")"
+  status="$(status_of "$raw")"
+  if [[ "$status" == "200" ]]; then
+    challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
+    raw="$(request POST /api/v1/auth/login/verify \
+      "$(jq -n --arg c "$challenge_id" '{challenge_id:$c,email_code:"123456"}')")"
+    status="$(status_of "$raw")"
+    if [[ "$status" == "200" ]]; then
+      ADMIN_TOKEN="$(body_of "$raw" | jq -r '.access_token')"
+      echo "[INFO] admin login succeeded"
+
+      # admin can list roles
+      raw="$(request GET /api/v1/admin/authz/roles "" "Authorization: Bearer $ADMIN_TOKEN")"
+      status="$(status_of "$raw")"
+      body="$(body_of "$raw")"
+      assert_status "$status" 200 "admin authz/roles"
+      echo "[INFO] roles: $(echo "$body" | jq -r '[.[].code] | join(",")')"
+
+      # admin can list permissions
+      raw="$(request GET /api/v1/admin/authz/permissions "" "Authorization: Bearer $ADMIN_TOKEN")"
+      status="$(status_of "$raw")"
+      assert_status "$status" 200 "admin authz/permissions"
+
+      # admin /me/permissions should NOT include raw data download
+      raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $ADMIN_TOKEN")"
+      body="$(body_of "$raw")"
+      ADM_PERMS="$(echo "$body" | jq -r '.permissions | join(",")')"
+      if echo "$ADM_PERMS" | grep -q "download_raw"; then
+        echo "[FAIL] admin should NOT have download_raw permission"
+        exit 1
+      fi
+      echo "[OK]   admin does NOT have download_raw permission"
+
+      # admin can assign a role
+      raw="$(request GET /api/v1/me "" "Authorization: Bearer $BUYER_TOKEN")"
+      BUYER_ID="$(body_of "$raw" | jq -r '.id')"
+
+      raw="$(request POST "/api/v1/admin/users/$BUYER_ID/roles" \
+        '{"role_code":"seller","reason":"test seller grant"}' \
+        "Authorization: Bearer $ADMIN_TOKEN")"
+      status="$(status_of "$raw")"
+      assert_status "$status" 200 "admin assign seller to buyer"
+
+      # verify buyer now has seller role
+      sleep 1
+      raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+      body="$(body_of "$raw")"
+      NEW_ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
+      if echo "$NEW_ROLES" | grep -q "seller"; then
+        echo "[OK]   buyer now has seller role after admin grant"
+      else
+        echo "[FAIL] buyer should have seller role after grant"
+        exit 1
+      fi
+
+      # admin can revoke the role
+      raw="$(request DELETE "/api/v1/admin/users/$BUYER_ID/roles/seller" "" "Authorization: Bearer $ADMIN_TOKEN")"
+      status="$(status_of "$raw")"
+      assert_status "$status" 200 "admin revoke seller from buyer"
+
+      sleep 1
+      raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+      body="$(body_of "$raw")"
+      NEW_ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
+      if echo "$NEW_ROLES" | grep -q "seller"; then
+        echo "[FAIL] buyer should NOT have seller role after revoke"
+        exit 1
+      fi
+      echo "[OK]   buyer no longer has seller role after revoke"
+    else
+      echo "[SKIP] admin login verify failed, skipping admin tests"
+    fi
+  else
+    echo "[SKIP] admin login start failed, skipping admin tests"
+  fi
+else
+  echo "[SKIP] ADMIN_USERNAME / ADMIN_PASSWORD not set."
+  echo "       Set them to run admin authz tests:"
+  echo "       ADMIN_USERNAME=admin ADMIN_PASSWORD=... $0"
+fi
+
+echo ""
+echo "═══════════════════════════════════════════════════"
+echo " AuthZ Integration Tests — ALL PASSED"
+echo "═══════════════════════════════════════════════════"

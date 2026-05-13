@@ -2,12 +2,15 @@ use std::net::SocketAddr;
 
 use anyhow::Context;
 use app_auth::Mailer;
+use app_authz::{DefaultAuthorizationService, StubAssetResourceResolver};
 use axum::serve;
 use infra_auth::{
     Argon2PasswordHasher, HmacRefreshTokenGenerator, HmacVerificationCodeGenerator, JwtTokenIssuer,
     JwtTokenIssuerConfig, NoopAccessTokenBlacklist, RedisAccessTokenBlacklist, RedisRateLimiter,
     SimpleRoleGuard,
 };
+use infra_authz_pg::PgAuthzRepository;
+use infra_authz_redis::RedisAuthzCache;
 use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
 use infra_config::{AppConfig, CaptchaConfig};
 use infra_db::{check_database_health, connect_database, run_migrations};
@@ -87,7 +90,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         .clone()
         .context("auth core requires sqlx pool; set database.enable_sqlx_pool=true")?;
 
-    let repos = SqlxAuthRepositories::new(sqlx_pool);
+    let repos = SqlxAuthRepositories::new(sqlx_pool.clone());
 
     let password_hasher = Argon2PasswordHasher::new(
         config.auth.password_argon2_memory_cost_kib,
@@ -165,7 +168,28 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let db_health = check_database_health(&db).await;
     info!(status = ?db_health.status, "database warmup health check completed");
 
-    let state = AppState::new(config.clone(), db, Some(redis), auth_service);
+    let authz_repo = PgAuthzRepository::new(sqlx_pool.clone(), config.nats.environment.clone());
+    let authz_cache = if config.authz.cache_enabled {
+        Some(std::sync::Arc::new(RedisAuthzCache::new(
+            redis.clone(),
+            config.nats.environment.clone(),
+        )) as std::sync::Arc<dyn app_authz::AuthzCache>)
+    } else {
+        None
+    };
+    let authz_service = DefaultAuthorizationService {
+        repo: std::sync::Arc::new(authz_repo),
+        cache: authz_cache,
+        resolver: std::sync::Arc::new(StubAssetResourceResolver),
+        cache_user_roles_ttl_seconds: config.authz.cache_user_roles_ttl_seconds,
+        cache_user_permissions_ttl_seconds: config.authz.cache_user_permissions_ttl_seconds,
+        cache_resource_grants_ttl_seconds: config.authz.cache_resource_grants_ttl_seconds,
+        cache_policy_version_ttl_seconds: 300,
+        audit_deny_enabled: config.authz.audit_deny_enabled,
+        audit_admin_action_enabled: config.authz.audit_admin_action_enabled,
+    };
+
+    let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service);
 
     let app = build_router(state.clone());
     let addr: SocketAddr = config

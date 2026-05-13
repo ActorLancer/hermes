@@ -11,10 +11,14 @@ infra-config = { path = "../infra-config" }
 domain-kernel = { path = "../domain-kernel" }
 domain-user = { path = "../domain-user" }
 app-auth = { path = "../app-auth" }
+app-authz = { path = "../app-authz" }
+domain-authz = { path = "../domain-authz" }
 infra-auth = { path = "../infra-auth" }
 infra-mail = { path = "../infra-mail" }
 infra-captcha = { path = "../infra-captcha" }
 infra-persistence = { path = "../infra-persistence" }
+infra-authz-pg = { path = "../infra-authz-pg" }
+infra-authz-redis = { path = "../infra-authz-redis" }
 infra-observability = { path = "../infra-observability" }
 infra-db = { path = "../infra-db" }
 infra-redis = { path = "../infra-redis" }
@@ -32,3 +36,7 @@ tracing-subscriber.workspace = true
 utoipa = { workspace = true, features = ["axum_extras"] }
 utoipa-swagger-ui = { workspace = true, features = ["axum"] }
 uuid.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true

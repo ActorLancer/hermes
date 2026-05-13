@@ -1,0 +1,607 @@
+你现在在开发 ActorLancer/hermes 数据交易平台后端，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要分支为 dev。
+
+当前项目背景：
+这是一个 Rust Axum + PostgreSQL + Redis + NATS JetStream + MinIO + Mailpit + EVM/Anvil 的数据交易平台后端。当前已经完成：
+1. Phase 0：基础设施、认证、认证安全加固、基础日志
+2. Phase 1：异步基础设施前置，包含 outbox_events、worker runtime、NATS JetStream、DLQ、幂等处理、事件不可变、任务监控
+3. Phase 2：轻量 AuthZ + 资源权限基线，包含统一 can()、RBAC、Ownership、State Guard、resource_grants、Redis 缓存、权限变更 outbox、审计日志、API 接入
+4. Phase 3：Storage + Asset + Quality/Profile 协同，包含 MinIO 私有存储、数据资产、资产版本、文件上传、hash 计算、数据画像提取、质量报告、样例可选、脱敏预览
+5. Phase 4：Review + Notification，包含资产提交审核、管理员审核、审核状态流转、审核记录、通知事件、邮件发送、审核审计
+
+现在只实现下一阶段：
+Phase 5：Listing / Sales Plan
+
+本阶段目标：
+把已经 approved 的数据资产版本商品化，让卖家可以创建 Listing，并为一个 Listing 配置多个 Sales Plan。为后续 Phase 6 Order + Alipay Sandbox Payment 提供稳定的 listing_id、sales_plan_id、sales_plan_version_id、asset_version_id、price snapshot 和 license terms snapshot。
+
+严禁提前实现：
+- Order
+- Payment
+- Alipay
+- License 发放
+- Access Grant
+- Delivery
+- API Gateway 数据访问
+- 链上存证
+- 完整 Marketplace 搜索
+- 前端完整接入
+
+你必须先扫描当前代码，不要凭空假设：
+0. 完整阅读 docs/design/listing-and-sales_plan.md 文档，此文档是本阶段实现目标的技术设计和实施方案。
+1. 阅读 backend/Cargo.toml
+2. 阅读 backend/crates/*
+3. 阅读 backend/crates/migration
+4. 阅读当前 data_assets / data_asset_versions / data_quality_reports / asset_review_requests 相关表和实体
+5. 阅读当前 outbox_events / inbox_events / failed_tasks / worker runtime
+6. 阅读当前 audit_logs 实现
+7. 阅读当前 AuthZ can()、RBAC、Ownership、State Guard 实现
+8. 阅读当前 Redis key prefix / pool / cache helper
+9. 阅读 api-server 当前路由、extractor、CurrentUser、OpenAPI 注册方式
+10. 阅读 Phase 4 的 Notification / Email Worker，不要破坏已有实现
+
+实现要求一：领域模型
+新增或补齐 Marketplace / Listing / Sales Plan 领域。
+
+Listing 是数据资产商品化后的上架单元，必须绑定：
+- seller_id
+- asset_id
+- asset_version_id
+- content_hash
+- metadata_hash
+- quality_report_hash
+
+Sales Plan 是购买方案，必须绑定：
+- listing_id
+- seller_id
+- asset_id
+- asset_version_id
+
+一个 Listing 可以有多个 Sales Plan。
+一个 Sales Plan 每次修改价格、授权条款、交付方式或限制参数时，必须生成新的 Sales Plan Version。
+
+实现要求二：状态机
+Listing 状态：
+- draft
+- active
+- paused
+- archived
+- force_unlisted
+
+Listing 允许流转：
+- draft -> active
+- draft -> archived
+- active -> paused
+- active -> archived
+- active -> force_unlisted
+- paused -> active
+- paused -> archived
+- paused -> force_unlisted
+- force_unlisted -> paused，仅 admin 可以
+- archived 是终态，不允许恢复
+
+Sales Plan 状态：
+- draft
+- active
+- paused
+- archived
+
+Sales Plan 允许流转：
+- draft -> active
+- draft -> archived
+- active -> paused
+- active -> archived
+- paused -> active
+- paused -> archived
+- archived 是终态，不允许恢复
+
+发布 Listing 的前置条件：
+1. 当前用户是 asset owner / seller
+2. asset.status = approved
+3. asset_version_id 是通过审核的版本
+4. asset_version.content_hash 存在
+5. asset_version.quality_report_hash 存在，除非当前项目已经明确允许跳过质量报告
+6. Listing 至少有一个 active Sales Plan
+7. Listing 标题、摘要、分类、展示字段完整
+8. Listing visibility 合法
+9. 同一 asset_version 不允许存在另一个 active Listing，除非当前项目明确允许多 Listing
+
+启用 Sales Plan 的前置条件：
+1. Listing 存在
+2. 当前用户是 Listing seller
+3. Listing 未 archived / force_unlisted
+4. price_amount >= 0
+5. currency 为三位大写货币代码，第一版默认 CNY
+6. billing_model 合法
+7. license_scope 合法
+8. delivery_mode 合法
+9. valid_days / download_limit / api_call_limit / api_rate_limit_per_minute 不得为负数
+
+实现要求三：数据库迁移
+根据当前已有 migration 做增量迁移，不要重复创建已有表或 enum。
+如果没有以下 enum，则新增：
+- listing_status: draft, active, paused, archived, force_unlisted
+- listing_visibility: private, unlisted, public
+- sales_plan_status: draft, active, paused, archived
+- billing_model: one_time, subscription, usage_based
+- license_scope: download_once, time_limited, api_subscription, usage_based, hybrid
+- delivery_mode: download, api, download_and_api
+
+如果没有以下表，则新增：
+1. market_categories
+2. listings
+3. listing_categories，可选，但推荐
+4. sales_plans
+5. sales_plan_versions
+6. listing_events
+
+market_categories 字段：
+- id UUID primary key
+- parent_id nullable references market_categories(id)
+- code text unique not null
+- name text not null
+- description nullable
+- sort_order int default 0
+- is_active bool default true
+- created_at / updated_at
+
+listings 字段：
+- id UUID primary key
+- seller_id references users(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- title text not null
+- slug text not null unique
+- summary text not null
+- description nullable
+- visibility listing_visibility default private
+- status listing_status default draft
+- cover_object_key nullable
+- category_id nullable references market_categories(id)
+- tags text[] default empty
+- quality_score numeric(5,2) nullable
+- data_format nullable
+- row_count bigint nullable
+- field_count integer nullable
+- sample_available bool default false
+- content_hash text not null
+- metadata_hash nullable
+- quality_report_hash nullable
+- published_at nullable
+- paused_at nullable
+- archived_at nullable
+- force_unlisted_at nullable
+- force_unlisted_by nullable references users(id)
+- force_unlisted_reason nullable
+- version bigint default 0
+- created_by references users(id)
+- updated_by nullable references users(id)
+- created_at / updated_at
+
+必须创建索引：
+- unique listings.slug
+- index listings(seller_id, status, created_at desc)
+- index listings(asset_id, asset_version_id)
+- partial index for public active listings
+- partial unique index: one active listing per asset_version_id
+
+listing_categories 字段：
+- listing_id references listings(id) on delete cascade
+- category_id references market_categories(id)
+- created_at
+- primary key(listing_id, category_id)
+
+sales_plans 字段：
+- id UUID primary key
+- listing_id references listings(id) on delete cascade
+- seller_id references users(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- name text not null
+- description nullable
+- status sales_plan_status default draft
+- billing_model billing_model not null
+- license_scope license_scope not null
+- delivery_mode delivery_mode not null
+- currency char(3) default CNY
+- price_amount numeric(20,6) not null
+- valid_days nullable integer
+- download_limit nullable integer
+- api_call_limit nullable bigint
+- api_rate_limit_per_minute nullable integer
+- min_purchase_quantity int default 1
+- max_purchase_quantity nullable int
+- terms jsonb default {}
+- active_version_no int default 1
+- activated_at nullable
+- paused_at nullable
+- archived_at nullable
+- version bigint default 0
+- created_by references users(id)
+- updated_by nullable references users(id)
+- created_at / updated_at
+
+必须添加约束：
+- price_amount >= 0
+- valid_days is null or valid_days > 0
+- download_limit is null or download_limit >= 0
+- api_call_limit is null or api_call_limit >= 0
+- currency = upper(currency)
+- name 非空
+
+sales_plan_versions 字段：
+- id UUID primary key
+- sales_plan_id references sales_plans(id) on delete cascade
+- version_no integer not null
+- listing_id references listings(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- name text not null
+- description nullable
+- billing_model
+- license_scope
+- delivery_mode
+- currency char(3)
+- price_amount numeric(20,6)
+- valid_days nullable
+- download_limit nullable
+- api_call_limit nullable
+- api_rate_limit_per_minute nullable
+- terms jsonb default {}
+- snapshot_hash text not null
+- created_by references users(id)
+- created_at
+- unique(sales_plan_id, version_no)
+
+listing_events 字段：
+- id UUID primary key
+- listing_id references listings(id)
+- sales_plan_id nullable references sales_plans(id)
+- actor_id references users(id)
+- actor_role text
+- action text
+- from_status nullable
+- to_status nullable
+- comment nullable
+- metadata jsonb default {}
+- event_hash text unique
+- request_id nullable
+- correlation_id nullable
+- created_at
+
+实现要求四：事务与一致性
+所有写操作必须使用数据库事务。
+
+创建 Listing 时，同一事务内完成：
+1. SELECT data_assets FOR UPDATE
+2. SELECT data_asset_versions
+3. 校验 owner / seller 权限
+4. 校验 asset.status = approved
+5. 校验 asset_version 是审核通过版本
+6. insert listings(status=draft)
+7. insert listing_events(action=listing.created)
+8. insert audit_logs(action=listing.created)
+9. insert outbox_events(event_type=listing.created)
+10. commit
+
+发布 Listing 时，同一事务内完成：
+1. SELECT listings FOR UPDATE
+2. SELECT data_assets FOR UPDATE
+3. 校验 seller 权限
+4. 校验 asset.status = approved
+5. 校验至少有一个 active sales_plan
+6. 校验没有同 asset_version 的另一个 active listing
+7. update listings set status=active, visibility=?, published_at=now()
+8. insert listing_events(action=listing.published)
+9. insert audit_logs(action=listing.published)
+10. insert outbox_events(event_type=listing.published)
+11. commit
+
+创建 / 更新 Sales Plan 时，同一事务内完成：
+1. SELECT listings FOR UPDATE
+2. 校验 seller 权限
+3. 校验 listing 未 archived / force_unlisted
+4. 校验价格、授权范围、交付方式、限制参数
+5. insert or update sales_plans
+6. insert sales_plan_versions
+7. update sales_plans.active_version_no
+8. insert listing_events
+9. insert audit_logs
+10. insert outbox_events
+11. commit
+
+管理员强制下架时，同一事务内完成：
+1. SELECT listings FOR UPDATE
+2. 校验 admin 权限
+3. update listings set status=force_unlisted, force_unlisted_by=?, force_unlisted_reason=?
+4. update sales_plans set status=paused where listing_id=? and status=active
+5. insert listing_events(action=listing.force_unlisted)
+6. insert audit_logs(action=listing.force_unlisted)
+7. insert outbox_events(event_type=listing.force_unlisted)
+8. 可选：insert notification 给 seller
+9. commit
+
+不得在事务提交前调用外部服务或直接发布 NATS。
+
+实现要求五：权限接入
+必须接入 Phase 2 AuthZ can() 权限系统。
+新增或映射以下权限动作：
+- listing.create
+- listing.read_own
+- listing.update_own
+- listing.publish_own
+- listing.pause_own
+- listing.archive_own
+- sales_plan.create_own
+- sales_plan.update_own
+- sales_plan.activate_own
+- sales_plan.pause_own
+- sales_plan.archive_own
+- admin.listing.list
+- admin.listing.read
+- admin.listing.force_unlist
+- admin.listing.restore
+- public.listing.read
+- buyer.listing.read
+
+卖家只能操作自己的 Listing 和 Sales Plan。
+管理员可以查看、强制下架、解除强制下架，但不应该直接替卖家修改价格或创建销售方案。
+未登录用户只能读取 active + public Listing 和 active Sales Plan 的基础信息。
+
+实现要求六：API
+实现并注册 utoipa OpenAPI。
+
+Seller Listing API：
+POST /api/v1/seller/listings
+PATCH /api/v1/seller/listings/{listing_id}
+GET /api/v1/seller/listings
+GET /api/v1/seller/listings/{listing_id}
+POST /api/v1/seller/listings/{listing_id}/publish
+POST /api/v1/seller/listings/{listing_id}/pause
+POST /api/v1/seller/listings/{listing_id}/archive
+
+Seller Sales Plan API：
+POST /api/v1/seller/listings/{listing_id}/sales-plans
+GET /api/v1/seller/listings/{listing_id}/sales-plans
+PATCH /api/v1/seller/sales-plans/{sales_plan_id}
+POST /api/v1/seller/sales-plans/{sales_plan_id}/activate
+POST /api/v1/seller/sales-plans/{sales_plan_id}/pause
+POST /api/v1/seller/sales-plans/{sales_plan_id}/archive
+
+Public / Buyer 最小读取 API：
+GET /api/v1/listings/{listing_id}
+GET /api/v1/listings/{listing_id}/sales-plans
+GET /api/v1/sales-plans/{sales_plan_id}
+
+Admin API：
+GET /api/v1/admin/listings
+GET /api/v1/admin/listings/{listing_id}
+GET /api/v1/admin/listings/{listing_id}/events
+POST /api/v1/admin/listings/{listing_id}/force-unlist
+POST /api/v1/admin/listings/{listing_id}/restore
+
+所有写 API 必须：
+- 认证
+- 权限校验
+- request body validator 校验
+- 结构化错误返回
+- 记录 request_id / correlation_id
+- 写 audit_logs
+- 写 outbox_events
+- 支持 Idempotency-Key，至少 create listing 和 create sales plan 必须支持
+
+实现要求七：Outbox 事件
+必须写入 outbox_events：
+- listing.created
+- listing.updated
+- listing.published
+- listing.paused
+- listing.archived
+- listing.force_unlisted
+- listing.restored
+- sales_plan.created
+- sales_plan.updated
+- sales_plan.activated
+- sales_plan.paused
+- sales_plan.archived
+
+事件 envelope 至少包含：
+- event_id
+- event_type
+- schema_version
+- aggregate_type
+- aggregate_id
+- actor_id
+- correlation_id
+- causation_id
+- occurred_at
+- payload
+
+listing payload 至少包含：
+- listing_id
+- seller_id
+- asset_id
+- asset_version_id
+- status
+- visibility
+
+sales_plan payload 至少包含：
+- sales_plan_id
+- sales_plan_version_id
+- listing_id
+- seller_id
+- asset_id
+- asset_version_id
+- billing_model
+- license_scope
+- delivery_mode
+- currency
+- price_amount
+- status
+
+实现要求八：Redis
+Redis 只做缓存、短期锁、节流，不作为最终事实来源。
+必须使用当前项目 Redis key prefix 配置，不要硬编码全局 key。
+
+实现以下能力：
+1. ListingPublicCache
+   key: hermes:{env}:listing:public:{listing_id}
+   TTL: 300s
+
+2. SellerListingListCache
+   key: hermes:{env}:seller:{seller_id}:listings:status:{status}:page:{page}:size:{page_size}:filter:{hash}
+   TTL: 60s
+
+3. SalesPlanActiveCache
+   key: hermes:{env}:sales_plan:{sales_plan_id}:active
+   TTL: 300s
+
+4. ListingSalesPlansCache
+   key: hermes:{env}:listing:{listing_id}:sales_plans:active
+   TTL: 300s
+
+5. ListingPublishLock
+   key: hermes:{env}:listing:publish_lock:{listing_id}
+   command: SET key actor_id NX EX 60
+
+6. SalesPlanUpdateLock
+   key: hermes:{env}:sales_plan:update_lock:{sales_plan_id}
+   command: SET key actor_id NX EX 60
+
+7. ListingCreateRateLimit
+   key: hermes:{env}:rate:listing:create:{seller_id}
+   TTL: 60s
+
+8. SlugReserveCache
+   key: hermes:{env}:listing:slug_reserved:{slug}
+   TTL: 60s
+
+缓存失效规则：
+- listing.updated 删除 listing public cache、seller listing list cache
+- listing.published 删除 listing public cache、seller listing list cache
+- listing.paused / archived / force_unlisted 删除 public cache、seller list cache、sales plan list cache
+- sales_plan.created / updated / activated / paused / archived 删除 sales plan cache 和 listing sales plans cache
+
+实现要求九：审计日志
+每个关键动作必须写 audit_logs：
+- listing.created
+- listing.updated
+- listing.published
+- listing.paused
+- listing.archived
+- listing.force_unlisted
+- listing.restored
+- sales_plan.created
+- sales_plan.updated
+- sales_plan.activated
+- sales_plan.paused
+- sales_plan.archived
+
+audit payload 至少包含：
+- listing_id
+- sales_plan_id nullable
+- sales_plan_version_id nullable
+- asset_id
+- asset_version_id
+- from_status nullable
+- to_status nullable
+- price_amount nullable
+- currency nullable
+- billing_model nullable
+- license_scope nullable
+- delivery_mode nullable
+- request_id
+- correlation_id
+
+实现要求十：测试
+必须添加完整测试。
+
+Domain tests：
+- approved asset 可以创建 listing
+- 非 approved asset 不能创建 listing
+- draft listing 可以发布
+- active listing 可以暂停
+- paused listing 可以恢复 active
+- archived listing 不可恢复
+- force_unlisted listing 只有 admin 可恢复到 paused
+- sales_plan price 不能为负数
+- sales_plan currency 必须大写三位
+- sales_plan valid_days 必须大于 0
+- sales_plan download_limit 不能为负数
+- sales_plan api_call_limit 不能为负数
+- 修改 sales_plan 价格必须生成新 version
+
+Service tests：
+- seller 为自己的 approved asset 创建 listing 成功
+- seller 为别人的 asset 创建 listing 失败
+- seller 为 rejected asset 创建 listing 失败
+- seller 发布没有 active sales_plan 的 listing 失败
+- seller 发布有 active sales_plan 的 listing 成功
+- 重复 active listing 被唯一索引拒绝
+- admin force_unlist 成功
+- force_unlisted 后 public API 不可见
+- listing 操作写 audit_logs
+- listing 操作写 listing_events
+- listing 操作写 outbox_events
+- sales_plan 操作写 sales_plan_versions
+
+API tests：
+- POST /api/v1/seller/listings 成功
+- PATCH /api/v1/seller/listings/{id} 成功
+- POST /api/v1/seller/listings/{id}/publish 成功
+- POST /api/v1/seller/listings/{id}/pause 成功
+- POST /api/v1/seller/sales-plans/{id}/activate 成功
+- GET /api/v1/listings/{id} 只返回 active/public
+- GET /api/v1/admin/listings 返回所有状态
+- POST /api/v1/admin/listings/{id}/force-unlist 成功
+
+Redis tests：
+- listing publish 后删除 listing public cache
+- sales_plan activate 后删除 listing sales plans cache
+- seller listing list cache 命中
+- force_unlist 后 public cache 删除
+- publish_lock 防止短时间重复提交
+
+E2E：
+新增 backend/tests/scripts/listing_sales_plan_e2e.sh，跑通：
+1. seller 登录
+2. 准备 approved asset + approved asset_version
+3. 创建 Listing
+4. 创建 Sales Plan
+5. 激活 Sales Plan
+6. 发布 Listing
+7. 公开接口读取 Listing 成功
+8. 公开接口读取 Sales Plan 成功
+9. seller 暂停 Listing
+10. 公开接口读取 Listing 失败
+11. admin force_unlist Listing
+12. seller 无法恢复 force_unlisted
+13. admin restore 到 paused
+14. 校验 audit_logs
+15. 校验 listing_events
+16. 校验 outbox_events
+
+实现要求十一：OpenAPI
+所有新增 API 必须使用 utoipa 标注并注册到 OpenAPIDoc。
+需要参考当前 api-server 中已有 health/auth/review 等模块的 OpenAPI 注册方式。
+Swagger UI 中必须能看到新增接口、请求体、响应体和错误模型。
+
+实现要求十二：验收命令
+完成后必须运行：
+cd backend && cargo fmt --all
+cd backend && cargo clippy --workspace --all-targets -- -D warnings
+cd backend && cargo test --workspace
+
+如果项目已有 Makefile、justfile 或 e2e 脚本，也要运行对应检查。
+不得留下编译错误、Clippy warning、未实现核心逻辑的 TODO、mock 掉核心业务流程。
+
+实现要求十三：最后输出
+完成后输出：
+1. 修改了哪些 crate / 文件
+2. 新增了哪些 migration
+3. 新增了哪些表、enum、索引
+4. 新增了哪些 API
+5. 新增了哪些 OpenAPI 文档
+6. 新增了哪些 outbox event type
+7. Redis key 设计和失效策略
+8. 测试结果
+9. 下一阶段 Phase 6：Order + Alipay Sandbox Payment 如何衔接 listing_id、sales_plan_id、sales_plan_version_id、asset_version_id、price_snapshot、license_terms_snapshot

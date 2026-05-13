@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     pub mail: MailConfig,
     pub captcha: CaptchaConfig,
+    pub authz: AuthzConfig,
     pub nats: NatsConfig,
     pub outbox_relay: OutboxRelayConfig,
     pub worker: WorkerConfig,
@@ -231,6 +232,22 @@ impl AppConfig {
             .set_default("captcha.complexity", 3)
             .map_err(ConfigError::Build)?
             .set_default("captcha.image_format", "base64")
+            .map_err(ConfigError::Build)?
+            .set_default("authz.cache_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.cache_user_roles_ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.cache_user_permissions_ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.cache_resource_grants_ttl_seconds", 120)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.decision_cache_enabled", false)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.decision_cache_ttl_seconds", 30)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.audit_deny_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("authz.audit_admin_action_enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("nats.url", "nats://localhost:14222")
             .map_err(ConfigError::Build)?
@@ -612,6 +629,43 @@ impl AppConfig {
             "captcha.image_format",
         )?;
 
+        builder = override_if_set(builder, "AUTHZ_CACHE_ENABLED", "authz.cache_enabled")?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_CACHE_USER_ROLES_TTL_SECONDS",
+            "authz.cache_user_roles_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_CACHE_USER_PERMISSIONS_TTL_SECONDS",
+            "authz.cache_user_permissions_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_CACHE_RESOURCE_GRANTS_TTL_SECONDS",
+            "authz.cache_resource_grants_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_DECISION_CACHE_ENABLED",
+            "authz.decision_cache_enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_DECISION_CACHE_TTL_SECONDS",
+            "authz.decision_cache_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_AUDIT_DENY_ENABLED",
+            "authz.audit_deny_enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "AUTHZ_AUDIT_ADMIN_ACTION_ENABLED",
+            "authz.audit_admin_action_enabled",
+        )?;
+
         builder = override_if_set(builder, "NATS_HOST_PORT", "nats.host_port")?;
         builder = override_if_set(builder, "NATS_MONITOR_HOST_PORT", "nats.monitor_host_port")?;
         builder = override_if_set(builder, "NATS_URL", "nats.url")?;
@@ -950,6 +1004,23 @@ impl AppConfig {
         require_positive_u64("captcha.ttl_seconds", self.captcha.ttl_seconds)?;
         require_positive_u64("captcha.max_attempts", self.captcha.max_attempts)?;
         require_positive_u64("captcha.complexity", self.captcha.complexity as u64)?;
+
+        require_positive_u64(
+            "authz.cache_user_roles_ttl_seconds",
+            self.authz.cache_user_roles_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "authz.cache_user_permissions_ttl_seconds",
+            self.authz.cache_user_permissions_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "authz.cache_resource_grants_ttl_seconds",
+            self.authz.cache_resource_grants_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "authz.decision_cache_ttl_seconds",
+            self.authz.decision_cache_ttl_seconds,
+        )?;
 
         require_non_empty("nats.url", &self.nats.url)?;
         require_port("nats.host_port", self.nats.host_port)?;

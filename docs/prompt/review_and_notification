@@ -1,0 +1,468 @@
+你现在在开发 ActorLancer/hermes 数据交易平台后端，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要分支为 dev。
+
+当前项目背景：
+这是一个 Rust Axum + PostgreSQL + Redis + NATS JetStream + MinIO + Mailpit + EVM/Anvil 的数据交易平台后端。当前已经完成：
+1. Phase 0：基础设施、认证、认证安全加固、基础日志
+2. Phase 1：异步基础设施前置，包含 outbox_events、worker runtime、NATS JetStream、DLQ、幂等处理、事件不可变、任务监控
+3. Phase 2：轻量 AuthZ + 资源权限基线，包含统一 can()、RBAC、Ownership、State Guard、resource_grants、Redis 缓存、权限变更 outbox、审计日志、API 接入
+4. Phase 3：Storage + Asset + Quality/Profile 协同，包含 MinIO 私有存储、数据资产、资产版本、文件上传、hash 计算、数据画像提取、质量报告、样例可选、脱敏预览，以及 lakehouse / MinIO / Iceberg / ClickHouse 等增强能力
+
+现在只实现下一阶段：
+Phase 4：Review + Notification
+
+严禁偏离路线。不要实现 Listing、Sales Plan、Order、Payment、License、Delivery、Chain、Marketplace、Frontend。那些属于后续 Phase。
+
+本阶段目标：
+完整实现“资产提交审核 → 管理员审核 → 审核状态流转 → 审核记录 → 业务审计 → Outbox 事件 → 通知生成 → 邮件发送”的闭环。
+
+你必须先阅读并理解当前代码，不要假设表结构和 crate 结构：
+0. 完整阅读 docs/design/review_and_notification.md 文档，此文档是本阶段实现目标的技术设计和实施方案。
+1. 阅读 backend/Cargo.toml
+2. 阅读 backend/crates/*
+3. 阅读 backend/crates/migration
+4. 阅读当前 data_assets / data_asset_versions / data_asset_files / data_quality_reports 相关实体、migration、repository
+5. 阅读当前 outbox_events / inbox_events / failed_tasks / worker runtime 设计
+6. 阅读当前 audit_logs 设计
+7. 阅读当前 AuthZ can()、RBAC、Ownership、State Guard 设计
+8. 阅读当前 infra-mail、templates/mail、SMTP/Mailpit 配置
+9. 阅读当前 infra-redis key prefix / pool 设计
+10. 阅读 api-server 的路由、extractor、CurrentUser、OpenAPI 组织方式
+
+实现要求一：审核状态机
+根据当前资产状态设计增量状态，至少支持：
+- profiled / ready_for_review 等价状态可以提交审核
+- pending_review
+- changes_requested
+- rejected
+- approved
+
+必须支持流转：
+- profiled 或 ready_for_review → pending_review
+- changes_requested → pending_review
+- rejected → pending_review
+- pending_review → approved
+- pending_review → rejected
+- pending_review → changes_requested
+
+必须禁止：
+- draft → pending_review
+- uploading → pending_review
+- profiling_pending → pending_review
+- profiling_failed → pending_review
+- approved → pending_review
+- pending_review → pending_review 重复提交
+
+提交审核前置条件：
+- 当前用户必须是资产 owner / seller
+- asset_id 必须存在
+- asset_version_id 必须属于该 asset
+- 资产必须至少有一个有效数据文件
+- 当前版本 hash 必须已完成
+- 数据画像 / 质量报告必须已完成，除非当前项目已有明确“跳过质量检查”的字段
+- 当前资产不能存在 active review request
+- 样例数据是可选的，不允许把样例数据作为提交审核硬性条件
+
+实现要求二：数据库迁移
+根据当前已有 migration 做增量迁移，不要重复建表。
+如果当前没有以下表，则新增：
+1. asset_review_requests
+2. asset_review_events
+3. notifications
+4. notification_preferences
+5. email_outbox
+
+推荐字段如下，可根据当前项目 ID 类型、时间类型、命名规范调整，但语义必须完整：
+
+asset_review_requests:
+- id UUID primary key
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- seller_id references users(id)
+- review_round integer not null default 1
+- status: pending_review / in_review / approved / rejected / changes_requested / cancelled
+- submitted_by references users(id)
+- submitted_at timestamptz
+- reviewer_id nullable references users(id)
+- assigned_at nullable
+- started_at nullable
+- decided_at nullable
+- decision_reason nullable text
+- change_requirements jsonb nullable
+- asset_snapshot jsonb not null
+- quality_snapshot jsonb nullable
+- content_hash nullable
+- metadata_hash nullable
+- quality_report_hash nullable
+- request_hash text not null
+- idempotency_key nullable text
+- version bigint default 0
+- created_at / updated_at
+
+必须创建 partial unique index：
+同一 asset 同一时间只能存在一个 active review request：
+status in ('pending_review', 'in_review')
+
+必须创建 idempotency unique index：
+(seller_id, asset_id, idempotency_key) where idempotency_key is not null
+
+asset_review_events:
+- id UUID primary key
+- review_request_id references asset_review_requests(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- actor_id references users(id)
+- actor_role text
+- action: submitted / assigned / started / approved / rejected / changes_requested / cancelled / resubmitted
+- from_status nullable
+- to_status nullable
+- comment nullable
+- metadata jsonb not null default {}
+- event_hash text not null unique
+- correlation_id nullable
+- request_id nullable
+- created_at
+
+notifications:
+- id UUID primary key
+- user_id references users(id)
+- notification_type text
+- title text
+- body text
+- status unread / read / archived
+- link_url nullable
+- payload jsonb
+- related_resource_type nullable
+- related_resource_id nullable
+- created_at
+- read_at nullable
+
+notification_preferences:
+- user_id primary key references users(id)
+- asset_review_email_enabled bool default true
+- asset_review_in_app_enabled bool default true
+- system_email_enabled bool default true
+- created_at / updated_at
+
+email_outbox:
+- id UUID primary key
+- recipient_user_id nullable references users(id)
+- to_email text
+- to_name nullable
+- template_key text
+- locale text default zh-CN
+- subject text
+- template_payload jsonb
+- status pending / sending / sent / retry_scheduled / failed / cancelled
+- attempts integer default 0
+- max_attempts integer default 5
+- next_attempt_at timestamptz default now()
+- last_error nullable
+- provider_message_id nullable
+- idempotency_key text not null unique
+- created_at / updated_at / sent_at nullable
+
+如果 data_assets 当前没有审核相关字段，则增加：
+- review_status
+- current_review_request_id
+- submitted_for_review_at
+- approved_at
+- rejected_at
+- review_version bigint default 0
+
+实现要求三：事务与一致性
+所有审核写操作必须使用数据库事务。
+提交审核时在同一事务内完成：
+1. SELECT asset FOR UPDATE
+2. 校验权限和状态
+3. insert asset_review_requests
+4. insert asset_review_events
+5. update data_assets status/review_status/current_review_request_id
+6. insert audit_logs
+7. insert outbox_events(asset.review.requested)
+8. commit
+
+管理员审核时在同一事务内完成：
+1. SELECT asset_review_requests FOR UPDATE
+2. SELECT data_assets FOR UPDATE
+3. 校验管理员权限
+4. 校验状态 pending_review / in_review
+5. update asset_review_requests
+6. update data_assets
+7. insert asset_review_events
+8. insert audit_logs
+9. insert outbox_events(asset.review.approved / asset.review.rejected / asset.review.changes_requested)
+10. commit
+
+不得在事务提交前发邮件、发布 NATS、调用外部服务。
+
+实现要求四：权限接入
+必须接入当前 Phase 2 AuthZ can() 权限系统。
+新增或映射以下权限动作：
+- asset.review.submit
+- asset.review.read_own
+- asset.review.cancel_own
+- admin.review.asset.list
+- admin.review.asset.read
+- admin.review.asset.assign
+- admin.review.asset.decide
+- notification.read_own
+- notification.mark_read_own
+
+卖家只能提交和查看自己的资产审核。
+管理员可以审核，但不能越权直接下载卖家完整原始数据。
+管理员审核详情只能展示资产基本信息、版本信息、文件元数据、hash、数据画像、质量报告、脱敏预览、历史审核记录、审计摘要。
+
+实现要求五：API
+实现以下 API，并接入 utoipa OpenAPI 文档：
+
+卖家侧：
+POST /api/v1/assets/{asset_id}/review-submissions
+GET /api/v1/assets/{asset_id}/review-status
+GET /api/v1/assets/{asset_id}/review-history
+
+管理员侧：
+GET /api/v1/admin/reviews/assets
+GET /api/v1/admin/reviews/assets/{review_request_id}
+POST /api/v1/admin/reviews/assets/{review_request_id}/approve
+POST /api/v1/admin/reviews/assets/{review_request_id}/reject
+POST /api/v1/admin/reviews/assets/{review_request_id}/request-changes
+
+通知侧：
+GET /api/v1/notifications
+POST /api/v1/notifications/{notification_id}/read
+POST /api/v1/notifications/read-all
+GET /api/v1/notification-preferences
+PUT /api/v1/notification-preferences
+
+所有写接口必须：
+- 认证
+- 权限校验
+- 请求体验证
+- 结构化错误返回
+- 记录 request_id / correlation_id
+- 写 audit_logs
+- 支持幂等键：提交审核接口必须支持 Idempotency-Key
+
+实现要求六：Outbox 事件
+审核相关事件必须写入 outbox_events：
+- asset.review.requested
+- asset.review.approved
+- asset.review.rejected
+- asset.review.changes_requested
+
+事件 envelope 至少包含：
+- event_id
+- event_type
+- schema_version
+- aggregate_type = asset_review
+- aggregate_id = review_request_id
+- actor_id
+- correlation_id
+- causation_id
+- occurred_at
+- payload
+
+payload 至少包含：
+- review_request_id
+- asset_id
+- asset_version_id
+- seller_id
+- reviewer_id nullable
+- status
+- decision_reason nullable
+- review_round
+
+实现要求七：Notification Worker
+新增或补齐 worker-notification。
+worker-notification 消费 asset.review.* 事件。
+必须幂等消费，使用当前 inbox_events 或等价机制，event_id 重复时不重复处理。
+
+处理规则：
+asset.review.requested:
+- 给管理员创建站内通知
+- 可选创建管理员邮件
+
+asset.review.approved:
+- 给 seller 创建站内通知
+- 写 email_outbox 审核通过邮件
+- 写 outbox_events(email.send)
+
+asset.review.rejected:
+- 给 seller 创建站内通知
+- 写 email_outbox 审核拒绝邮件
+- 写 outbox_events(email.send)
+
+asset.review.changes_requested:
+- 给 seller 创建站内通知
+- 写 email_outbox 要求修改邮件
+- 写 outbox_events(email.send)
+
+必须读取 notification_preferences：
+- 如果 asset_review_in_app_enabled=false，不创建站内通知
+- 如果 asset_review_email_enabled=false，不创建 email_outbox
+
+实现要求八：Email Worker
+新增或补齐 worker-email。
+worker-email 可以消费 email.send 事件，也可以轮询 email_outbox pending/retry_scheduled 记录；如果当前 Phase 1 已有统一 worker 模式，优先复用。
+
+邮件发送要求：
+- 使用当前 infra-mail 和 lettre
+- 使用 handlebars 模板
+- 模板放在 backend/templates/mail/
+- 至少提供 zh-CN 模板：
+  - asset_review_requested.admin.zh-CN.hbs
+  - asset_review_approved.seller.zh-CN.hbs
+  - asset_review_rejected.seller.zh-CN.hbs
+  - asset_review_changes_requested.seller.zh-CN.hbs
+- 成功后更新 email_outbox.status=sent, sent_at=now()
+- 失败后 attempts + 1
+- 如果 attempts < max_attempts，status=retry_scheduled, next_attempt_at 按退避策略设置
+- 如果 attempts >= max_attempts，status=failed，并写 failed_tasks 或 DLQ
+- 必须通过 idempotency_key 防止重复发送
+- 邮件发送结果也要写 audit_logs：notification.email.sent / notification.email.failed
+
+实现要求九：Redis
+Redis 只作为缓存、短期锁、计数、节流，不作为最终事实来源。
+必须使用当前项目 Redis key prefix 配置，不要硬编码全局 key。
+
+实现以下能力：
+1. ReviewCache
+   key: hermes:{env}:review:asset:{asset_id}:summary
+   TTL: 60s
+   用于缓存资产审核状态摘要
+
+2. AdminReviewQueueCache
+   key: hermes:{env}:review:queue:{status}:page:{page}:size:{page_size}:filter:{hash}
+   TTL: 20-60s
+   用于缓存管理员审核列表
+
+3. ReviewSoftLock
+   key: hermes:{env}:review:lock:{review_request_id}
+   command: SET key reviewer_id NX EX 300
+   仅用于后台 UI 提示，不作为强一致锁
+
+4. NotificationUnreadCache
+   key: hermes:{env}:notification:unread_count:{user_id}
+   TTL: 300s
+
+5. MailDedupeCache
+   key: hermes:{env}:mail:dedupe:{idempotency_key}
+   TTL: 7d-30d
+   注意 DB unique index 才是最终幂等保障
+
+6. SubmitReviewRateLimit
+   key: hermes:{env}:review:rate:submit:{seller_id}:{asset_id}
+   TTL: 30s-60s
+
+审核状态变化后必须删除相关缓存。
+不要依赖 Redis keyspace notifications 做核心业务事件。
+
+实现要求十：审计日志
+每个审核关键动作必须写 audit_logs：
+- asset.review.submitted
+- asset.review.approved
+- asset.review.rejected
+- asset.review.changes_requested
+- notification.email.queued
+- notification.email.sent
+- notification.email.failed
+
+audit payload 必须包含：
+- asset_id
+- asset_version_id
+- review_request_id
+- from_status
+- to_status
+- decision_reason nullable
+- review_round
+- actor_id
+- actor_role
+- request_id
+- correlation_id
+
+实现要求十一：测试
+必须添加完整测试：
+
+Domain tests:
+- profiled → pending_review 成功
+- draft → pending_review 失败
+- pending_review → approved 成功
+- pending_review → rejected 成功
+- pending_review → changes_requested 成功
+- approved → rejected 失败
+- reason required 校验
+
+Service tests:
+- seller 提交自己的资产成功
+- seller 提交别人资产失败
+- 未完成质量画像提交失败
+- 重复提交失败
+- admin approve 成功
+- 非 admin 审核失败
+- 审核后写 asset_review_events
+- 审核后写 audit_logs
+- 审核后写 outbox_events
+
+Worker tests:
+- asset.review.approved 生成 notification 和 email_outbox
+- asset.review.rejected 生成 notification 和 email_outbox
+- notification preference false 时不生成对应通知
+- email.send 重复事件不重复发送
+- SMTP 失败后 attempts + 1
+- 超过 max_attempts 后 failed
+
+API/E2E:
+新增或更新 backend/tests/scripts/review_notification_e2e.sh，跑通：
+1. seller 登录
+2. 准备已完成画像的数据资产
+3. seller 提交审核
+4. admin 登录
+5. admin 获取待审核列表
+6. admin approve
+7. seller 查询状态为 approved
+8. seller 查询 notification
+9. 查询 email_outbox 有记录
+10. 查询 audit_logs 有审核记录
+11. 查询 outbox_events 有审核事件
+
+实现要求十二：验收命令
+完成后必须运行：
+cd backend && cargo fmt --all
+cd backend && cargo clippy --workspace --all-targets -- -D warnings
+cd backend && cargo test --workspace
+
+如果项目有 Makefile 或脚本，也要运行对应检查。
+所有测试必须通过。
+不得留下编译错误、未使用代码、TODO 占位核心逻辑、mock 掉核心业务流程。
+
+实现要求十三：提交结果说明
+最后输出：
+1. 修改了哪些 crate / 文件
+2. 新增了哪些 migration
+3. 新增了哪些 API
+4. 新增了哪些事件 subject
+5. Redis key 设计说明
+6. Worker 运行方式
+7. 测试结果
+8. 下一阶段 Phase 5：Listing / Sales Plan 的接口衔接点
+```
+
+---
+
+# 十七、Phase 4 完成后的下一步
+
+Phase 4 完成后，下一阶段才进入：
+
+```text
+Phase 5：Listing / Sales Plan
+```
+
+也就是：
+
+```text
+一个数据产品多个销售方案
+固定价格
+授权周期
+交付方式
+购买限制
+上下架状态

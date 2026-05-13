@@ -9,9 +9,11 @@ use tempfile::NamedTempFile;
 use utoipa::OpenApi;
 
 mod auth;
+mod authz;
 mod health;
 
 pub use auth::AuthApiDoc;
+pub use authz::AuthzApiDoc;
 pub use health::HealthApiDoc;
 
 type ApiDocRegistry = &'static [&'static (dyn ApiDocProvider + Sync)];
@@ -25,12 +27,13 @@ pub trait ApiDocProvider {
 }
 
 pub fn get_api_docs_registry() -> ApiDocRegistry {
-    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc, &AuthApiDoc])
+    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc, &AuthApiDoc, &AuthzApiDoc])
 }
 
 pub fn merged_openapi() -> utoipa::openapi::OpenApi {
     let mut merged = HealthApiDoc::openapi();
     merged.merge(AuthApiDoc::openapi());
+    merged.merge(AuthzApiDoc::openapi());
     merged
 }
 
@@ -130,6 +133,7 @@ mod tests {
         let openapi = merged_openapi();
         assert!(openapi.paths.paths.contains_key("/api/v1/auth/login/start"));
         assert!(openapi.paths.paths.contains_key("/api/v1/auth/me"));
+        assert!(openapi.paths.paths.contains_key("/api/v1/me/permissions"));
 
         let components = openapi.components.expect("components");
         assert!(components.security_schemes.contains_key("bearerAuth"));

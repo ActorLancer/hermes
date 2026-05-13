@@ -1,0 +1,734 @@
+你现在在开发 ActorLancer/hermes 数据交易平台后端，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要分支为 dev。
+
+当前项目背景：
+这是一个 Rust Axum + PostgreSQL + Redis + NATS JetStream + MinIO + Mailpit + EVM/Anvil 的数据交易平台后端。当前已经完成：
+1. Phase 0：基础设施、认证、认证安全加固、基础日志
+2. Phase 1：异步基础设施前置，包含 outbox_events、worker runtime、NATS JetStream、DLQ、幂等处理、事件不可变、任务监控
+3. Phase 2：轻量 AuthZ + 资源权限基线，包含统一 can()、RBAC、Ownership、State Guard、resource_grants、Redis 缓存、权限变更 outbox、审计日志、API 接入
+4. Phase 3：Storage + Asset + Quality/Profile 协同，包含数据资产、资产版本、文件上传、hash、质量画像、质量报告、脱敏预览
+5. Phase 4：Review + Notification，包含资产提交审核、管理员审核、审核状态流转、审核记录、通知事件、邮件发送、审核审计
+6. Phase 5：Listing / Sales Plan，包含 Listing、Sales Plan、Sales Plan Version、价格快照基础、授权条款基础、active/public 可购买状态
+7. Phase 6：Order + Alipay Sandbox Payment，包含订单、支付、支付宝沙箱、异步通知验签、payment.succeeded、order.paid
+
+现在只实现下一阶段：
+Phase 7：License / Access Grant
+
+本阶段目标：
+消费 order.paid 事件，基于订单快照幂等生成 License 和 Access Grant，为后续 Phase 8 Delivery / Access 提供授权校验基础。不要实现真实下载、MinIO pre-signed URL、API Gateway 数据调用、链上合约调用或 usage 扣减。
+
+严禁提前实现：
+- Delivery / Download
+- API Gateway 数据访问
+- API 调用扣费 / 扣量
+- UsageMeter
+- 链上 LicenseManager.sol 调用
+- 链上存证
+- 退款完整流程
+- 前端完整接入
+
+你必须先扫描当前代码，不要凭空假设：
+0. 完整阅读 docs/design/license-asccess_grant.md 文档，此文档是本阶段实现目标的技术设计和实施方案。
+1. 阅读 backend/Cargo.toml
+2. 阅读 backend/crates/*
+3. 阅读 backend/crates/migration
+4. 阅读 orders / order_items / payments / order_events / payment_events 表和实体
+5. 阅读 listings / sales_plans / sales_plan_versions 表和实体
+6. 阅读 outbox_events / inbox_events / failed_tasks / worker runtime
+7. 阅读 audit_logs 实现
+8. 阅读 AuthZ can()、RBAC、Ownership、State Guard 实现
+9. 阅读 Redis key prefix / pool / cache helper
+10. 阅读 api-server 当前路由、extractor、CurrentUser、OpenAPI 注册方式
+11. 阅读 notification/email worker，不要破坏已有实现
+
+实现要求一：领域模型
+新增或补齐 License / Access Grant 领域。
+
+License 必须绑定：
+- order_id
+- order_item_id nullable
+- buyer_id
+- seller_id
+- listing_id
+- sales_plan_id
+- sales_plan_version_id
+- asset_id
+- asset_version_id
+- price_snapshot
+- license_terms_snapshot
+- delivery_terms_snapshot
+- order_snapshot
+
+Access Grant 必须绑定：
+- license_id
+- order_id
+- order_item_id nullable
+- buyer_id
+- seller_id
+- asset_id
+- asset_version_id
+- grant_type: download 或 api
+- valid_from
+- valid_until
+- max_downloads
+- max_api_calls
+- api_rate_limit_per_minute
+
+License Token 可选，但如果实现，必须：
+- 只返回一次明文 token
+- 数据库只保存 token_hash
+- token 不允许出现在 URL
+- 日志不能打印明文 token
+- 支持 revoke / rotate / expire
+- 支持 introspection service
+
+实现要求二：状态机
+License 状态：
+- pending_issue
+- active
+- suspended
+- revoked
+- expired
+- cancelled
+
+允许流转：
+- pending_issue -> active
+- pending_issue -> cancelled
+- active -> suspended
+- active -> revoked
+- active -> expired
+- suspended -> active
+- suspended -> revoked
+- suspended -> expired
+- revoked / expired / cancelled 是终态
+
+Access Grant 状态：
+- active
+- suspended
+- revoked
+- expired
+
+允许流转：
+- active -> suspended
+- active -> revoked
+- active -> expired
+- suspended -> active
+- suspended -> revoked
+- suspended -> expired
+- revoked / expired 是终态
+
+License Token 状态：
+- active
+- rotated
+- revoked
+- expired
+
+实现要求三：数据库迁移
+根据当前已有 migration 做增量迁移，不要重复创建已有表或 enum。
+
+如果没有以下 enum，则新增：
+- license_status
+- access_grant_status
+- access_grant_type
+- license_token_status
+- license_token_type
+- license_chain_status
+- license_event_type
+
+新增表：
+1. licenses
+2. access_grants
+3. license_tokens，可选但推荐
+4. license_events
+
+licenses 字段：
+- id UUID primary key
+- license_no text unique not null
+- order_id references orders(id)
+- order_item_id nullable references order_items(id)
+- buyer_id references users(id)
+- seller_id references users(id)
+- listing_id references listings(id)
+- sales_plan_id references sales_plans(id)
+- sales_plan_version_id references sales_plan_versions(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- status license_status default pending_issue
+- license_scope text not null
+- delivery_mode text not null
+- valid_from timestamptz not null
+- valid_until nullable timestamptz
+- max_downloads nullable integer
+- max_api_calls nullable bigint
+- api_rate_limit_per_minute nullable integer
+- terms jsonb default {}
+- price_snapshot jsonb not null
+- license_terms_snapshot jsonb not null
+- delivery_terms_snapshot jsonb not null
+- order_snapshot jsonb not null
+- source_event_id nullable uuid
+- idempotency_key nullable text
+- chain_status license_chain_status default not_required
+- chain_license_id nullable
+- chain_tx_hash nullable
+- chain_error nullable
+- issued_at nullable
+- suspended_at nullable
+- suspended_by nullable references users(id)
+- suspend_reason nullable
+- revoked_at nullable
+- revoked_by nullable references users(id)
+- revoke_reason nullable
+- expired_at nullable
+- cancelled_at nullable
+- cancel_reason nullable
+- version bigint default 0
+- created_at / updated_at
+
+必须创建索引：
+- unique license_no
+- unique order_item_id where order_item_id is not null
+- unique(order_id, asset_version_id) where order_item_id is null
+- unique idempotency_key where idempotency_key is not null
+- index buyer_id, status, created_at desc
+- index seller_id, status, created_at desc
+- index asset_id, asset_version_id, status
+- index status, valid_until where status in active/suspended and valid_until is not null
+- index chain_status
+
+access_grants 字段：
+- id UUID primary key
+- grant_no text unique not null
+- license_id references licenses(id) on delete cascade
+- order_id references orders(id)
+- order_item_id nullable references order_items(id)
+- buyer_id references users(id)
+- seller_id references users(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- grant_type access_grant_type
+- status access_grant_status default active
+- valid_from timestamptz not null
+- valid_until nullable
+- max_downloads nullable integer
+- used_downloads integer default 0
+- max_api_calls nullable bigint
+- used_api_calls bigint default 0
+- api_rate_limit_per_minute nullable integer
+- policy jsonb default {}
+- issued_at timestamptz default now()
+- suspended_at nullable
+- suspended_by nullable references users(id)
+- suspend_reason nullable
+- revoked_at nullable
+- revoked_by nullable references users(id)
+- revoke_reason nullable
+- expired_at nullable
+- version bigint default 0
+- created_at / updated_at
+
+必须创建索引：
+- unique grant_no
+- unique(license_id, grant_type)
+- index buyer_id, asset_id, asset_version_id, grant_type, status
+- index license_id, status
+- index status, valid_until where status in active/suspended and valid_until is not null
+
+license_tokens 字段：
+- id UUID primary key
+- license_id references licenses(id) on delete cascade
+- access_grant_id nullable references access_grants(id) on delete cascade
+- buyer_id references users(id)
+- token_type license_token_type
+- status license_token_status default active
+- token_prefix text not null
+- token_hash text unique not null
+- token_hint nullable text
+- scopes text[] default empty
+- expires_at nullable
+- last_used_at nullable
+- last_used_ip nullable inet
+- rotated_from_token_id nullable references license_tokens(id)
+- revoked_at nullable
+- revoked_by nullable references users(id)
+- revoke_reason nullable
+- created_at / updated_at
+
+license_events 字段：
+- id UUID primary key
+- license_id nullable references licenses(id)
+- access_grant_id nullable references access_grants(id)
+- license_token_id nullable references license_tokens(id)
+- order_id nullable references orders(id)
+- order_item_id nullable references order_items(id)
+- actor_id nullable references users(id)
+- actor_role nullable text
+- event_type license_event_type
+- from_status nullable text
+- to_status nullable text
+- comment nullable text
+- metadata jsonb default {}
+- event_hash text unique
+- source_event_id nullable uuid
+- request_id nullable uuid
+- correlation_id nullable uuid
+- created_at
+
+实现要求四：License 发放事务
+worker-license-issuer 消费 order.paid 时，必须在同一事务内完成：
+
+1. inbox_events 幂等检查 source_event_id
+2. SELECT orders WHERE id=? FOR UPDATE
+3. 校验 order.status = paid
+4. SELECT order_items WHERE order_id=?
+5. 对每个 order_item 检查是否已有 license
+6. 根据 order/order_item 快照生成 license
+7. insert licenses(status=active)
+8. 根据 delivery_mode 生成 access_grants
+9. 可选生成 license_tokens，只保存 token_hash
+10. insert license_events
+11. insert audit_logs(license.issued)
+12. insert outbox_events(license.issued)
+13. insert outbox_events(access_grant.created)
+14. 标记 inbox_events processed
+15. commit
+
+必须保证：
+- order.paid 重复投递不会重复生成 license
+- 一个 order_item 最多生成一个 license
+- 一个 license 的同一 grant_type 最多一个 access_grant
+- 不允许为非 paid order 发放 license
+- 不允许基于当前 sales_plan 可变状态重新计算授权条款，必须使用订单快照
+
+实现要求五：License 管理事务
+管理员暂停 License：
+- SELECT license FOR UPDATE
+- status 必须是 active
+- update license.status=suspended
+- update access_grants.status=suspended
+- token introspection 必须返回 inactive 或撤销 token
+- insert license_events
+- insert audit_logs
+- insert outbox_events
+
+管理员恢复 License：
+- SELECT license FOR UPDATE
+- status 必须是 suspended
+- valid_until 未过期
+- update license.status=active
+- update access_grants.status=active
+- insert events / audit / outbox
+
+管理员撤销 License：
+- SELECT license FOR UPDATE
+- status in active/suspended
+- update license.status=revoked
+- update access_grants.status=revoked
+- update license_tokens.status=revoked
+- insert events / audit / outbox
+
+License 过期 worker：
+- 扫描 status in active/suspended and valid_until < now()
+- FOR UPDATE SKIP LOCKED
+- update licenses/access_grants/license_tokens expired
+- insert events / audit / outbox
+- 删除 Redis 缓存
+
+实现要求六：授权校验服务
+实现 app service：
+
+check_access_grant(buyer_id, asset_version_id, grant_type)
+
+检查顺序：
+1. buyer_id 匹配
+2. asset_version_id 匹配
+3. license.status = active
+4. access_grant.status = active
+5. now >= valid_from
+6. valid_until is null or now < valid_until
+7. grant_type 匹配
+8. 下载 / API 额度未用尽
+
+返回：
+- allowed bool
+- license_id nullable
+- access_grant_id nullable
+- reason nullable
+- valid_until nullable
+- remaining_downloads nullable
+- remaining_api_calls nullable
+
+实现 token introspection service，如果实现 license_tokens：
+- 输入 raw_token
+- 计算 HMAC-SHA256 hash
+- 查 license_tokens
+- 校验 token.status=active
+- 校验 license.status=active
+- 校验 access_grant.status=active
+- 校验 expires_at
+- 返回 active / scopes / buyer_id / asset_version_id / license_id / access_grant_id
+
+实现要求七：API
+实现并注册 utoipa OpenAPI。
+
+Buyer API：
+GET /api/v1/licenses
+GET /api/v1/licenses/{license_id}
+GET /api/v1/licenses/{license_id}/access-grants
+POST /api/v1/licenses/{license_id}/tokens
+GET /api/v1/license-tokens
+POST /api/v1/license-tokens/{token_id}/revoke
+POST /api/v1/license-tokens/{token_id}/rotate
+
+Seller API：
+GET /api/v1/seller/licenses
+GET /api/v1/seller/licenses/{license_id}
+
+Admin API：
+GET /api/v1/admin/licenses
+GET /api/v1/admin/licenses/{license_id}
+GET /api/v1/admin/licenses/{license_id}/events
+POST /api/v1/admin/licenses/{license_id}/suspend
+POST /api/v1/admin/licenses/{license_id}/resume
+POST /api/v1/admin/licenses/{license_id}/revoke
+
+GET /api/v1/admin/access-grants
+GET /api/v1/admin/access-grants/{grant_id}
+POST /api/v1/admin/access-grants/{grant_id}/suspend
+POST /api/v1/admin/access-grants/{grant_id}/resume
+POST /api/v1/admin/access-grants/{grant_id}/revoke
+
+Internal service，可先只实现 app service，不暴露 HTTP：
+POST /api/v1/internal/access-grants/check
+POST /api/v1/internal/license-tokens/introspect
+
+所有 API 要求：
+- 认证，internal 除外但必须有 service auth 预留
+- 权限校验
+- 对象级授权校验
+- validator 请求体验证
+- 结构化错误返回
+- request_id / correlation_id
+- 写 audit_logs
+- 写 outbox_events
+- OpenAPI 注册
+
+实现要求八：权限接入
+必须接入 Phase 2 AuthZ can() 权限系统。
+新增或映射权限：
+- license.read_own
+- license.token.create_own
+- license.token.revoke_own
+- license.token.rotate_own
+- seller.license.read_related
+- admin.license.list
+- admin.license.read
+- admin.license.suspend
+- admin.license.resume
+- admin.license.revoke
+- admin.access_grant.list
+- admin.access_grant.read
+- admin.access_grant.suspend
+- admin.access_grant.resume
+- admin.access_grant.revoke
+- internal.access_grant.check
+- internal.license_token.introspect
+
+规则：
+- buyer 只能查看自己的 License / Grant / Token
+- seller 只能查看自己售出的 License
+- seller 不能撤销 buyer 的授权
+- admin 可以暂停、恢复、撤销
+- worker 只能基于 order.paid 发放授权
+- 不允许任何 API 绕过 paid order 手工创建 License
+
+实现要求九：Outbox 事件
+输入事件：
+- order.paid
+
+输出事件：
+- license.issue_requested
+- license.issued
+- license.suspended
+- license.resumed
+- license.revoked
+- license.expired
+- license.cancelled
+- access_grant.created
+- access_grant.suspended
+- access_grant.resumed
+- access_grant.revoked
+- access_grant.expired
+- license_token.issued
+- license_token.rotated
+- license_token.revoked
+- license_token.expired
+
+license.issued payload 至少包含：
+- license_id
+- license_no
+- order_id
+- order_item_id nullable
+- buyer_id
+- seller_id
+- listing_id
+- sales_plan_id
+- sales_plan_version_id
+- asset_id
+- asset_version_id
+- license_scope
+- delivery_mode
+- valid_from
+- valid_until
+- max_downloads
+- max_api_calls
+
+access_grant.created payload 至少包含：
+- access_grant_id
+- grant_no
+- license_id
+- buyer_id
+- seller_id
+- asset_id
+- asset_version_id
+- grant_type
+- valid_from
+- valid_until
+- max_downloads
+- max_api_calls
+
+默认不要发布 chain.license.issue。
+只在配置 license.chain.enabled=true 时预留发布 chain.license.issue，但本阶段默认 false。
+
+实现要求十：Redis
+Redis 只做缓存、短期锁、token introspection 缓存和限流，不作为事实来源。
+必须使用当前项目 Redis key prefix 配置，不要硬编码全局 key。
+
+实现：
+1. LicenseSummaryCache
+   key: hermes:{env}:license:{license_id}:summary
+   TTL: 300s
+
+2. BuyerLicenseListCache
+   key: hermes:{env}:buyer:{buyer_id}:licenses:status:{status}:page:{page}:size:{page_size}:filter:{hash}
+   TTL: 60s
+
+3. AccessGrantCheckCache
+   key: hermes:{env}:access:grant_check:{buyer_id}:{asset_version_id}:{grant_type}
+   TTL: 30-60s
+
+4. LicenseIssueLock
+   key: hermes:{env}:license:issue_lock:{order_id}
+   command: SET key worker_id NX EX 120
+
+5. TokenIntrospectionCache
+   key: hermes:{env}:license:token:introspect:{token_hash}
+   TTL: 30s
+
+6. LicenseTokenRateLimit
+   key: hermes:{env}:rate:license_token:issue:{buyer_id}:{license_id}
+   TTL: 60s
+
+7. LicenseRevocationVersion
+   key: hermes:{env}:license:{license_id}:revocation_version
+   每次 suspend / revoke / expire 递增
+
+缓存失效：
+- license.issued 删除 buyer license list cache
+- license.suspended / revoked / expired 删除 license summary、buyer list、grant check、token introspection
+- access_grant.suspended / revoked / expired 删除 grant check
+- license_token.revoked / rotated / expired 删除 token introspection cache
+
+不要依赖 Redis keyspace notification 做 License 过期。
+License 过期必须由 PostgreSQL worker 扫描处理。
+
+实现要求十一：Worker
+新增或补齐：
+
+worker-license-issuer：
+- 消费 order.paid
+- 使用 inbox_events 幂等
+- 创建 licenses/access_grants/tokens
+- 写 audit/outbox
+- 删除相关缓存
+
+worker-license-expiry：
+- 扫描 active/suspended 且 valid_until < now()
+- FOR UPDATE SKIP LOCKED
+- 标记 license/access_grant/token expired
+- 写 events/audit/outbox
+- 删除缓存
+
+worker-license-expiring-notifier，可选：
+- 扫描即将过期 License
+- 发布 license.expiring_soon
+- 复用 notification/email worker
+
+实现要求十二：安全要求
+1. License token 不得出现在 URL
+2. 明文 token 只返回一次
+3. 数据库只保存 token_hash
+4. token_hash 使用 HMAC-SHA256 + LICENSE_TOKEN_PEPPER
+5. LICENSE_TOKEN_PEPPER 从环境变量读取，不进入 git
+6. 日志不得记录明文 token
+7. token 比较使用常量时间比较
+8. revoke / suspend / expire 后 introspection 必须 inactive
+9. 所有对象 ID API 必须做对象级授权校验
+
+新增配置：
+backend/config/80-license.toml
+
+配置项：
+- license.enabled
+- license.issue_on_order_paid
+- license.token_enabled
+- license.token_default_ttl_days
+- license.expiring_notice_days
+- license.chain.enabled=false
+- license.token.prefix
+- license.token.pepper=${LICENSE_TOKEN_PEPPER}
+- license.token.hash_algorithm=HMAC-SHA256
+
+.env.example 增加：
+LICENSE_TOKEN_PEPPER=change-me-random-64-bytes
+
+实现要求十三：审计日志
+必须写 audit_logs：
+- license.issued
+- license.suspended
+- license.resumed
+- license.revoked
+- license.expired
+- access_grant.created
+- access_grant.suspended
+- access_grant.resumed
+- access_grant.revoked
+- access_grant.expired
+- license_token.issued
+- license_token.rotated
+- license_token.revoked
+- license_token.expired
+
+audit payload 至少包含：
+- license_id
+- license_no
+- access_grant_id nullable
+- license_token_id nullable
+- order_id
+- order_item_id nullable
+- buyer_id
+- seller_id
+- listing_id
+- sales_plan_id
+- sales_plan_version_id
+- asset_id
+- asset_version_id
+- from_status nullable
+- to_status nullable
+- reason nullable
+- request_id
+- correlation_id
+
+实现要求十四：测试
+必须添加完整测试。
+
+Domain tests：
+- pending_issue -> active 成功
+- active -> suspended 成功
+- suspended -> active 成功
+- active -> revoked 成功
+- active -> expired 成功
+- revoked -> active 失败
+- expired -> active 失败
+- download delivery_mode 只生成 download grant
+- api delivery_mode 只生成 api grant
+- download_and_api 生成两个 grant
+- valid_days 为空时生成永久授权
+- valid_days > 0 时生成 valid_until
+- max_downloads / max_api_calls 不能为负数
+
+Service tests：
+- order.paid 生成 license 成功
+- order.paid 重复消费不会重复生成 license
+- 非 paid order 不生成 license
+- 一个 order_item 只能生成一个 license
+- license 生成 access_grants 成功
+- license suspend 同步 suspend access_grants
+- license revoke 同步 revoke access_grants 和 tokens
+- license expire worker 正确过期 license/grants/tokens
+- buyer 只能读取自己的 license
+- seller 只能读取自己售出的 license
+- admin 可以 revoke license
+
+Token tests：
+- 创建 token 只返回一次明文
+- 数据库不保存明文 token
+- token_hash 唯一
+- active token introspection 返回 active=true
+- revoked token introspection 返回 active=false
+- expired token introspection 返回 active=false
+- token 不允许出现在 URL 参数
+
+Redis tests：
+- access grant check cache 命中
+- license revoke 后删除 grant check cache
+- license expire 后删除 license summary cache
+- token revoke 后删除 token introspection cache
+- license issue lock 防止重复 worker 同时处理
+
+E2E：
+新增 backend/tests/scripts/license_access_grant_e2e.sh
+
+流程：
+1. seller 准备 approved asset
+2. seller 创建 active/public listing
+3. seller 创建 active sales_plan
+4. buyer 创建 order
+5. 模拟或使用测试 fixture 将 order 标记 paid
+6. 发布 order.paid outbox event
+7. worker-license-issuer 消费事件
+8. 查询 buyer licenses
+9. 查询 access_grants
+10. 校验 license.status = active
+11. 校验 access_grant.status = active
+12. admin suspend license
+13. 校验 grant check denied
+14. admin resume license
+15. 校验 grant check allowed
+16. admin revoke license
+17. 校验 grant check denied
+18. 校验 audit_logs / license_events / outbox_events
+
+实现要求十五：OpenAPI
+所有新增 API 必须使用 utoipa 标注并注册到 OpenAPIDoc。
+Swagger UI 中必须能看到：
+- Buyer License API
+- Seller License API
+- Admin License API
+- Admin Access Grant API
+- Token API，如果实现
+- 请求体
+- 响应体
+- 错误模型
+
+实现要求十六：验收命令
+完成后必须运行：
+cd backend && cargo fmt --all
+cd backend && cargo clippy --workspace --all-targets -- -D warnings
+cd backend && cargo test --workspace
+
+如果项目已有 Makefile、justfile 或 e2e 脚本，也要运行对应检查。
+不得留下编译错误、Clippy warning、未实现核心逻辑的 TODO、mock 掉核心业务流程。
+
+实现要求十七：最后输出
+完成后输出：
+1. 修改了哪些 crate / 文件
+2. 新增了哪些 migration
+3. 新增了哪些表、enum、索引
+4. 新增了哪些 API
+5. 新增了哪些 OpenAPI 文档
+6. 新增了哪些 outbox event type
+7. Redis key 设计和失效策略
+8. Worker 运行方式
+9. License token 安全设计
+10. 测试结果
+11. 下一阶段 Phase 8：Delivery / Access 如何调用 check_access_grant

@@ -1,0 +1,20 @@
+[package]
+name = "infra-authz-redis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-authz = { path = "../app-authz" }
+domain-authz = { path = "../domain-authz" }
+infra-redis = { path = "../infra-redis" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+redis.workspace = true
+
+[dev-dependencies]
+infra-config = { path = "../infra-config" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

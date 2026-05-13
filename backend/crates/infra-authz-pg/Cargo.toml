@@ -1,0 +1,21 @@
+[package]
+name = "infra-authz-pg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-authz = { path = "../app-authz" }
+domain-authz = { path = "../domain-authz" }
+app-outbox = { path = "../app-outbox" }
+async-trait.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

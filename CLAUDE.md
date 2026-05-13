@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: pure backend business loop — auth module is implemented, rest is scaffolding.
+Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: auth module complete, authorization framework and async event system in progress.
 
 Core principle: business data stays off-chain; authorization rules, transaction state, quotas, settlement, and audit proofs go on-chain.
 
@@ -13,9 +13,9 @@ Core principle: business data stays off-chain; authorization rules, transaction 
 | Layer | Technology |
 |-------|-----------|
 | Backend API | Rust, Axum, Tokio |
-| Database | PostgreSQL — SQLx for all queries (SeaORM only used for migrations) |
+| Database | PostgreSQL — SQLx for queries + SeaORM for migrations and transactional writes |
 | Cache / Rate limiting | Redis |
-| Async messaging | NATS JetStream via PostgreSQL Outbox (not yet implemented) |
+| Async messaging | NATS JetStream via PostgreSQL Outbox pattern (implemented) |
 | Object storage | MinIO / S3-compatible (not yet implemented) |
 | Blockchain | EVM, Solidity, Foundry, Anvil (not yet implemented) |
 | Frontend | Next.js, TypeScript, Tailwind, shadcn/ui (not yet implemented) |
@@ -26,8 +26,8 @@ Core principle: business data stays off-chain; authorization rules, transaction 
 hermes/
 ├── backend/                  # Rust workspace root
 │   ├── Cargo.toml            # Workspace manifest with all dependency versions
-│   ├── config/               # Layered TOML config files (00- through 76-)
-│   ├── crates/               # 14 crates (see below)
+│   ├── config/               # Layered TOML config files (00- through 77-)
+│   ├── crates/               # 24 crates (see below)
 │   ├── templates/mail/       # Handlebars email templates
 │   └── tests/scripts/        # Bash integration test scripts
 ├── contracts/                # Solidity (Foundry), scaffold only
@@ -38,46 +38,94 @@ hermes/
 └── scripts/                  # check-dev-stack.sh
 ```
 
-## Rust Backend Crates (what actually exists)
+## Backend Crates
 
-```
-api-server (HTTP: routes, middleware, OpenAPI, extractors, state assembly)
-  └─> app-auth (use case orchestration + trait definitions for all auth dependencies)
-        ├─> domain-user (User, Username, EmailAddress, UserRole, UserStatus)
-        └─> domain-kernel (TypedUuid, Timestamp, DomainError, pagination, validation)
-              <── infra-* (concrete implementations, injected via Arc<dyn Trait>)
-```
-
-**Actual crates and their roles:**
+### Domain layer (pure types, no infra deps)
 
 | Crate | Purpose |
 |-------|---------|
-| `api-server` | Axum HTTP server: routes (`/api/v1/auth`, `/health`), OpenAPI docs via utoipa, Swagger UI, `CurrentUser` extractor, `AppState` assembly |
-| `app-auth` | **Central auth crate**. Defines ALL port traits (18 traits in `ports.rs`), `AuthService` struct with constructor injection, request/response models, error types. No infrastructure dependencies — only depends on `domain-user` and `domain-kernel`. |
+| `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers |
 | `domain-user` | `User`, `Username`, `EmailAddress`, `UserRole` (buyer/seller/admin), `UserStatus` |
-| `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers, hash traits |
-| `infra-persistence` | SeaORM entities (5 tables) + single `SqlxAuthRepositories` struct implementing ALL auth port traits via SQLx. One struct implements ~12 traits. |
+| `domain-events` | `EventEnvelope` — canonical CloudEvents-style event envelope (event_id, event_type, subject, actor, aggregate, payload, metadata, causation_id) for all NATS messages |
+| `domain-authz` | `AuthzRequest`/`AuthzDecision`, `PermissionCode` (resource:action), `RoleCode`, `Actor`, `ResourceRef`/`ResourceContext` (with sensitivity levels), `AuthzError` — pure authorization types |
+
+### Application layer (business logic + port traits)
+
+| Crate | Purpose |
+|-------|---------|
+| `app-auth` | Auth service: registration, two-step login, token refresh/rotation, logout, password flows, 18 port traits (UserRepository, PasswordHasher, TokenIssuer, Mailer, etc.), `AuthService` with `Arc<dyn Trait>` DI |
+| `app-authz` | Authorization service: `DefaultAuthorizationService` implementing RBAC checks, resource-ownership verification, resource grants, state-based guards, sensitivity restrictions, email-verification gates, decision audit logging. Defines `AuthzRepository`, `AuthzCache`, `ResourceResolver` ports |
+| `app-outbox` | Outbox port: `OutboxWriter`/`OutboxSeaOrmWriter` traits, `OutboxEvent` model, status lifecycle (Pending→Publishing→Published/PublishFailed/Discarded), dead-letter models |
+| `app-worker` | Worker framework: `EventHandler` trait with NATS subject matching (`*`/`>` wildcards), `HandlerRegistry`, relay/consumer/DLQ loop orchestration, handler-run tracking, stub handlers for email/audit/chain/quality/file events |
+
+### Infrastructure layer (concrete implementations)
+
+| Crate | Purpose |
+|-------|---------|
 | `infra-auth` | `JwtTokenIssuer`, `Argon2PasswordHasher`, `HmacRefreshTokenGenerator`, `HmacVerificationCodeGenerator`, `RedisRateLimiter`, `RedisAccessTokenBlacklist`, `SimpleRoleGuard` |
-| `infra-captcha` | `RedisCaptchaService` (image CAPTCHA), `RedisLoginChallengeStore` (login challenge state) |
-| `infra-mail` | `MemoryMailer` (stores emails in Vec for tests), Handlebars template rendering |
+| `infra-authz-pg` | PostgreSQL `AuthzRepository` — role assignment/revocation (last-admin-guard, self-assign protection), resource grants, decision logging, policy version management, transactional outbox emission |
+| `infra-authz-redis` | Redis `AuthzCache` — version-keyed cache for user roles, permissions, resource grants, with `SCAN`+`DEL` pattern invalidation |
+| `infra-captcha` | `RedisCaptchaService` (image CAPTCHA generation/verification), `RedisLoginChallengeStore` |
+| `infra-mail` | `SmtpMailer` (SMTPS/STARTTLS/SMTP with lettre), `MemoryMailer` (for tests), Handlebars template rendering |
+| `infra-nats` | `NatsRuntime` (connection wrapper), `JetStreamAdmin` (idempotent stream/consumer creation, health checks), idempotent publishing via `Nats-Msg-Id` |
+| `infra-outbox-pg` | PostgreSQL outbox: `SELECT FOR UPDATE SKIP LOCKED` claim semantics, publish/fail/discard lifecycle, dead-letter insertion, exponential backoff retry |
+| `infra-persistence` | SeaORM entities (5 auth tables) + single `SqlxAuthRepositories` implementing ALL auth port traits via SQLx |
 | `infra-db` | PostgreSQL connection pool (SQLx), health check, migration runner |
-| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops |
-| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models, env var overrides |
+| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops, cleanup |
+| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models, env var overrides, validation |
 | `infra-observability` | Tracing init, JSON stdout logging, request-id/trace-id, HTTP trace layer, panic hook |
-| `cli` | `serve` (start API server with auto-migration), `db` (migrate/seed subcommands), `openapi` (dump OpenAPI JSON) |
-| `migration` | SeaORM migrations: extensions, auth tables, bootstrap admin seed |
 
-### Key architectural patterns
+### Binaries
 
-**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields (not constructor injection). Each field is a trait defined in `app-auth::ports`. The `api-server` wires concrete `infra-*` implementations in tests and in `cli serve`. See `router.rs` tests for the wiring pattern.
+| Crate | Purpose |
+|-------|---------|
+| `cli` | `serve` (start API server, optionally with embedded workers), `db migrate/status`, `nats init`, `outbox list/show/replay`, `dlq list/show/replay/ignore`, `worker --role`, `openapi export` |
+| `api-server` | Axum HTTP server: auth routes, authz routes, health, OpenAPI docs via utoipa, Swagger UI, `CurrentUser`/`AdminUser` extractors, CORS |
+| `worker-main` | Standalone worker binary: connects DB/Redis/NATS, initializes JetStream streams/consumers, registers handlers, runs relay + consumer + DLQ watcher loops concurrently, with health/metrics endpoints |
 
-**Config layering** — TOML files in `backend/config/` are loaded in numeric order, then overridden by env vars. `AppConfig` in `infra-config` owns typed sub-structs (Database, Redis, Auth, Mail, Captcha, etc.). Config files exist for services not yet implemented (NATS, storage, chain) — those keys are parsed but not consumed at runtime.
+### Architecture diagram
 
-**Single repository struct** — `infra_persistence::SqlxAuthRepositories` implements ALL auth port traits (~12 traits) on one struct backed by a single SQLx pool. Clone is cheap (pool clone).
+```
+api-server ──→ app-auth ──→ domain-user, domain-kernel
+    │                       (18 port traits injected as Arc<dyn Trait>)
+    │              ←── infra-auth, infra-captcha, infra-mail, infra-persistence
+    │
+    ├──→ app-authz ──→ domain-authz, domain-user
+    │     (AuthzRepository, AuthzCache, ResourceResolver ports)
+    │          ←── infra-authz-pg, infra-authz-redis
+    │
+    └──→ (state assembly in app.rs wires all infra-* impls together)
 
-**Auth flow** — Two-step login: `login/start` (returns challenges + CAPTCHA) → `login/verify` (submits email code + password, returns tokens). Registration uses email verification code + CAPTCHA. Password reset similarly two-step.
+worker-main ──→ app-worker ──→ app-outbox, domain-events
+                    │               ←── infra-nats, infra-outbox-pg
+                    │
+                    └──→ app-authz ──→ domain-authz
+                         (AuthzCacheInvalidationHandler consumes authz events)
+                              ←── infra-authz-redis (cache invalidation)
+```
 
-**Error handling** — `app_auth::AppAuthError` enum with `#[error]` derive, converted to HTTP responses in `api-server::error::ApiError`. Each crate defines its own error type.
+### Key patterns
+
+**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields. Every port (PasswordHasher, TokenIssuer, Mailer, etc.) is injected as a trait object. Tests use mock implementations (in-memory hash maps); production wiring happens in `app.rs` and `worker-main`.
+
+**Outbox pattern** — Business mutations write events to `outbox_events` in the same DB transaction. A relay process claims rows with `SELECT FOR UPDATE SKIP LOCKED`, publishes to NATS JetStream with `Nats-Msg-Id` idempotency, then marks them published. Failed publishes retry with exponential backoff (10s→30m) then dead-letter.
+
+**Event-driven workers** — NATS JetStream delivers events to typed handlers registered in `HandlerRegistry` with subject pattern matching (`hermes.{env}.authz.role.assigned.v1`). Handlers track execution in `event_handler_runs` for idempotency. Panics and transient errors cause Nak/retry; permanent failures go to `dead_letter_events`.
+
+**Authorization (RBAC + resource grants)** — Multi-layered policy decision:
+1. Role check (buyer/seller/admin → permissions via `role_permissions` join)
+2. Resource ownership verification (`*_own` actions)
+3. Resource grants (explicit grants scoped to user or role)
+4. State guards (e.g., published assets can't be updated)
+5. Sensitivity restrictions (admin can't access raw data)
+6. Pre-checks (inactive users blocked; unverified email blocks sensitive actions)
+7. All deny decisions and admin actions logged to `authz_decision_logs`
+
+**Version-keyed cache invalidation** — `authz_policy_versions` table is bumped on every mutation. Cache keys embed the version (`user_roles:{user_id}:v{version}`), so stale cache is never served. Mutations emit outbox events to `hermes.{env}.authz.>` which the `AuthzCacheInvalidationHandler` consumes to proactively invalidate Redis cache entries.
+
+**Config layering** — TOML files in `backend/config/` loaded in numeric order, overridden by env vars (`APP__` prefix, `__` separator). `AppConfig` in `infra-config` owns typed sub-structs. Secret fields (`jwt_secret`, `hmac_secret`, SMTP `password`) use `secrecy::SecretString` — call `.expose_secret()` to access.
+
+**Error handling** — Each crate defines its own error type (`#[derive(Error)]`). `app_auth::AppAuthError` maps to `ApiError` HTTP responses in `routes/auth.rs:map_auth_err`. `domain-authz::AuthzError` has its own mapping. Audit logging is best-effort (failure logged, never propagated).
 
 ## Local Development
 
@@ -103,6 +151,8 @@ API server runs on `127.0.0.1:8080` directly on the host (not in Docker).
 
 ### Build, Test, Lint
 
+All commands run from `backend/` directory or use `--manifest-path backend/Cargo.toml`:
+
 ```bash
 make backend-check                    # cargo check --workspace
 make backend-test                     # cargo test --workspace
@@ -111,37 +161,45 @@ make backend-clippy                   # cargo clippy --workspace --all-targets -
 make backend-run PKG=api-server       # cargo run -p api-server
 ```
 
-Run a single test (from `backend/` directory):
+Run a single test (from `backend/`):
 ```bash
+cargo test -p app-auth service::tests::register_full_flow
 cargo test -p api-server router::tests::health_live_returns_200
 ```
 
-Run the CLI directly:
+### CLI Commands
+
 ```bash
-cd backend && cargo run -p cli -- serve          # Start API server
-cd backend && cargo run -p cli -- db migrate     # Run pending migrations
-cd backend && cargo run -p cli -- db seed        # Seed bootstrap admin
-cd backend && cargo run -p cli -- openapi        # Dump OpenAPI JSON to stdout
+cargo run -p cli -- serve                          # Start API server (auto-migrate)
+cargo run -p cli -- serve --with-workers           # Start API + embedded workers
+cargo run -p cli -- db migrate                     # Run pending migrations
+cargo run -p cli -- db status                      # Show migration status
+cargo run -p cli -- nats init                      # Initialize JetStream streams/consumers
+cargo run -p cli -- worker --role all              # Start standalone worker
+cargo run -p cli -- outbox list                    # List outbox events
+cargo run -p cli -- dlq list                       # List dead letter events
+cargo run -p cli -- openapi export                 # Dump OpenAPI JSON to files
 ```
 
 ### Integration Test Scripts
 
 Bash scripts in `backend/tests/scripts/` exercise the full auth flow against a running server:
-- `auth_test.sh` — full happy-path flow (CAPTCHA → register → login → refresh → logout)
+
+- `auth_full_test.sh` — full happy-path flow (CAPTCHA → register → login → refresh → logout)
 - `auth_negative_smoke.sh` — error cases for each endpoint
 - `auth_negative_full_chain.sh` — interactive script using a real email inbox
 - `audit_app_config_consumption.sh` — checks that every config key is consumed at runtime
 
 ### Email Templates
 
-Handlebars templates in `backend/templates/mail/`. Naming convention: `{purpose}_{lang}.hbs` (e.g., `register_zh.hbs`, `login_zh.hbs`). The `MemoryMailer` in tests stores rendered emails; production will use SMTP via `lettre`.
+Handlebars templates in `backend/templates/mail/`. Naming convention: `{purpose}_{lang}.hbs` (e.g., `register_code.html.hbs`, `register_code.subject.hbs`). The `MemoryMailer` in tests stores rendered emails; production uses SMTP via `lettre` + `SmtpMailer`.
 
 ## Rust Edition & Tooling
 
 - **Rust 1.85.0** (pinned in `rust-toolchain.toml`)
 - **Edition 2024** (all crates)
 - Workspace resolver v3
-- Default-members: `cli` only (so `cargo run` in backend/ runs the CLI)
+- Default-members: `cli` only
 
 ## Conventional Commits
 

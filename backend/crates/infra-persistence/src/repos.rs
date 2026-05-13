@@ -607,6 +607,22 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
 
         sqlx::query(
             r#"
+            INSERT INTO user_role_assignments (
+                id, user_id, role_code, assigned_reason, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, 'register default role', NOW(), NOW())
+            ON CONFLICT DO NOTHING
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(user.id)
+        .bind(user.role.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppAuthError::Internal)?;
+
+        sqlx::query(
+            r#"
             INSERT INTO user_credentials (
                 user_id, password_hash, password_updated_at, created_at, updated_at
             )

@@ -1,0 +1,749 @@
+你现在在开发 ActorLancer/hermes 数据交易平台后端，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要分支为 dev。
+
+当前项目背景：
+这是一个 Rust Axum + PostgreSQL + Redis + NATS JetStream + MinIO + Mailpit + EVM/Anvil 的数据交易平台后端。当前已经完成：
+1. Phase 0：基础设施、认证、认证安全加固、基础日志
+2. Phase 1：异步基础设施前置，包含 outbox_events、worker runtime、NATS JetStream、DLQ、幂等处理、事件不可变、任务监控
+3. Phase 2：轻量 AuthZ + 资源权限基线，包含统一 can()、RBAC、Ownership、State Guard、resource_grants、Redis 缓存、权限变更 outbox、审计日志、API 接入
+4. Phase 3：Storage + Asset + Quality/Profile 协同，包含数据资产、资产版本、文件上传、hash、质量画像、质量报告、脱敏预览
+5. Phase 4：Review + Notification，包含资产提交审核、管理员审核、审核状态流转、审核记录、通知事件、邮件发送、审核审计
+6. Phase 5：Listing / Sales Plan，包含 Listing、Sales Plan、Sales Plan Version、价格快照基础、授权条款基础、active/public 可购买状态
+
+现在只实现下一阶段：
+Phase 6：Order + Alipay Sandbox Payment
+
+本阶段目标：
+买家基于 active/public Listing 和 active Sales Plan 创建订单，订单保存 price_snapshot、license_terms_snapshot、delivery_terms_snapshot，然后接入支付宝电脑网站支付沙箱 alipay.trade.page.pay，支持 cloudflared 本地异步回调，完成支付宝异步通知验签、幂等处理、订单支付成功状态流转，并发布 order.paid 事件，为 Phase 7 License / Access Grant 做准备。
+
+严禁提前实现：
+- License 发放
+- Access Grant
+- Delivery / Download / API 数据调用
+- 链上 Escrow
+- 退款完整流程
+- 争议仲裁
+- 结算分账
+- 完整 Marketplace 搜索
+- 前端完整接入
+
+你必须先扫描当前代码，不要凭空假设：
+1. 阅读 backend/Cargo.toml
+2. 阅读 backend/crates/*
+3. 阅读 backend/crates/migration
+4. 阅读当前 listings / sales_plans / sales_plan_versions / listing_events 表和实体
+5. 阅读当前 data_assets / data_asset_versions 表和实体
+6. 阅读当前 outbox_events / inbox_events / failed_tasks / worker runtime
+7. 阅读当前 audit_logs 实现
+8. 阅读当前 AuthZ can()、RBAC、Ownership、State Guard 实现
+9. 阅读当前 Redis key prefix / pool / cache helper
+10. 阅读 api-server 当前路由、extractor、CurrentUser、OpenAPI 注册方式
+11. 阅读当前 notification/email worker，不要破坏已有实现
+
+实现要求一：领域模型
+新增或补齐 Order / Payment 领域。
+
+Order 必须绑定：
+- buyer_id
+- seller_id
+- listing_id
+- sales_plan_id
+- sales_plan_version_id
+- asset_id
+- asset_version_id
+- price_snapshot
+- license_terms_snapshot
+- delivery_terms_snapshot
+
+Payment 必须绑定：
+- order_id
+- payment_no
+- out_trade_no
+- provider = alipay_sandbox
+- method = alipay_page_pay
+- amount
+- currency
+- status
+
+订单创建时必须从 sales_plan_versions 固化快照，不允许未来 Sales Plan 改价影响历史订单。
+
+实现要求二：状态机
+Order 状态：
+- pending_payment
+- paid
+- cancelled
+- expired
+- closed
+- payment_failed
+
+允许流转：
+- pending_payment -> paid
+- pending_payment -> cancelled
+- pending_payment -> expired
+- pending_payment -> closed
+- pending_payment -> payment_failed
+- payment_failed -> pending_payment
+- paid / cancelled / expired / closed 是终态
+
+Payment 状态：
+- created
+- pending
+- succeeded
+- failed
+- closed
+- cancelled
+
+允许流转：
+- created -> pending
+- created -> cancelled
+- created -> failed
+- pending -> succeeded
+- pending -> closed
+- pending -> failed
+- pending -> cancelled
+- succeeded / closed / cancelled 是终态
+
+支付宝状态映射：
+- WAIT_BUYER_PAY -> payment.pending / order.pending_payment
+- TRADE_SUCCESS -> payment.succeeded / order.paid
+- TRADE_FINISHED -> payment.succeeded / order.paid
+- TRADE_CLOSED -> payment.closed / order.closed 或 expired
+
+实现要求三：数据库迁移
+根据当前已有 migration 做增量迁移，不要重复创建已有表或 enum。
+
+如果没有以下 enum，则新增：
+- order_status: pending_payment, paid, cancelled, expired, closed, payment_failed
+- payment_status: created, pending, succeeded, failed, closed, cancelled
+- payment_provider: alipay_sandbox, alipay
+- payment_method: alipay_page_pay
+- payment_event_type
+- order_event_type
+
+新增表：
+1. orders
+2. order_items
+3. payments
+4. alipay_notifications
+5. order_events
+6. payment_events
+
+orders 字段：
+- id UUID primary key
+- order_no text unique not null
+- buyer_id references users(id)
+- seller_id references users(id)
+- listing_id references listings(id)
+- sales_plan_id references sales_plans(id)
+- sales_plan_version_id references sales_plan_versions(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- status order_status default pending_payment
+- currency char(3) default CNY
+- total_amount numeric(20,6)
+- payable_amount numeric(20,6)
+- listing_snapshot jsonb
+- sales_plan_snapshot jsonb
+- price_snapshot jsonb
+- license_terms_snapshot jsonb
+- delivery_terms_snapshot jsonb
+- idempotency_key nullable
+- expires_at timestamptz
+- paid_at nullable
+- cancelled_at nullable
+- expired_at nullable
+- closed_at nullable
+- cancel_reason nullable
+- close_reason nullable
+- version bigint default 0
+- created_at / updated_at
+
+必须创建：
+- unique orders.order_no
+- index orders(buyer_id, status, created_at desc)
+- index orders(seller_id, status, created_at desc)
+- index orders(status, expires_at) where status=pending_payment
+- unique index (buyer_id, idempotency_key) where idempotency_key is not null
+
+order_items 字段：
+- id UUID primary key
+- order_id references orders(id) on delete cascade
+- listing_id references listings(id)
+- sales_plan_id references sales_plans(id)
+- sales_plan_version_id references sales_plan_versions(id)
+- asset_id references data_assets(id)
+- asset_version_id references data_asset_versions(id)
+- seller_id references users(id)
+- quantity int default 1
+- currency char(3)
+- unit_price numeric(20,6)
+- subtotal_amount numeric(20,6)
+- item_snapshot jsonb
+- created_at
+
+payments 字段：
+- id UUID primary key
+- payment_no text unique not null
+- order_id references orders(id)
+- buyer_id references users(id)
+- seller_id references users(id)
+- provider payment_provider
+- method payment_method
+- status payment_status default created
+- out_trade_no text unique not null
+- trade_no nullable
+- currency char(3)
+- amount numeric(20,6)
+- subject text
+- body nullable
+- notify_url text
+- return_url nullable
+- request_payload jsonb nullable
+- response_payload jsonb nullable
+- provider_status nullable
+- buyer_logon_id nullable
+- page_pay_form_html nullable
+- page_pay_url nullable
+- idempotency_key nullable
+- expires_at timestamptz
+- paid_at nullable
+- closed_at nullable
+- failed_at nullable
+- cancelled_at nullable
+- fail_code nullable
+- fail_message nullable
+- version bigint default 0
+- created_at / updated_at
+
+必须创建：
+- unique payments.payment_no
+- unique payments.out_trade_no
+- index payments(order_id, created_at desc)
+- index payments(status, expires_at) where status in ('created','pending')
+- index payments(trade_no) where trade_no is not null
+- unique index (order_id, idempotency_key) where idempotency_key is not null
+
+alipay_notifications 字段：
+- id UUID primary key
+- notify_id nullable unique
+- notify_type nullable
+- notify_time nullable
+- app_id nullable
+- seller_id nullable
+- out_trade_no text not null
+- trade_no nullable
+- trade_status text not null
+- total_amount numeric(20,6) nullable
+- receipt_amount numeric(20,6) nullable
+- buyer_pay_amount numeric(20,6) nullable
+- buyer_id nullable
+- buyer_logon_id nullable
+- sign_type nullable
+- sign nullable
+- raw_payload jsonb not null
+- canonical_payload_hash text not null
+- verified bool default false
+- verification_error nullable
+- processed bool default false
+- process_error nullable
+- payment_id nullable references payments(id)
+- order_id nullable references orders(id)
+- received_at timestamptz default now()
+- processed_at nullable
+
+order_events 字段：
+- id UUID primary key
+- order_id references orders(id)
+- actor_id nullable references users(id)
+- actor_role nullable
+- event_type order_event_type
+- from_status nullable
+- to_status nullable
+- comment nullable
+- metadata jsonb default {}
+- event_hash text unique
+- request_id nullable
+- correlation_id nullable
+- created_at
+
+payment_events 字段：
+- id UUID primary key
+- payment_id references payments(id)
+- order_id references orders(id)
+- actor_id nullable references users(id)
+- actor_role nullable
+- event_type payment_event_type
+- from_status nullable
+- to_status nullable
+- provider_status nullable
+- comment nullable
+- metadata jsonb default {}
+- event_hash text unique
+- request_id nullable
+- correlation_id nullable
+- created_at
+
+实现要求四：支付宝配置
+新增或扩展配置：
+backend/config/70-payment.toml
+
+配置项至少包含：
+- payment.default_provider
+- payment.order_ttl_minutes
+- payment.payment_ttl_minutes
+- payment.alipay.enabled
+- payment.alipay.environment
+- payment.alipay.gateway_url
+- payment.alipay.app_id
+- payment.alipay.merchant_pid
+- payment.alipay.sign_type = RSA2
+- payment.alipay.charset = utf-8
+- payment.alipay.format = JSON
+- payment.alipay.product_code = FAST_INSTANT_TRADE_PAY
+- payment.alipay.notify_url
+- payment.alipay.return_url
+- payment.alipay.app_private_key_pem
+- payment.alipay.alipay_public_key_pem
+- payment.alipay.request_timeout_seconds
+
+必须支持从 .env 读取：
+- ALIPAY_APP_ID
+- ALIPAY_MERCHANT_PID
+- ALIPAY_APP_PRIVATE_KEY_PEM
+- ALIPAY_PUBLIC_KEY_PEM
+- ALIPAY_NOTIFY_URL
+- ALIPAY_RETURN_URL
+
+不要把支付宝私钥、公钥、AppID 写死到代码或提交到 git。
+
+实现要求五：infra-alipay
+新增 infra-alipay 或等价模块。
+不要把支付宝逻辑写在 handler 里。
+
+必须提供 AlipayClient trait：
+- page_pay
+- query_trade
+- close_trade
+- verify_notify
+
+推荐自研轻量实现，依赖：
+- reqwest
+- rsa
+- sha2
+- base64
+- serde_urlencoded
+- urlencoding
+- rust_decimal
+- secrecy
+- zeroize
+
+也可以使用 alipay_sdk_rust，但必须封装在 AlipayClient trait 后面，业务层不得直接依赖第三方 SDK 类型。
+
+签名 / 验签要求：
+- 使用 RSA2
+- sign_type=RSA2
+- charset=utf-8
+- format=JSON
+- 异步通知验签时 sign 和 sign_type 不参与待签名字符串
+- 所有参数按 key 字典序排序
+- 使用支付宝公钥验签
+- 使用应用私钥签名
+- 验签失败不得更新订单为 paid
+
+实现要求六：事务与一致性
+所有订单和支付写操作必须使用数据库事务。
+
+创建订单事务：
+1. SELECT listing FOR UPDATE
+2. SELECT sales_plan FOR UPDATE
+3. SELECT sales_plan_version
+4. 校验 buyer 已登录
+5. 校验 buyer_id != seller_id
+6. 校验 listing.status = active
+7. 校验 listing.visibility = public 或 buyer 有访问权限
+8. 校验 sales_plan.status = active
+9. 校验 sales_plan_version_id 是当前 active_version
+10. 生成 order_no
+11. 固化 listing_snapshot / sales_plan_snapshot / price_snapshot / license_terms_snapshot / delivery_terms_snapshot
+12. insert orders
+13. insert order_items
+14. insert order_events(order_created)
+15. insert audit_logs(order.created)
+16. insert outbox_events(order.created)
+17. commit
+
+创建支付宝支付：
+事务内：
+1. SELECT order FOR UPDATE
+2. 校验 buyer 是订单所有者
+3. 校验 order.status = pending_payment
+4. 校验 order.expires_at > now()
+5. 检查是否已有 pending payment
+6. 若没有，则生成 payment_no / out_trade_no
+7. insert payments(status=created)
+8. insert payment_events(payment_created)
+9. insert audit_logs(payment.created)
+10. insert outbox_events(payment.created)
+11. commit
+
+事务提交后：
+12. 调用 Alipay page_pay 生成支付表单
+13. update payments set status=pending, page_pay_form_html=?, request_payload=?, response_payload=?
+14. insert payment_events(payment_page_generated)
+15. insert audit_logs(payment.page_generated)
+16. insert outbox_events(payment.page_generated)
+
+不得在数据库事务中调用支付宝外部接口。
+
+支付宝异步通知：
+1. 接收 application/x-www-form-urlencoded
+2. 解析参数
+3. 保存或准备 alipay_notifications
+4. RSA2 验签
+5. 验签失败：记录 verified=false，返回 fail
+6. 验签成功后开启事务
+7. SELECT payments WHERE out_trade_no=? FOR UPDATE
+8. SELECT orders WHERE id=payment.order_id FOR UPDATE
+9. 幂等检查：如果 payment 已 succeeded 且 order 已 paid，则标记通知 processed，返回 success
+10. 校验 app_id
+11. 校验 merchant_pid / seller_id，如果配置存在
+12. 校验 total_amount == payment.amount
+13. 根据 trade_status 更新 payment/order
+14. insert payment_events / order_events
+15. insert audit_logs
+16. insert outbox_events(payment.succeeded / order.paid)
+17. update alipay_notifications processed=true
+18. commit
+19. 返回纯文本 success
+
+实现要求七：API
+实现并注册 utoipa OpenAPI。
+
+Buyer API：
+POST /api/v1/orders
+GET /api/v1/orders
+GET /api/v1/orders/{order_id}
+POST /api/v1/orders/{order_id}/cancel
+POST /api/v1/orders/{order_id}/payments/alipay/page-pay
+GET /api/v1/payments/{payment_id}
+POST /api/v1/payments/{payment_id}/refresh-status
+
+Public callback API：
+POST /api/v1/payments/alipay/notify
+GET /api/v1/payments/alipay/return
+
+Admin API：
+GET /api/v1/admin/orders
+GET /api/v1/admin/orders/{order_id}
+GET /api/v1/admin/payments
+GET /api/v1/admin/payments/{payment_id}
+POST /api/v1/admin/payments/{payment_id}/reconcile
+GET /api/v1/admin/alipay-notifications
+GET /api/v1/admin/alipay-notifications/{notification_id}
+
+要求：
+- 除 notify 和 return 外全部需要认证
+- notify 不走 JWT
+- notify 不依赖 cookie/session
+- notify 返回 text/plain success 或 fail
+- create order 和 create payment 必须支持 Idempotency-Key
+- 所有写 API 必须写 audit_logs 和 outbox_events
+- 所有 API 必须结构化错误返回
+- 所有 API 必须记录 request_id / correlation_id
+
+实现要求八：权限接入
+必须接入 Phase 2 AuthZ can() 权限系统。
+新增或映射权限：
+- order.create
+- order.read_own
+- order.cancel_own
+- seller.order.read_related
+- payment.create_own
+- payment.read_own
+- payment.refresh_own
+- admin.order.list
+- admin.order.read
+- admin.payment.list
+- admin.payment.read
+- admin.payment.reconcile
+- admin.alipay_notification.read
+
+规则：
+- buyer 只能创建、查看、取消自己的订单
+- buyer 不能购买自己作为 seller 的 Listing
+- seller 只能查看自己售出的订单
+- admin 可以查看订单、支付、通知和触发对账
+- admin 不能伪造支付成功
+- 支付成功只能来自验签通过的支付宝异步通知或支付宝 query 补偿结果
+
+实现要求九：Outbox 事件
+必须写入：
+- order.created
+- order.cancelled
+- order.expired
+- order.closed
+- order.paid
+- order.payment_failed
+- payment.created
+- payment.page_generated
+- payment.succeeded
+- payment.failed
+- payment.closed
+- payment.cancelled
+- payment.reconciled
+
+order.paid payload 必须包含：
+- order_id
+- order_no
+- buyer_id
+- seller_id
+- listing_id
+- sales_plan_id
+- sales_plan_version_id
+- asset_id
+- asset_version_id
+- price_snapshot
+- license_terms_snapshot
+- delivery_terms_snapshot
+
+payment.succeeded payload 必须包含：
+- payment_id
+- payment_no
+- order_id
+- order_no
+- out_trade_no
+- trade_no
+- provider
+- method
+- amount
+- currency
+- paid_at
+
+Phase 7 License 模块将消费 order.paid 事件，不要在本阶段直接生成 license。
+
+实现要求十：Redis
+Redis 只做缓存、短期锁、幂等辅助和限流，不作为最终事实来源。
+必须使用当前项目 Redis key prefix 配置，不要硬编码全局 key。
+
+实现以下能力：
+1. OrderSummaryCache
+   key: hermes:{env}:order:{order_id}:summary
+   TTL: 60s
+
+2. BuyerOrderListCache
+   key: hermes:{env}:buyer:{buyer_id}:orders:status:{status}:page:{page}:size:{page_size}:filter:{hash}
+   TTL: 30-60s
+
+3. SellerOrderListCache
+   key: hermes:{env}:seller:{seller_id}:orders:status:{status}:page:{page}:size:{page_size}:filter:{hash}
+   TTL: 30-60s
+
+4. CreateOrderRateLimit
+   key: hermes:{env}:rate:order:create:{buyer_id}
+   TTL: 60s
+
+5. PaymentCreateLock
+   key: hermes:{env}:payment:create_lock:{order_id}
+   command: SET key buyer_id NX EX 60
+
+6. AlipayNotifyDedupeCache
+   key: hermes:{env}:alipay:notify:{notify_id}
+   TTL: 48h
+
+7. PaymentStatusCache
+   key: hermes:{env}:payment:{payment_id}:status
+   TTL: 30s
+
+8. OrderExpireHintCache
+   key: hermes:{env}:order:{order_id}:expires_at
+   TTL: expires_at - now()
+
+缓存失效：
+- order.created 删除 buyer/seller list cache
+- order.cancelled / expired / closed / paid 删除 order summary、buyer list、seller list、payment status cache
+- payment.succeeded 删除 payment status cache、order summary cache
+- payment.failed / closed 删除 payment status cache
+
+不要依赖 Redis keyspace notification 做订单过期。
+订单过期必须由 PostgreSQL worker 扫描处理。
+
+实现要求十一：Worker
+新增或补齐：
+
+worker-order-timeout：
+- 扫描 pending_payment 且 expires_at < now() 的订单
+- FOR UPDATE SKIP LOCKED
+- 更新 orders.status=expired
+- 更新 pending payments.status=closed
+- 写 order_events / payment_events / audit_logs / outbox_events
+- 事务提交后调用 alipay.trade.close
+
+worker-payment-reconcile：
+- 扫描 pending payments
+- 调用 alipay.trade.query
+- 如果支付宝侧成功，则幂等更新 payment.succeeded / order.paid
+- 如果支付宝侧关闭，则更新 payment.closed / order.closed
+- 写 payment.reconciled audit 和 outbox
+
+复用 worker-outbox-relay：
+- 投递 order.* 和 payment.* 到 NATS JetStream
+
+实现要求十二：审计日志
+每个关键动作必须写 audit_logs：
+- order.created
+- order.cancelled
+- order.expired
+- order.closed
+- order.paid
+- order.payment_failed
+- payment.created
+- payment.page_generated
+- payment.succeeded
+- payment.failed
+- payment.closed
+- payment.cancelled
+- payment.reconciled
+- alipay.notify.received
+- alipay.notify.verified
+- alipay.notify.verify_failed
+- alipay.notify.duplicated
+
+audit payload 至少包含：
+- order_id
+- order_no
+- payment_id nullable
+- payment_no nullable
+- out_trade_no nullable
+- trade_no nullable
+- buyer_id
+- seller_id
+- listing_id
+- sales_plan_id
+- sales_plan_version_id
+- asset_id
+- asset_version_id
+- from_status nullable
+- to_status nullable
+- amount
+- currency
+- provider
+- request_id
+- correlation_id
+
+实现要求十三：测试
+必须添加完整测试。
+
+Domain tests：
+- active/public listing + active sales_plan 可以创建订单
+- 非 active listing 不能创建订单
+- 非 active sales_plan 不能创建订单
+- buyer 不能购买自己的 listing
+- 订单创建后保存 price_snapshot / license_terms_snapshot
+- pending_payment -> paid 成功
+- pending_payment -> cancelled 成功
+- paid -> cancelled 失败
+- expired -> paid 失败，除非来自已验证且支付时间早于过期时间的支付宝补偿逻辑，若实现该规则必须单测覆盖
+
+Service tests：
+- create order 成功
+- create order idempotency 成功
+- create alipay payment 成功
+- 重复 create payment 不产生重复 pending payment
+- alipay notify 验签失败不更新订单
+- alipay notify 金额不匹配不更新订单
+- alipay notify app_id 不匹配不更新订单
+- alipay notify TRADE_SUCCESS 更新 payment.succeeded 和 order.paid
+- alipay notify 重复到达只处理一次
+- 支付成功写 order_events / payment_events / audit_logs / outbox_events
+- order timeout worker 将订单置为 expired
+- reconcile worker 可以补偿成功支付
+
+API tests：
+- POST /api/v1/orders 成功
+- POST /api/v1/orders/{id}/payments/alipay/page-pay 成功
+- POST /api/v1/payments/alipay/notify 验签失败返回 fail
+- POST /api/v1/payments/alipay/notify 重复通知返回 success
+- GET /api/v1/payments/alipay/return 不修改订单状态
+- POST /api/v1/orders/{id}/cancel 成功
+- buyer 不能查看别人订单
+- seller 可以查看自己售出的订单
+- admin 可以查看订单和支付
+
+Redis tests：
+- PaymentCreateLock 防止重复支付发起
+- AlipayNotifyDedupeCache 命中时不重复处理
+- order paid 后删除 order summary cache
+- order expired 后删除 buyer/seller list cache
+
+E2E 沙箱测试：
+新增 backend/tests/scripts/order_alipay_sandbox_e2e.sh
+
+流程：
+1. seller 登录
+2. 准备 approved asset
+3. 准备 active/public listing
+4. 准备 active sales_plan
+5. buyer 登录
+6. buyer 创建订单
+7. buyer 创建 alipay page pay
+8. 输出 pay_form_html 或保存到临时 html 文件
+9. 人工或沙箱买家完成支付
+10. cloudflared 接收支付宝异步通知
+11. 查询 order.status = paid
+12. 查询 payment.status = succeeded
+13. 查询 alipay_notifications.verified = true
+14. 查询 order_events 有 order_paid
+15. 查询 payment_events 有 payment_succeeded
+16. 查询 audit_logs 有 order.paid / payment.succeeded
+17. 查询 outbox_events 有 order.paid / payment.succeeded
+
+实现要求十四：cloudflared 本地回调说明
+在 docs/dev/alipay-sandbox-cloudflared.md 中新增说明：
+1. 如何启动 api-server
+2. 如何启动 cloudflared tunnel --url http://localhost:8080
+3. 如何复制 trycloudflare https 域名
+4. 如何设置 ALIPAY_NOTIFY_URL
+5. 如何设置 ALIPAY_RETURN_URL
+6. 如何用支付宝沙箱买家支付
+7. 如何确认 notify 收到
+8. 常见问题：
+   - notify_url 不是 HTTPS
+   - tunnel 域名变了但配置没更新
+   - 验签失败
+   - 金额不匹配
+   - 没有返回纯文本 success
+   - 同步 return_url 已返回但订单仍 pending，因为异步通知还没到
+
+实现要求十五：OpenAPI
+所有新增 API 必须使用 utoipa 标注并注册到 OpenAPIDoc。
+Swagger UI 中必须能看到：
+- Order API
+- Payment API
+- Alipay notify API
+- Admin Order / Payment API
+- 请求体
+- 响应体
+- 错误模型
+
+实现要求十六：验收命令
+完成后必须运行：
+cd backend && cargo fmt --all
+cd backend && cargo clippy --workspace --all-targets -- -D warnings
+cd backend && cargo test --workspace
+
+如果项目已有 Makefile、justfile 或 e2e 脚本，也要运行对应检查。
+不得留下编译错误、Clippy warning、未实现核心逻辑的 TODO、mock 掉核心业务流程。
+
+实现要求十七：最后输出
+完成后输出：
+1. 修改了哪些 crate / 文件
+2. 新增了哪些 migration
+3. 新增了哪些表、enum、索引
+4. 新增了哪些 API
+5. 新增了哪些 OpenAPI 文档
+6. 新增了哪些 outbox event type
+7. 支付宝沙箱配置方式
+8. cloudflared 本地回调测试方式
+9. Redis key 设计和失效策略
+10. Worker 运行方式
+11. 测试结果
+12. 下一阶段 Phase 7：License / Access Grant 如何消费 order.paid
