@@ -11,6 +11,7 @@ use crate::{error::InfraRedisError, key::prefixed};
 pub struct RedisState {
     pub pool: Pool,
     pub key_prefix: String,
+    pub cleanup_patterns: Vec<String>,
 }
 
 impl RedisState {
@@ -60,6 +61,7 @@ pub async fn connect_redis(config: &RedisConfig) -> Result<Option<RedisState>, I
     Ok(Some(RedisState {
         pool,
         key_prefix: config.key_prefix.clone(),
+        cleanup_patterns: config.cleanup_patterns.clone(),
     }))
 }
 

@@ -1,0 +1,11 @@
+[package]
+name = "domain-user"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain-kernel = { path = "../domain-kernel" }
+serde.workspace = true
+thiserror.workspace = true
+validator.workspace = true
+utoipa.workspace = true

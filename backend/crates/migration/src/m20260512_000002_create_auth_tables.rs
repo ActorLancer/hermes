@@ -1,0 +1,366 @@
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Users::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(Users::Id)
+                            .uuid()
+                            .not_null()
+                            .default(SimpleExpr::Custom("gen_random_uuid()".into()))
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(Users::Username)
+                            .string()
+                            .not_null()
+                            .unique_key(),
+                    )
+                    .col(
+                        ColumnDef::new(Users::Email)
+                            .string()
+                            .not_null()
+                            .unique_key(),
+                    )
+                    .col(
+                        ColumnDef::new(Users::EmailNormalized)
+                            .string()
+                            .not_null()
+                            .unique_key(),
+                    )
+                    .col(ColumnDef::new(Users::DisplayName).string().not_null())
+                    .col(ColumnDef::new(Users::Role).string().not_null())
+                    .col(ColumnDef::new(Users::Status).string().not_null())
+                    .col(
+                        ColumnDef::new(Users::EmailVerifiedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(Users::LastLoginAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
+                    .col(
+                        ColumnDef::new(Users::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .col(
+                        ColumnDef::new(Users::UpdatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .col(
+                        ColumnDef::new(Users::DeletedAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
+                    .check(SimpleExpr::Custom(
+                        "role IN ('buyer','seller','admin')".into(),
+                    ))
+                    .check(SimpleExpr::Custom(
+                        "status IN ('active','locked','disabled','deleted')".into(),
+                    ))
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(UserCredentials::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(UserCredentials::UserId)
+                            .uuid()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(UserCredentials::PasswordHash)
+                            .string()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(UserCredentials::PasswordUpdatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .col(
+                        ColumnDef::new(UserCredentials::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .col(
+                        ColumnDef::new(UserCredentials::UpdatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_user_credentials_user_id")
+                            .from(UserCredentials::Table, UserCredentials::UserId)
+                            .to(Users::Table, Users::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(EmailVerificationCodes::Table)
+                    .if_not_exists()
+                    .col(ColumnDef::new(EmailVerificationCodes::Id).uuid().not_null().primary_key())
+                    .col(ColumnDef::new(EmailVerificationCodes::Purpose).string().not_null())
+                    .col(ColumnDef::new(EmailVerificationCodes::UserId).uuid().null())
+                    .col(ColumnDef::new(EmailVerificationCodes::EmailNormalized).string().not_null())
+                    .col(ColumnDef::new(EmailVerificationCodes::EmailMasked).string().not_null())
+                    .col(ColumnDef::new(EmailVerificationCodes::CodeHash).string().not_null())
+                    .col(ColumnDef::new(EmailVerificationCodes::ChallengeId).uuid().null())
+                    .col(ColumnDef::new(EmailVerificationCodes::Attempts).integer().not_null().default(0))
+                    .col(ColumnDef::new(EmailVerificationCodes::MaxAttempts).integer().not_null().default(5))
+                    .col(ColumnDef::new(EmailVerificationCodes::ExpiresAt).timestamp_with_time_zone().not_null())
+                    .col(ColumnDef::new(EmailVerificationCodes::ConsumedAt).timestamp_with_time_zone().null())
+                    .col(ColumnDef::new(EmailVerificationCodes::RequestIp).string().null())
+                    .col(ColumnDef::new(EmailVerificationCodes::UserAgent).text().null())
+                    .col(ColumnDef::new(EmailVerificationCodes::RequestId).string().null())
+                    .col(ColumnDef::new(EmailVerificationCodes::CreatedAt).timestamp_with_time_zone().not_null().default(SimpleExpr::Custom("NOW()".into())))
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_email_codes_user_id")
+                            .from(EmailVerificationCodes::Table, EmailVerificationCodes::UserId)
+                            .to(Users::Table, Users::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .check(SimpleExpr::Custom("purpose IN ('register','login','forgot_password','reset_password','change_password')".into()))
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(RefreshTokens::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(RefreshTokens::Id)
+                            .uuid()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(RefreshTokens::UserId).uuid().not_null())
+                    .col(ColumnDef::new(RefreshTokens::SessionId).uuid().not_null())
+                    .col(
+                        ColumnDef::new(RefreshTokens::TokenHash)
+                            .string()
+                            .not_null()
+                            .unique_key(),
+                    )
+                    .col(ColumnDef::new(RefreshTokens::UserAgent).text().null())
+                    .col(ColumnDef::new(RefreshTokens::IpAddress).string().null())
+                    .col(
+                        ColumnDef::new(RefreshTokens::ExpiresAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(RefreshTokens::RevokedAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
+                    .col(ColumnDef::new(RefreshTokens::RevokedReason).string().null())
+                    .col(
+                        ColumnDef::new(RefreshTokens::ReplacedByTokenId)
+                            .uuid()
+                            .null(),
+                    )
+                    .col(
+                        ColumnDef::new(RefreshTokens::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_refresh_tokens_user_id")
+                            .from(RefreshTokens::Table, RefreshTokens::UserId)
+                            .to(Users::Table, Users::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_table(
+                Table::create()
+                    .table(AuthAuditLogs::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(AuthAuditLogs::Id)
+                            .uuid()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(AuthAuditLogs::UserId).uuid().null())
+                    .col(ColumnDef::new(AuthAuditLogs::EventType).string().not_null())
+                    .col(ColumnDef::new(AuthAuditLogs::Success).boolean().not_null())
+                    .col(ColumnDef::new(AuthAuditLogs::Username).string().null())
+                    .col(ColumnDef::new(AuthAuditLogs::EmailHash).string().null())
+                    .col(ColumnDef::new(AuthAuditLogs::Role).string().null())
+                    .col(ColumnDef::new(AuthAuditLogs::FailureCode).string().null())
+                    .col(ColumnDef::new(AuthAuditLogs::FailureMessage).text().null())
+                    .col(ColumnDef::new(AuthAuditLogs::IpAddress).string().null())
+                    .col(ColumnDef::new(AuthAuditLogs::UserAgent).text().null())
+                    .col(ColumnDef::new(AuthAuditLogs::RequestId).string().null())
+                    .col(ColumnDef::new(AuthAuditLogs::SessionId).uuid().null())
+                    .col(ColumnDef::new(AuthAuditLogs::AccessTokenJti).uuid().null())
+                    .col(ColumnDef::new(AuthAuditLogs::RefreshTokenId).uuid().null())
+                    .col(ColumnDef::new(AuthAuditLogs::ChallengeId).uuid().null())
+                    .col(ColumnDef::new(AuthAuditLogs::Metadata).json_binary().null())
+                    .col(
+                        ColumnDef::new(AuthAuditLogs::CreatedAt)
+                            .timestamp_with_time_zone()
+                            .not_null()
+                            .default(SimpleExpr::Custom("NOW()".into())),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_auth_audit_user_id")
+                            .from(AuthAuditLogs::Table, AuthAuditLogs::UserId)
+                            .to(Users::Table, Users::Id)
+                            .on_delete(ForeignKeyAction::SetNull),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(AuthAuditLogs::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(RefreshTokens::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(
+                Table::drop()
+                    .table(EmailVerificationCodes::Table)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .drop_table(Table::drop().table(UserCredentials::Table).to_owned())
+            .await?;
+        manager
+            .drop_table(Table::drop().table(Users::Table).to_owned())
+            .await?;
+
+        Ok(())
+    }
+}
+
+#[derive(DeriveIden)]
+enum Users {
+    Table,
+    Id,
+    Username,
+    Email,
+    EmailNormalized,
+    DisplayName,
+    Role,
+    Status,
+    EmailVerifiedAt,
+    LastLoginAt,
+    CreatedAt,
+    UpdatedAt,
+    DeletedAt,
+}
+
+#[derive(DeriveIden)]
+enum UserCredentials {
+    Table,
+    UserId,
+    PasswordHash,
+    PasswordUpdatedAt,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum EmailVerificationCodes {
+    Table,
+    Id,
+    Purpose,
+    UserId,
+    EmailNormalized,
+    EmailMasked,
+    CodeHash,
+    ChallengeId,
+    Attempts,
+    MaxAttempts,
+    ExpiresAt,
+    ConsumedAt,
+    RequestIp,
+    UserAgent,
+    RequestId,
+    CreatedAt,
+}
+
+#[derive(DeriveIden)]
+enum RefreshTokens {
+    Table,
+    Id,
+    UserId,
+    SessionId,
+    TokenHash,
+    UserAgent,
+    IpAddress,
+    ExpiresAt,
+    RevokedAt,
+    RevokedReason,
+    ReplacedByTokenId,
+    CreatedAt,
+}
+
+#[derive(DeriveIden)]
+enum AuthAuditLogs {
+    Table,
+    Id,
+    UserId,
+    EventType,
+    Success,
+    Username,
+    EmailHash,
+    Role,
+    FailureCode,
+    FailureMessage,
+    IpAddress,
+    UserAgent,
+    RequestId,
+    SessionId,
+    AccessTokenJti,
+    RefreshTokenId,
+    ChallengeId,
+    Metadata,
+    CreatedAt,
+}

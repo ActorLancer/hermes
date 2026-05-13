@@ -4,17 +4,19 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
 };
-use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    openapi::HealthApiDoc,
-    routes::health::{live, ready},
+    openapi::merged_openapi,
+    routes::{
+        auth::{admin_auth_router, auth_router},
+        health::{live, ready},
+    },
     state::AppState,
 };
 
 pub fn build_router(state: AppState) -> Router {
-    let health_api = HealthApiDoc::openapi();
+    let api_doc = merged_openapi();
 
     // 工作流程：
     //
@@ -35,7 +37,9 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
-        .merge(SwaggerUi::new("/swagger-ui").url("/health.json", health_api))
+        .nest("/api/v1/auth", auth_router(state.clone()))
+        .nest("/api/v1/admin", admin_auth_router(state.clone()))
+        .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", api_doc))
         // Axum applies layers inside-out, so this order yields:
         // SetRequestId -> TraceLayer -> PropagateRequestId
         .layer(PropagateRequestIdLayer::x_request_id()) // 生成/设置请求 ID
@@ -50,12 +54,21 @@ mod tests {
         body::Body,
         http::{HeaderValue, Request, StatusCode},
     };
+    use infra_auth::{
+        Argon2PasswordHasher, HmacRefreshTokenGenerator, HmacVerificationCodeGenerator,
+        JwtTokenIssuer, JwtTokenIssuerConfig, RedisAccessTokenBlacklist, RedisRateLimiter,
+        SimpleRoleGuard,
+    };
+    use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
     use infra_config::AppConfig;
     use infra_db::connect_database;
+    use infra_mail::MemoryMailer;
+    use infra_persistence::SqlxAuthRepositories;
     use infra_redis::connect_redis;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
-    use crate::state::AppState;
+    use crate::{app::effective_captcha_config, state::AppState};
 
     use super::build_router;
 
@@ -67,8 +80,60 @@ mod tests {
         let redis = connect_redis(&app_config.redis)
             .await
             .expect("redis connection should succeed");
+        let redis_state = redis.expect("redis should be enabled");
+        let sqlx_pool = db.sqlx.clone().expect("sqlx should be enabled");
+        let repos = SqlxAuthRepositories::new(sqlx_pool);
+        let auth_service = app_auth::AuthService {
+            users: std::sync::Arc::new(repos.clone()),
+            credentials: std::sync::Arc::new(repos.clone()),
+            email_codes: std::sync::Arc::new(repos.clone()),
+            refresh_tokens: std::sync::Arc::new(repos.clone()),
+            audits: std::sync::Arc::new(repos.clone()),
+            hasher: std::sync::Arc::new(Argon2PasswordHasher::new(19_456, 2, 1)),
+            token_issuer: std::sync::Arc::new(JwtTokenIssuer::new(JwtTokenIssuerConfig {
+                issuer: app_config.auth.issuer.clone(),
+                audience: app_config.auth.audience.clone(),
+                secret: app_config.auth.jwt_secret.clone(),
+                access_token_ttl_seconds: app_config.auth.access_token_ttl_seconds,
+            })),
+            refresh_generator: std::sync::Arc::new(HmacRefreshTokenGenerator::new(
+                app_config.auth.refresh_token_bytes,
+                app_config.auth.hmac_secret.clone(),
+            )),
+            code_generator: std::sync::Arc::new(HmacVerificationCodeGenerator::new(
+                app_config.auth.hmac_secret.clone(),
+            )),
+            mailer: std::sync::Arc::new(MemoryMailer::default()),
+            captcha: std::sync::Arc::new(RedisCaptchaService::new(
+                redis_state.clone(),
+                effective_captcha_config(&app_config),
+                app_config.auth.hmac_secret.clone(),
+            )),
+            rate_limiter: std::sync::Arc::new(RedisRateLimiter::new(redis_state.clone())),
+            blacklist: std::sync::Arc::new(RedisAccessTokenBlacklist::new(redis_state.clone())),
+            login_challenges: std::sync::Arc::new(RedisLoginChallengeStore::new(
+                redis_state.clone(),
+            )),
+            role_guard: std::sync::Arc::new(SimpleRoleGuard),
+            tx_flows: std::sync::Arc::new(repos.clone()),
+            email_code_ttl_seconds: app_config.auth.email_code_ttl_seconds,
+            email_code_length: app_config.auth.email_code_length as usize,
+            email_code_max_attempts: app_config.auth.email_code_max_attempts,
+            login_challenge_ttl_seconds: app_config.auth.login_challenge_ttl_seconds,
+            access_token_ttl_seconds: app_config.auth.access_token_ttl_seconds,
+            refresh_token_ttl_seconds: app_config.auth.refresh_token_ttl_seconds,
+            password_min_length: app_config.auth.password_min_length,
+            password_max_length: app_config.auth.password_max_length,
+            login_fail_max_attempts: app_config.auth.rate_limit.login_fail_max_attempts,
+            login_fail_window_seconds: app_config.auth.rate_limit.login_fail_window_seconds,
+            email_code_send_interval_seconds: app_config
+                .auth
+                .rate_limit
+                .email_code_send_interval_seconds,
+            email_code_daily_limit: app_config.auth.rate_limit.email_code_daily_limit,
+        };
 
-        AppState::new(app_config, db, redis)
+        AppState::new(app_config, db, Some(redis_state), auth_service)
     }
 
     #[tokio::test]
@@ -143,5 +208,99 @@ mod tests {
             .expect("response should be returned");
 
         assert_eq!(response.headers().get("x-request-id"), Some(&request_id));
+    }
+
+    #[tokio::test]
+    async fn auth_me_without_token_returns_401() {
+        let app = build_router(test_state().await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/auth/me")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn auth_me_with_blacklisted_token_returns_401() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(user_id, "someone", "buyer", session_id, jti)
+            .await
+            .expect("issue token");
+        state
+            .auth_service
+            .blacklist
+            .add_to_blacklist(jti, 60)
+            .await
+            .expect("blacklist");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/auth/me")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_audit_non_admin_returns_403() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(user_id, "buyer_user", "buyer", session_id, jti)
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/admin/auth/audit-logs")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn public_auth_route_works() {
+        let app = build_router(test_state().await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/auth/captcha")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

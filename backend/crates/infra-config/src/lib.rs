@@ -24,6 +24,9 @@ pub struct AppConfig {
     pub http: HttpConfig,
     pub database: DatabaseConfig,
     pub redis: RedisConfig,
+    pub auth: AuthConfig,
+    pub mail: MailConfig,
+    pub captcha: CaptchaConfig,
     pub nats: NatsConfig,
     pub storage: StorageConfig,
     pub smtp: SmtpConfig,
@@ -121,6 +124,110 @@ impl AppConfig {
             .set_default("redis.pool_timeout_secs", 5)
             .map_err(ConfigError::Build)?
             .set_default("redis.key_prefix", "dtp:dev")
+            .map_err(ConfigError::Build)?
+            .set_default("redis.cleanup_patterns", vec!["*"])
+            .map_err(ConfigError::Build)?
+            .set_default("auth.issuer", "data-trading-platform")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.audience", "data-trading-platform-api")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.access_token_ttl_seconds", 900)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.refresh_token_ttl_seconds", 2_592_000)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.login_challenge_ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.email_code_ttl_seconds", 600)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.email_code_length", 6)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.email_code_max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_min_length", 12)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_max_length", 128)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_argon2_memory_cost_kib", 19_456)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_argon2_time_cost", 2)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_argon2_parallelism", 1)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.refresh_token_bytes", 32)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.hmac_secret", "${APP__AUTH__HMAC_SECRET}")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.jwt_secret", "${APP__AUTH__JWT_SECRET}")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.access_token_blacklist_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_username",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_USERNAME}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_email",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_EMAIL}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_display_name",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_password",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.login_fail_max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.login_fail_window_seconds", 900)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.email_code_send_interval_seconds", 60)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.email_code_daily_limit", 20)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.captcha_max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.provider", "qq")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.host", "smtp.qq.com")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.port", 465)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.security", "smtps")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.username", "${APP__MAIL__USERNAME}")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.password", "${APP__MAIL__PASSWORD}")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.from_email", "${APP__MAIL__FROM_EMAIL}")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.from_name", "数据交易平台")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.template_dir", "templates/mail")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.timeout_seconds", 10)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.length", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.width", 130)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.height", 40)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.complexity", 3)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.image_format", "base64")
             .map_err(ConfigError::Build)?
             .set_default("nats.url", "nats://localhost:14222")
             .map_err(ConfigError::Build)?
@@ -333,6 +440,142 @@ impl AppConfig {
             "redis.pool_timeout_secs",
         )?;
         builder = override_if_set(builder, "REDIS_KEY_PREFIX", "redis.key_prefix")?;
+        if let Ok(v) = env::var("REDIS_CLEANUP_PATTERNS") {
+            let patterns: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if !patterns.is_empty() {
+                builder = builder
+                    .set_override("redis.cleanup_patterns", patterns)
+                    .map_err(ConfigError::Build)?;
+            }
+        }
+
+        builder = override_if_set(builder, "APP__AUTH__ISSUER", "auth.issuer")?;
+        builder = override_if_set(builder, "APP__AUTH__AUDIENCE", "auth.audience")?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__ACCESS_TOKEN_TTL_SECONDS",
+            "auth.access_token_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__REFRESH_TOKEN_TTL_SECONDS",
+            "auth.refresh_token_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__LOGIN_CHALLENGE_TTL_SECONDS",
+            "auth.login_challenge_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__EMAIL_CODE_TTL_SECONDS",
+            "auth.email_code_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__EMAIL_CODE_LENGTH",
+            "auth.email_code_length",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__EMAIL_CODE_MAX_ATTEMPTS",
+            "auth.email_code_max_attempts",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_MIN_LENGTH",
+            "auth.password_min_length",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_MAX_LENGTH",
+            "auth.password_max_length",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_ARGON2_MEMORY_COST_KIB",
+            "auth.password_argon2_memory_cost_kib",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_ARGON2_TIME_COST",
+            "auth.password_argon2_time_cost",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_ARGON2_PARALLELISM",
+            "auth.password_argon2_parallelism",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__REFRESH_TOKEN_BYTES",
+            "auth.refresh_token_bytes",
+        )?;
+        builder = override_if_set(builder, "APP__AUTH__HMAC_SECRET", "auth.hmac_secret")?;
+        builder = override_if_set(builder, "APP__AUTH__JWT_SECRET", "auth.jwt_secret")?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__ACCESS_TOKEN_BLACKLIST_ENABLED",
+            "auth.access_token_blacklist_enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_USERNAME",
+            "auth.bootstrap_admin_username",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_EMAIL",
+            "auth.bootstrap_admin_email",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME",
+            "auth.bootstrap_admin_display_name",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
+            "auth.bootstrap_admin_password",
+        )?;
+
+        builder = override_if_set(builder, "APP__MAIL__ENABLED", "mail.enabled")?;
+        builder = override_if_set(builder, "APP__MAIL__PROVIDER", "mail.provider")?;
+        builder = override_if_set(builder, "APP__MAIL__HOST", "mail.host")?;
+        builder = override_if_set(builder, "APP__MAIL__PORT", "mail.port")?;
+        builder = override_if_set(builder, "APP__MAIL__SECURITY", "mail.security")?;
+        builder = override_if_set(builder, "APP__MAIL__USERNAME", "mail.username")?;
+        builder = override_if_set(builder, "APP__MAIL__PASSWORD", "mail.password")?;
+        builder = override_if_set(builder, "APP__MAIL__FROM_EMAIL", "mail.from_email")?;
+        builder = override_if_set(builder, "APP__MAIL__FROM_NAME", "mail.from_name")?;
+        builder = override_if_set(builder, "APP__MAIL__TEMPLATE_DIR", "mail.template_dir")?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__TIMEOUT_SECONDS",
+            "mail.timeout_seconds",
+        )?;
+
+        builder = override_if_set(builder, "APP__CAPTCHA__ENABLED", "captcha.enabled")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__LENGTH", "captcha.length")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__WIDTH", "captcha.width")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__HEIGHT", "captcha.height")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__TTL_SECONDS", "captcha.ttl_seconds")?;
+        builder = override_if_set(
+            builder,
+            "APP__CAPTCHA__MAX_ATTEMPTS",
+            "captcha.max_attempts",
+        )?;
+        builder = override_if_set(builder, "APP__CAPTCHA__COMPLEXITY", "captcha.complexity")?;
+        builder = override_if_set(
+            builder,
+            "APP__CAPTCHA__IMAGE_FORMAT",
+            "captcha.image_format",
+        )?;
 
         builder = override_if_set(builder, "NATS_HOST_PORT", "nats.host_port")?;
         builder = override_if_set(builder, "NATS_MONITOR_HOST_PORT", "nats.monitor_host_port")?;
@@ -462,6 +705,8 @@ impl AppConfig {
             .try_deserialize()
             .map_err(ConfigError::Deserialize)?;
 
+        parsed.expand_env_templates();
+
         // Keep logging metadata aligned with app metadata unless explicitly overridden.
         parsed.logging.app_name = parsed.app.app_name.clone();
         parsed.logging.app_version = parsed.app.app_version.clone();
@@ -470,6 +715,45 @@ impl AppConfig {
 
         parsed.validate()?;
         Ok(parsed)
+    }
+
+    fn expand_env_templates(&mut self) {
+        fn expand(value: &str) -> String {
+            let mut output = String::new();
+            let mut rest = value;
+            while let Some(start) = rest.find("${") {
+                output.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find('}') {
+                    let key = &after[..end];
+                    if let Ok(v) = env::var(key) {
+                        output.push_str(&v);
+                    } else {
+                        output.push_str("${");
+                        output.push_str(key);
+                        output.push('}');
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    output.push_str(&rest[start..]);
+                    rest = "";
+                }
+            }
+            output.push_str(rest);
+            output
+        }
+
+        self.security.jwt_secret = expand(&self.security.jwt_secret);
+        self.security.password_pepper = expand(&self.security.password_pepper);
+        self.auth.hmac_secret = expand(&self.auth.hmac_secret);
+        self.auth.jwt_secret = expand(&self.auth.jwt_secret);
+        self.auth.bootstrap_admin_username = expand(&self.auth.bootstrap_admin_username);
+        self.auth.bootstrap_admin_email = expand(&self.auth.bootstrap_admin_email);
+        self.auth.bootstrap_admin_display_name = expand(&self.auth.bootstrap_admin_display_name);
+        self.auth.bootstrap_admin_password = expand(&self.auth.bootstrap_admin_password);
+        self.mail.username = expand(&self.mail.username);
+        self.mail.password = expand(&self.mail.password);
+        self.mail.from_email = expand(&self.mail.from_email);
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -522,6 +806,77 @@ impl AppConfig {
             self.redis.command_timeout_secs,
         )?;
         require_positive_u64("redis.pool_timeout_secs", self.redis.pool_timeout_secs)?;
+        if self.redis.cleanup_patterns.is_empty() {
+            return Err(ConfigError::Validation {
+                field: "redis.cleanup_patterns",
+                reason: "must not be empty".to_string(),
+            });
+        }
+        for (idx, pattern) in self.redis.cleanup_patterns.iter().enumerate() {
+            if pattern.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "redis.cleanup_patterns",
+                    reason: format!("item at index {idx} must not be blank"),
+                });
+            }
+        }
+
+        require_non_empty("auth.issuer", &self.auth.issuer)?;
+        require_non_empty("auth.audience", &self.auth.audience)?;
+        require_positive_u64(
+            "auth.access_token_ttl_seconds",
+            self.auth.access_token_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.refresh_token_ttl_seconds",
+            self.auth.refresh_token_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.login_challenge_ttl_seconds",
+            self.auth.login_challenge_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.email_code_ttl_seconds",
+            self.auth.email_code_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.email_code_max_attempts",
+            self.auth.email_code_max_attempts,
+        )?;
+        require_positive_u64("auth.password_min_length", self.auth.password_min_length)?;
+        require_positive_u64("auth.password_max_length", self.auth.password_max_length)?;
+        require_non_empty("auth.hmac_secret", &self.auth.hmac_secret)?;
+        require_non_empty("auth.jwt_secret", &self.auth.jwt_secret)?;
+        require_non_empty(
+            "auth.bootstrap_admin_username",
+            &self.auth.bootstrap_admin_username,
+        )?;
+        require_non_empty(
+            "auth.bootstrap_admin_email",
+            &self.auth.bootstrap_admin_email,
+        )?;
+        require_non_empty(
+            "auth.bootstrap_admin_display_name",
+            &self.auth.bootstrap_admin_display_name,
+        )?;
+        require_non_empty(
+            "auth.bootstrap_admin_password",
+            &self.auth.bootstrap_admin_password,
+        )?;
+
+        require_non_empty("mail.provider", &self.mail.provider)?;
+        require_non_empty("mail.host", &self.mail.host)?;
+        require_port("mail.port", self.mail.port)?;
+        require_non_empty("mail.from_email", &self.mail.from_email)?;
+        require_non_empty("mail.template_dir", &self.mail.template_dir)?;
+        require_positive_u64("mail.timeout_seconds", self.mail.timeout_seconds)?;
+
+        require_positive_u64("captcha.length", self.captcha.length as u64)?;
+        require_positive_u64("captcha.width", self.captcha.width as u64)?;
+        require_positive_u64("captcha.height", self.captcha.height as u64)?;
+        require_positive_u64("captcha.ttl_seconds", self.captcha.ttl_seconds)?;
+        require_positive_u64("captcha.max_attempts", self.captcha.max_attempts)?;
+        require_positive_u64("captcha.complexity", self.captcha.complexity as u64)?;
 
         require_non_empty("nats.url", &self.nats.url)?;
         require_port("nats.host_port", self.nats.host_port)?;
@@ -658,5 +1013,26 @@ mod tests {
 
         let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
         assert_eq!(cfg.http.port, 18080);
+    }
+
+    #[test]
+    fn parses_redis_cleanup_patterns_from_toml() {
+        let base = AppConfig::base_builder().expect("base builder");
+        let settings = base
+            .add_source(File::from_str(
+                r#"
+                [redis]
+                cleanup_patterns = ["auth:captcha:*", "!*"]
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .expect("settings should build");
+
+        let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
+        assert_eq!(
+            cfg.redis.cleanup_patterns,
+            vec!["auth:captcha:*".to_string(), "!*".to_string()]
+        );
     }
 }

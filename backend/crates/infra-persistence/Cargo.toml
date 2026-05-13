@@ -1,0 +1,22 @@
+[package]
+name = "infra-persistence"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-auth = { path = "../app-auth" }
+domain-user = { path = "../domain-user" }
+infra-db = { path = "../infra-db" }
+async-trait.workspace = true
+sea-orm.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+infra-config = { path = "../infra-config" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

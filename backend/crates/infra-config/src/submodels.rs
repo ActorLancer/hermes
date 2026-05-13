@@ -52,6 +52,7 @@ pub struct RedisConfig {
     pub command_timeout_secs: u64,
     pub pool_timeout_secs: u64,
     pub key_prefix: String,
+    pub cleanup_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -108,4 +109,80 @@ pub struct SecurityConfig {
     pub jwt_refresh_token_ttl_seconds: u64,
     pub jwt_secret: String,
     pub password_pepper: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AuthRateLimitConfig {
+    pub login_fail_max_attempts: u64,
+    pub login_fail_window_seconds: u64,
+    pub email_code_send_interval_seconds: u64,
+    pub email_code_daily_limit: u64,
+    pub captcha_max_attempts: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AuthConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub access_token_ttl_seconds: u64,
+    pub refresh_token_ttl_seconds: u64,
+    pub login_challenge_ttl_seconds: u64,
+    pub email_code_ttl_seconds: u64,
+    pub email_code_length: u8,
+    pub email_code_max_attempts: u64,
+    pub password_min_length: u64,
+    pub password_max_length: u64,
+    pub password_argon2_memory_cost_kib: u32,
+    pub password_argon2_time_cost: u32,
+    pub password_argon2_parallelism: u32,
+    pub refresh_token_bytes: usize,
+    pub hmac_secret: String,
+    pub jwt_secret: String,
+    pub access_token_blacklist_enabled: bool,
+    pub bootstrap_admin_username: String,
+    pub bootstrap_admin_email: String,
+    pub bootstrap_admin_display_name: String,
+    pub bootstrap_admin_password: String,
+    pub rate_limit: AuthRateLimitConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MailSecurity {
+    Smtp,
+    Smtps,
+    Starttls,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct MailConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub host: String,
+    pub port: u16,
+    pub security: MailSecurity,
+    pub username: String,
+    pub password: String,
+    pub from_email: String,
+    pub from_name: String,
+    pub template_dir: String,
+    pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptchaImageFormat {
+    Base64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CaptchaConfig {
+    pub enabled: bool,
+    pub length: usize,
+    pub width: usize,
+    pub height: usize,
+    pub ttl_seconds: u64,
+    pub max_attempts: u64,
+    pub complexity: u8,
+    pub image_format: CaptchaImageFormat,
 }

@@ -6,12 +6,46 @@ use migration::MigratorTrait;
 use sea_orm_cli::{MigrateSubcommands, run_migrate_generate, run_migrate_init};
 use secrecy::SecretString;
 
-use crate::cli::{DbArgs, DbCommands, DbMigrateArgs};
+use crate::cli::{DbArgs, DbCommands, DbMigrateArgs, DbStatusArgs};
+
+fn inject_bootstrap_admin_env(config: &AppConfig) {
+    // SAFETY: CLI command mutates env before migration execution and without concurrent workers.
+    unsafe {
+        std::env::set_var(
+            "APP__AUTH__BOOTSTRAP_ADMIN_USERNAME",
+            &config.auth.bootstrap_admin_username,
+        );
+        std::env::set_var(
+            "APP__AUTH__BOOTSTRAP_ADMIN_EMAIL",
+            &config.auth.bootstrap_admin_email,
+        );
+        std::env::set_var(
+            "APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME",
+            &config.auth.bootstrap_admin_display_name,
+        );
+        std::env::set_var(
+            "APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
+            &config.auth.bootstrap_admin_password,
+        );
+    }
+}
 
 pub async fn run(args: DbArgs) -> anyhow::Result<()> {
     match args.command {
         DbCommands::Migrate(args) => run_migrate(args).await,
+        DbCommands::Status(args) => run_status(args).await,
     }
+}
+
+async fn run_status(args: DbStatusArgs) -> anyhow::Result<()> {
+    run_migrate(DbMigrateArgs {
+        verbose: args.verbose,
+        migration_dir: "crates/migration".to_string(),
+        database_schema: args.database_schema,
+        database_url: args.database_url,
+        command: Some(MigrateSubcommands::Status),
+    })
+    .await
 }
 
 async fn run_migrate(args: DbMigrateArgs) -> anyhow::Result<()> {
@@ -37,6 +71,8 @@ async fn run_migrate(args: DbMigrateArgs) -> anyhow::Result<()> {
             if let Some(database_url) = args.database_url {
                 db_config.url = SecretString::from(database_url);
             }
+
+            inject_bootstrap_admin_env(&app_config);
 
             let schema = args.database_schema.unwrap_or_else(|| "public".to_string());
 

@@ -8,8 +8,10 @@ use std::{
 use tempfile::NamedTempFile;
 use utoipa::OpenApi;
 
+mod auth;
 mod health;
 
+pub use auth::AuthApiDoc;
 pub use health::HealthApiDoc;
 
 type ApiDocRegistry = &'static [&'static (dyn ApiDocProvider + Sync)];
@@ -23,7 +25,13 @@ pub trait ApiDocProvider {
 }
 
 pub fn get_api_docs_registry() -> ApiDocRegistry {
-    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc])
+    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc, &AuthApiDoc])
+}
+
+pub fn merged_openapi() -> utoipa::openapi::OpenApi {
+    let mut merged = HealthApiDoc::openapi();
+    merged.merge(AuthApiDoc::openapi());
+    merged
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +104,9 @@ pub fn write_all_openapi_files(path: impl AsRef<Path>, format: OpenApiOutputForm
 mod tests {
     use tempfile::tempdir;
 
-    use super::{OpenApiOutputFormat, get_api_docs_registry, write_all_openapi_files};
+    use super::{
+        OpenApiOutputFormat, get_api_docs_registry, merged_openapi, write_all_openapi_files,
+    };
 
     #[test]
     fn registry_contains_health_doc_provider() {
@@ -113,5 +123,15 @@ mod tests {
 
         let generated = dir.path().join("HealthApiDoc.json");
         assert!(generated.exists());
+    }
+
+    #[test]
+    fn merged_openapi_contains_auth_paths_and_bearer_scheme() {
+        let openapi = merged_openapi();
+        assert!(openapi.paths.paths.contains_key("/api/v1/auth/login/start"));
+        assert!(openapi.paths.paths.contains_key("/api/v1/auth/me"));
+
+        let components = openapi.components.expect("components");
+        assert!(components.security_schemes.contains_key("bearerAuth"));
     }
 }

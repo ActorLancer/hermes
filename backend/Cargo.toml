@@ -4,6 +4,12 @@ members = [
   "crates/cli",
   "crates/api-server",
   "crates/domain-kernel",
+  "crates/domain-user",
+  "crates/app-auth",
+  "crates/infra-auth",
+  "crates/infra-mail",
+  "crates/infra-captcha",
+  "crates/infra-persistence",
   "crates/infra-observability",
   "crates/infra-config",
   "crates/infra-db",
@@ -23,7 +29,7 @@ axum = "0.8.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+time = { version = "=0.3.36", features = ["serde", "formatting", "parsing"] }
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6.10", features = ["request-id", "trace", "util"] }
@@ -47,3 +53,18 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid"
 redis = { version = "0.32", features = ["tokio-comp", "script"] }
 deadpool-redis = { version = "0.22", features = ["rt_tokio_1", "serde"] }
 sea-orm-cli = { version = "1.1.20", default-features = false, features = ["cli"] }
+argon2 = "0.5"
+password-hash = "0.5"
+jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64ct = { version = "1.8", features = ["alloc"] }
+zeroize = "1.8"
+validator = { version = "0.20", features = ["derive"] }
+lettre = { version = "0.11.21", default-features = false, features = ["tokio1", "smtp-transport", "builder", "tokio1-native-tls"] }
+handlebars = "6.3.2"
+captcha = "1.0.0"
+async-trait = "0.1"
+utoipa = { version = "5.5.0", features = ["axum_extras", "uuid", "time", "chrono"] }
+utoipa-swagger-ui = { version = "9.0.2", features = ["axum"] }

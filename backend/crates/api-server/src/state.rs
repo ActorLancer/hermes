@@ -1,25 +1,30 @@
 use std::sync::Arc;
 
+use app_auth::AuthService;
 use infra_config::AppConfig;
 use infra_db::DbState;
 use infra_redis::RedisState;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Arc<DbState>,
     pub redis: Option<Arc<RedisState>>,
-    // TODO:
-    // Future business services (e.g. auth application service) can be added here
-    // as additional Arc fields without changing the router state type.
+    pub auth_service: Arc<AuthService>,
 }
 
 impl AppState {
-    pub fn new(config: AppConfig, db: DbState, redis: Option<RedisState>) -> Self {
+    pub fn new(
+        config: AppConfig,
+        db: DbState,
+        redis: Option<RedisState>,
+        auth_service: AuthService,
+    ) -> Self {
         Self {
             config: Arc::new(config),
             db: Arc::new(db),
             redis: redis.map(Arc::new),
+            auth_service: Arc::new(auth_service),
         }
     }
 }

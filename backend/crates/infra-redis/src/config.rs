@@ -12,5 +12,6 @@ mod tests {
         assert!(cfg.redis.connect_timeout_secs > 0);
         assert!(cfg.redis.command_timeout_secs > 0);
         assert!(cfg.redis.pool_timeout_secs > 0);
+        assert!(!cfg.redis.cleanup_patterns.is_empty());
     }
 }

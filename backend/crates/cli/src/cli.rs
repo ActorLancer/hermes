@@ -53,6 +53,8 @@ pub struct DbArgs {
 pub enum DbCommands {
     /// Run database migrations
     Migrate(DbMigrateArgs),
+    /// Shortcut for `db migrate status`
+    Status(DbStatusArgs),
 }
 
 #[derive(Debug, Args)]
@@ -77,6 +79,19 @@ pub struct DbMigrateArgs {
     /// Migration subcommand (default: up)
     #[command(subcommand)]
     pub command: Option<MigrateSubcommands>,
+}
+
+#[derive(Debug, Args)]
+pub struct DbStatusArgs {
+    /// Show debug output while executing migration commands
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+    /// Database schema for PostgreSQL (default: public)
+    #[arg(short = 's', long, env = "DATABASE_SCHEMA")]
+    pub database_schema: Option<String>,
+    /// Database URL override
+    #[arg(short = 'u', long, env = "DATABASE_URL", hide_env_values = true)]
+    pub database_url: Option<String>,
 }
 
 #[derive(Debug, Args)]

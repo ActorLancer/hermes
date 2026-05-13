@@ -18,6 +18,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let _observability_guard =
         init_observability(config.logging.clone()).context("failed to initialize observability")?;
 
+    // 安装 panic hook，捕获未处理的 panic 并打印堆栈跟踪
     install_panic_hook();
 
     info!(

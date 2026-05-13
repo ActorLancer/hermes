@@ -6,3 +6,9 @@ connect_timeout_secs = 5
 command_timeout_secs = 3
 pool_timeout_secs = 5
 key_prefix = "dtp:dev"    # Redis key 会自动带前缀，区分环境防止 key 冲突
+
+# 程序退出前的 Redis 清理策略（都基于 key_prefix）：
+# ["*"]  -> 清理此前缀下全部键
+# ["!*"] -> 不做任何清理
+# ["auth:captcha:*", "auth:rate_limit:*"] -> 仅清理指定模式
+cleanup_patterns = ["*"]
