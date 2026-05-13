@@ -3,18 +3,24 @@ resolver = "3"
 members = [
   "crates/cli",
   "crates/api-server",
+  "crates/domain-events",
   "crates/domain-kernel",
   "crates/domain-user",
   "crates/app-auth",
+  "crates/app-outbox",
+  "crates/app-worker",
   "crates/infra-auth",
   "crates/infra-mail",
   "crates/infra-captcha",
+  "crates/infra-nats",
+  "crates/infra-outbox-pg",
   "crates/infra-persistence",
   "crates/infra-observability",
   "crates/infra-config",
   "crates/infra-db",
   "crates/infra-redis",
   "crates/migration",
+  "crates/worker-main",
 ]
 default-members = ["crates/cli"]
 
@@ -68,3 +74,7 @@ captcha = "1.0.0"
 async-trait = "0.1"
 utoipa = { version = "5.5.0", features = ["axum_extras", "uuid", "time", "chrono"] }
 utoipa-swagger-ui = { version = "9.0.2", features = ["axum"] }
+async-nats = "0.44.2"
+bytes = "1.10.1"
+futures-util = "0.3.31"
+once_cell = "1.21.3"

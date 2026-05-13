@@ -1,0 +1,690 @@
+你现在接手 ActorLancer/hermes 数据交易平台后端项目，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要开发分支为 dev。
+
+当前已知背景：
+- 项目是 Rust 后端为主的数据交易平台。
+- 已完成认证核心模块 Phase 2 Identity & Auth Core。
+- 已完成 Auth Hardening：
+  - 暴露过的 QQ 邮箱授权码已处理。
+  - 忘记密码不再返回 404，避免账号枚举。
+  - 公开注册不允许注册 admin。
+  - bootstrap admin 只能通过迁移文件创建。
+  - 认证 E2E 已完成且无问题。
+- 已完成异步基础设施前置：
+  - outbox_events
+  - worker
+  - NATS JetStream
+  - DLQ
+  - PostgreSQL 幂等事件处理
+- 当前任务是实现下一阶段：轻量 AuthZ + 资源权限基线。
+- 本阶段不要实现完整数据资产、订单、支付、交付、链上模块。
+- 本阶段也不要强制引入 OpenFGA / Casbin / Cedar。
+- 本阶段必须建立后续数据资产、订单、交付、审核等模块都能复用的授权基础。
+
+核心目标：
+实现一个轻量 AuthorizationService，用 RBAC + 资源归属 Ownership + 资源状态 State Guard + resource_grants 组合完成授权判断。
+
+授权原则：
+1. deny by default。
+2. 每个受保护请求都必须校验权限。
+3. 用户只拥有完成当前功能所需的最小权限。
+4. 管理员可以审核和治理平台，但不能直接下载、读取、使用卖家或买家的原始数据。
+5. 卖家只能管理自己的数据资产。
+6. 买家只能在后续购买后访问已授权交付资源。
+7. Redis 只能作为缓存，PostgreSQL 是权限真相源。
+8. 权限变更必须写 outbox 事件，用于缓存失效和审计。
+9. 不允许公开注册获得 admin。
+10. 不允许无审计地授予或撤销角色。
+
+请先完整阅读当前仓库结构、Cargo workspace、已有认证模块、CurrentUser extractor、infra-redis、migration、outbox/worker 相关实现，再开始编码。不要破坏已有认证功能。不要重构无关模块。所有新增代码必须通过 cargo fmt、cargo clippy、cargo test。
+然后重点阅读 docs/backend/authz-resource-permission-baseline.md 文档内容。
+
+一、推荐新增 crate
+
+根据仓库现有结构决定是否新增以下 crate：
+
+- backend/crates/domain-authz
+- backend/crates/app-authz
+- backend/crates/infra-authz-pg
+- backend/crates/infra-authz-redis
+
+如果仓库已有类似 crate，请优先复用和扩展，不要重复造轮子。
+
+职责：
+- domain-authz：RoleCode、PermissionCode、ResourceKind、ResourceRef、AuthzDecision、AuthzError 等领域类型。
+- app-authz：AuthorizationService、PolicyEngine、ResourceResolver、ports。
+- infra-authz-pg：PostgreSQL repository。
+- infra-authz-redis：Redis cache。
+- api-server：接入 CurrentUser、routes、handlers、guards。
+- migration：新增授权相关迁移和 seed。
+
+二、数据库迁移
+
+新增表和枚举。
+
+1. roles
+
+CREATE TABLE roles (
+    code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    is_system BOOLEAN NOT NULL DEFAULT true,
+    is_assignable BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+种子：
+- buyer
+- seller
+- admin
+
+admin 的 is_assignable=false，避免普通流程随便授予。后续只有 bootstrap 或 admin 授权接口可以授予。
+
+2. permissions
+
+CREATE TABLE permissions (
+    code TEXT PRIMARY KEY,
+    resource_kind TEXT NOT NULL,
+    action TEXT NOT NULL,
+    description TEXT,
+    is_system BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_permissions_resource_action UNIQUE (resource_kind, action)
+);
+
+种子至少包括：
+- asset:create
+- asset:read_public
+- asset:read_own
+- asset:update_own
+- asset:submit_review_own
+- asset:approve
+- asset:reject
+- asset:suspend
+- asset_file:upload_own
+- asset_file:read_metadata_own
+- asset_file:read_metadata_review
+- asset_file:download_raw_own
+- quality_profile:read_public
+- quality_profile:read_own
+- quality_profile:read_review
+- authz:role_assign
+- authz:role_revoke
+- authz:permission_read
+- audit:read
+
+明确不要给 admin 分配 asset_file:download_raw_own 或任何 raw data 下载权限。
+
+3. role_permissions
+
+CREATE TABLE role_permissions (
+    role_code TEXT NOT NULL REFERENCES roles(code) ON DELETE CASCADE,
+    permission_code TEXT NOT NULL REFERENCES permissions(code) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (role_code, permission_code)
+);
+
+buyer 权限：
+- asset:read_public
+- quality_profile:read_public
+
+seller 权限：
+- asset:create
+- asset:read_own
+- asset:update_own
+- asset:submit_review_own
+- asset_file:upload_own
+- asset_file:read_metadata_own
+- asset_file:download_raw_own
+- quality_profile:read_own
+
+admin 权限：
+- asset:approve
+- asset:reject
+- asset:suspend
+- asset_file:read_metadata_review
+- quality_profile:read_review
+- authz:role_assign
+- authz:role_revoke
+- authz:permission_read
+- audit:read
+
+4. user_role_assignments
+
+CREATE TABLE user_role_assignments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL,
+    role_code TEXT NOT NULL REFERENCES roles(code),
+    assigned_by UUID,
+    assigned_reason TEXT,
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    revoked_by UUID,
+    revoked_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX uq_user_active_role
+ON user_role_assignments (user_id, role_code)
+WHERE revoked_at IS NULL;
+
+CREATE INDEX idx_user_role_assignments_user
+ON user_role_assignments (user_id)
+WHERE revoked_at IS NULL;
+
+CREATE INDEX idx_user_role_assignments_role
+ON user_role_assignments (role_code)
+WHERE revoked_at IS NULL;
+
+要求：
+- 新注册用户默认拥有 buyer role。
+- 公开注册不能获得 seller/admin。
+- bootstrap admin 用户必须拥有 admin role。
+- 如果已有 bootstrap admin migration，请在新 migration 中为 bootstrap admin 追加 admin role，注意幂等。
+- 后续 seller role 可通过管理接口或预留自助开通接口获得，本阶段可以只实现管理接口。
+
+5. resource_principal_kind enum
+
+取值：
+- user
+- role
+- system
+
+6. resource_grant_status enum
+
+取值：
+- active
+- revoked
+- expired
+
+7. resource_grants
+
+CREATE TABLE resource_grants (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    resource_kind TEXT NOT NULL,
+    resource_id UUID NOT NULL,
+    principal_kind resource_principal_kind NOT NULL,
+    principal_user_id UUID,
+    principal_role_code TEXT REFERENCES roles(code),
+    relation TEXT NOT NULL,
+    actions TEXT[] NOT NULL DEFAULT '{}',
+    conditions JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status resource_grant_status NOT NULL DEFAULT 'active',
+    source TEXT NOT NULL DEFAULT 'manual',
+    granted_by UUID,
+    granted_reason TEXT,
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    revoked_by UUID,
+    revoked_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_resource_grants_principal CHECK (
+        (principal_kind = 'user' AND principal_user_id IS NOT NULL AND principal_role_code IS NULL)
+        OR
+        (principal_kind = 'role' AND principal_user_id IS NULL AND principal_role_code IS NOT NULL)
+        OR
+        (principal_kind = 'system' AND principal_user_id IS NULL AND principal_role_code IS NULL)
+    )
+);
+
+CREATE INDEX idx_resource_grants_resource
+ON resource_grants (resource_kind, resource_id)
+WHERE status = 'active';
+
+CREATE INDEX idx_resource_grants_user
+ON resource_grants (principal_user_id)
+WHERE status = 'active';
+
+CREATE INDEX idx_resource_grants_role
+ON resource_grants (principal_role_code)
+WHERE status = 'active';
+
+8. authz_decision enum
+
+取值：
+- allow
+- deny
+
+9. authz_decision_logs
+
+CREATE TABLE authz_decision_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    decision authz_decision NOT NULL,
+    reason_code TEXT NOT NULL,
+    reason_detail TEXT,
+    actor_user_id UUID,
+    actor_roles TEXT[] NOT NULL DEFAULT '{}',
+    action TEXT NOT NULL,
+    resource_kind TEXT,
+    resource_id UUID,
+    request_id TEXT,
+    correlation_id TEXT,
+    ip_address INET,
+    user_agent TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_authz_decision_logs_actor
+ON authz_decision_logs (actor_user_id, created_at DESC);
+
+CREATE INDEX idx_authz_decision_logs_resource
+ON authz_decision_logs (resource_kind, resource_id, created_at DESC);
+
+CREATE INDEX idx_authz_decision_logs_decision
+ON authz_decision_logs (decision, created_at DESC);
+
+只记录：
+- deny
+- admin 敏感操作
+- role assign/revoke
+- resource grant/revoke
+
+不要记录所有 allow，避免日志量过大。
+
+10. authz_policy_versions
+
+CREATE TABLE authz_policy_versions (
+    key TEXT PRIMARY KEY,
+    version BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO authz_policy_versions (key, version)
+VALUES ('global', 1)
+ON CONFLICT (key) DO NOTHING;
+
+三、领域模型
+
+在 domain-authz 中实现：
+
+RoleCode:
+- Buyer
+- Seller
+- Admin
+
+ResourceKind:
+- Asset
+- AssetFile
+- QualityProfile
+- ReviewTask
+- Authz
+- Audit
+
+PermissionCode(String)
+
+ResourceRef:
+- kind: ResourceKind
+- id: Option<Uuid>
+
+ResourceSensitivity:
+- PublicMetadata
+- PrivateMetadata
+- RawData
+- AdminOnly
+
+Actor:
+- user_id
+- roles
+- is_active
+- is_email_verified
+
+ResourceContext:
+- kind
+- id
+- owner_user_id
+- status
+- sensitivity
+- metadata
+
+AuthzRequest:
+- actor
+- action
+- resource
+- context
+
+AuthzDecision:
+- allowed
+- reason_code
+- reason_detail
+
+AuthzError:
+- Unauthorized
+- Forbidden
+- UnknownPermission
+- ResourceNotFoundOrHidden
+- RepositoryError
+- CacheError，注意 Redis 失败不能导致授权系统不可用，应 fallback DB
+
+四、AuthorizationService
+
+实现 trait：
+
+#[async_trait::async_trait]
+pub trait AuthorizationService: Send + Sync {
+    async fn can(&self, req: AuthzRequest) -> Result<AuthzDecision, AuthzError>;
+    async fn require(&self, req: AuthzRequest) -> Result<(), AuthzError>;
+}
+
+判断顺序：
+1. actor 必须存在。
+2. actor 必须 active。
+3. sensitive action 要求 email verified。
+4. 默认 deny。
+5. 加载用户 active roles。
+6. 加载 role permissions。
+7. 判断是否拥有基础 permission。
+8. 如果是资源操作，加载 ResourceContext。
+9. 判断 owner_user_id 是否匹配。
+10. 判断资源状态是否允许 action。
+11. 查询 resource_grants 是否有显式授权。
+12. 执行 explicit deny：
+    - admin 不能下载 raw data。
+    - seller 不能操作别人资源。
+    - buyer 不能访问未购买交付资源。
+    - unknown action deny。
+13. 对 deny 和敏感操作写 authz_decision_logs。
+
+五、ResourceResolver
+
+实现 trait：
+
+#[async_trait::async_trait]
+pub trait ResourceResolver: Send + Sync {
+    async fn resolve(&self, resource: &ResourceRef) -> Result<ResourceContext, AuthzError>;
+}
+
+本阶段数据资产表可能尚未实现，因此需要：
+- 提供 TestResourceResolver 用于测试。
+- 提供 StubAssetResourceResolver，明确 TODO，后续数据资产模块接入真实查询。
+- 不要因为数据资产表未完成而阻塞 AuthZ 基线。
+
+六、Repository
+
+实现 AuthzRepository trait：
+
+- load_user_roles(user_id)
+- load_user_permissions(user_id)
+- list_roles()
+- list_permissions()
+- assign_role(user_id, role_code, assigned_by, reason)
+- revoke_role(user_id, role_code, revoked_by, reason)
+- load_resource_grants(resource_kind, resource_id)
+- grant_resource(...)
+- revoke_resource_grant(...)
+- insert_decision_log(...)
+- get_policy_version()
+- increment_policy_version()
+
+要求：
+- assign_role / revoke_role / grant_resource / revoke_resource_grant 必须使用数据库事务。
+- 权限变更必须 increment_policy_version。
+- 权限变更必须写 outbox event。
+- admin role 不能被非 admin 或公开接口授予。
+- 不允许 revoke 最后一个 admin，避免平台锁死；至少要有一个 active admin。
+
+七、Redis Cache
+
+实现 AuthzCache trait：
+
+- get_user_roles(user_id, version)
+- set_user_roles(user_id, version, roles, ttl)
+- del_user_roles(user_id)
+- get_user_permissions(user_id, version)
+- set_user_permissions(user_id, version, permissions, ttl)
+- del_user_permissions(user_id)
+- get_policy_version()
+- set_policy_version(version, ttl)
+- invalidate_user(user_id)
+- invalidate_all_policy()
+
+Redis key：
+- hermes:{env}:authz:policy_version
+- hermes:{env}:authz:user_roles:{user_id}:v{version}
+- hermes:{env}:authz:user_permissions:{user_id}:v{version}
+- hermes:{env}:authz:resource_grants:{resource_kind}:{resource_id}:v{version}
+- hermes:{env}:authz:decision:{hash}
+
+TTL：
+- policy_version: 300s
+- user_roles: 300s
+- user_permissions: 300s
+- resource_grants: 120s
+- decision_cache: 30s，默认关闭或只用于 read-only API
+
+要求：
+- Redis 失败时记录 warn，不得直接导致 500。
+- Redis 失败必须 fallback PostgreSQL。
+- 权限变更后必须通过 outbox worker 删除相关 key。
+- 不要缓存敏感写操作的最终授权结果。
+
+八、Outbox 事件
+
+权限变更时写入以下事件：
+- authz.role.assigned.v1
+- authz.role.revoked.v1
+- authz.resource_grant.created.v1
+- authz.resource_grant.revoked.v1
+- authz.policy_version.changed.v1
+
+事件 payload 至少包含：
+- actor_user_id
+- target_user_id
+- role_code
+- resource_kind
+- resource_id
+- policy_version
+- reason
+- occurred_at
+
+实现 worker handler：
+- AuthzCacheInvalidationHandler
+  - 监听 authz.* 事件。
+  - 删除 user_roles/user_permissions/resource_grants 缓存。
+  - 刷新 policy_version。
+  - handler 必须幂等。
+
+九、API Server 接入
+
+扩展或新增 routes：
+
+1. 当前用户权限：
+GET /api/v1/me/permissions
+
+返回：
+{
+  "user_id": "...",
+  "roles": ["buyer", "seller"],
+  "permissions": ["asset:create", "asset:update_own"],
+  "policy_version": 1
+}
+
+2. 管理员权限查看：
+GET /api/v1/admin/authz/roles
+GET /api/v1/admin/authz/permissions
+GET /api/v1/admin/users/{user_id}/roles
+
+需要权限：
+- authz:permission_read
+
+3. 管理员授予角色：
+POST /api/v1/admin/users/{user_id}/roles
+
+请求：
+{
+  "role_code": "seller",
+  "reason": "seller profile approved"
+}
+
+需要权限：
+- authz:role_assign
+
+禁止：
+- 非 admin 授予 admin。
+- 自己给自己 admin。
+- 公开接口授予 admin。
+
+4. 管理员撤销角色：
+DELETE /api/v1/admin/users/{user_id}/roles/{role_code}
+
+需要权限：
+- authz:role_revoke
+
+禁止：
+- 撤销最后一个 active admin。
+- 用户撤销自己的 admin 导致无 admin。
+
+5. 预留 seller 开通接口：
+POST /api/v1/me/seller-profile
+
+本阶段可以只实现 TODO 或返回 501，或者根据当前产品设计授予 seller role。不要影响主线。
+
+十、错误响应
+
+统一 401：
+{
+  "error": {
+    "code": "UNAUTHORIZED",
+    "message": "Authentication required."
+  }
+}
+
+统一 403：
+{
+  "error": {
+    "code": "FORBIDDEN",
+    "message": "You do not have permission to perform this action.",
+    "reason": "resource_owner_mismatch"
+  }
+}
+
+对于私有资源，不要泄露资源是否存在。非 owner 查询私有资源时，可以返回通用 404 或隐藏原因的 403，按现有 API 错误规范选择。
+
+十一、配置
+
+新增配置项：
+
+AUTHZ_CACHE_ENABLED=true
+AUTHZ_CACHE_USER_ROLES_TTL_SECONDS=300
+AUTHZ_CACHE_USER_PERMISSIONS_TTL_SECONDS=300
+AUTHZ_CACHE_RESOURCE_GRANTS_TTL_SECONDS=120
+AUTHZ_DECISION_CACHE_ENABLED=false
+AUTHZ_DECISION_CACHE_TTL_SECONDS=30
+AUTHZ_AUDIT_DENY_ENABLED=true
+AUTHZ_AUDIT_ADMIN_ACTION_ENABLED=true
+
+如果项目已有 config/*.toml，请增加：
+backend/config/xx-authz.toml
+
+十二、测试要求
+
+必须实现单元测试：
+1. PermissionCode 解析。
+2. RoleCode 解析。
+3. deny by default。
+4. inactive user deny。
+5. unverified email sensitive action deny。
+6. admin raw data deny。
+7. owner allow。
+8. non-owner deny。
+9. resource grant allow。
+10. status guard deny。
+
+必须实现 repository 测试：
+1. seed roles/permissions 幂等。
+2. 新注册用户默认 buyer。
+3. bootstrap admin 有 admin。
+4. assign_role 成功。
+5. revoke_role 成功。
+6. 不能重复 active role。
+7. 不能撤销最后一个 admin。
+8. policy_version 递增。
+9. 权限变更写 outbox。
+
+必须实现 API 测试：
+1. 未登录访问 /me/permissions 返回 401。
+2. buyer 访问 admin authz API 返回 403。
+3. admin 查看 roles 成功。
+4. admin 给用户授予 seller 成功。
+5. 授权后 /me/permissions 出现 seller 权限。
+6. 撤销后权限失效。
+7. 公开注册不能创建 admin。
+
+必须实现 Redis 测试：
+1. 缓存 miss 后查 DB。
+2. 缓存 hit 不查 DB，可用 mock 验证。
+3. Redis down fallback DB。
+4. 权限变更后缓存失效。
+5. TTL 设置正确。
+
+十三、文档
+
+新增：
+docs/backend/authz-resource-permission-baseline.md
+
+内容包括：
+- 授权目标
+- 不做内容
+- RBAC + Ownership + Resource Grants 模型
+- 权限矩阵
+- 数据库表说明
+- Redis 缓存设计
+- Outbox 事件设计
+- API 说明
+- 测试说明
+- 后续如何接入数据资产模块
+- 后续如何迁移到 OpenFGA/Casbin/Cedar
+- 为什么 admin 不能读取原始数据
+
+十四、实现约束
+
+1. 不要破坏认证模块。
+2. 不要改公开注册允许 admin。
+3. 不要引入组织/企业账号。
+4. 不要强制引入 OpenFGA/Casbin/Cedar。
+5. 不要把 Redis 当权限真相源。
+6. 不要让 Redis 故障导致权限系统整体不可用。
+7. 不要给 admin 原始数据下载权限。
+8. 不要记录所有 allow 授权日志，避免日志量过大。
+9. 不要在 middleware 中处理复杂资源归属判断；资源归属判断应放在 service/handler 中调用 AuthorizationService。
+10. 所有权限变更必须有审计和 outbox 事件。
+
+十五、最终验收命令
+
+必须通过：
+
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+并且本地 docker-compose 环境中完成：
+1. 数据库迁移成功。
+2. seed roles/permissions 成功。
+3. 新用户默认 buyer。
+4. bootstrap admin 拥有 admin。
+5. admin 可以授予 seller。
+6. seller 权限能通过 /me/permissions 查询。
+7. buyer 不能访问 admin 权限接口。
+8. admin 不能拥有 raw data 下载权限。
+9. Redis 缓存可用。
+10. Redis 不可用时 fallback PostgreSQL。
+11. 权限变更写 outbox 并触发缓存失效 handler。
+```
+
+---
+
+# 20. 下一步完成后的状态
+
+完成这一阶段后，你的平台会具备真正的业务安全边界：
+
+```text id="m2rjyl"
+认证知道“用户是谁”
+授权知道“用户能对什么资源做什么”
+Redis 可以减少频繁权限查询
+Outbox 可以驱动权限缓存失效和审计
+后续数据资产模块可以直接接入 owner_user_id + resource status
+后续订单/交付模块可以直接写 resource_grants
+后续链上/审计模块可以订阅 authz 事件

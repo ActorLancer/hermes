@@ -1,0 +1,337 @@
+你是资深 Rust 后端工程师、数据平台工程师和数据湖仓架构师。当前项目是 ActorLancer/hermes 数据交易平台，GitHub 仓库为 https://github.com/ActorLancer/hermes，默认开发分支是 dev。当前已完成：基础 Rust workspace、PostgreSQL、Redis、MinIO、NATS、Anvil、日志配置、认证核心模块、认证安全加固、outbox_events + worker + NATS JetStream + DLQ + PostgreSQL 的异步基础设施、轻量 AuthZ + RBAC + Ownership + State Guard + resource_grants + Redis 权限缓存 + 审计日志。不要重复实现这些已完成内容，只能在其基础上扩展。
+
+本次目标是完整实现 Phase 3.2：数据资产湖仓底座 + 文件上传存储 + 数据摄取标准化 + Iceberg 注册 + ClickHouse 查询分析 + 数据质量画像 + 审核流。
+
+核心目标：
+卖家可以创建数据资产和版本，上传 csv/json/yaml/excel/parquet 等结构化数据文件；平台保留原始文件到 MinIO；通过异步摄取 worker 自动识别格式、推断 schema、转换为 Apache Arrow RecordBatch、统一写入 Parquet；将 Parquet 注册为 Apache Iceberg 表；ClickHouse 通过 Iceberg REST Catalog 查询 Iceberg 表并生成数据画像；卖家可提交审核；管理员可审核通过或驳回；审核通过后公开市场 API 可展示资产摘要、schema 摘要和质量摘要。
+
+请严格按以下要求实施。
+
+一、基础设施与 docker-compose
+
+0. 完整阅读 docs/design/data-base.md 文档，此文档是本阶段实现目标的技术设计和实施方案。
+1. 修改或扩展现有 docker-compose.yml，保留已有 PostgreSQL、Redis、MinIO、NATS、Anvil 服务。
+2. 新增 ClickHouse 服务：
+   - 暴露本机 HTTP 端口 18123，对应容器 8123。
+   - 暴露本机 native 端口 19000，对应容器 9000。
+   - 使用 volume 持久化 /var/lib/clickhouse。
+3. 新增 Lakekeeper 作为 Iceberg REST Catalog：
+   - 使用 quay.io/lakekeeper/catalog 镜像。
+   - 增加 migrate 服务执行 migration。
+   - 增加 lakekeeper serve 服务。
+   - 增加 bootstrap 服务调用 /management/v1/bootstrap。
+   - 增加 warehouse 初始化服务，warehouse 名称为 hermes。
+   - warehouse 使用 MinIO bucket hermes-lakehouse，key-prefix 为 warehouse。
+   - Lakekeeper 元数据库可以使用独立数据库 hermes_lakekeeper；如果现有 PostgreSQL 初始化脚本不支持多库，则新增 init SQL。
+4. 增强 MinIO 初始化：
+   - 创建 hermes-raw、hermes-lakehouse、hermes-staging、hermes-export buckets。
+5. 增加 ClickHouse 初始化 SQL：
+   - SET allow_experimental_database_iceberg = 1;
+   - CREATE DATABASE IF NOT EXISTS hermes_lakehouse ENGINE = DataLakeCatalog(...)
+   - 连接 Lakekeeper REST Catalog 和 MinIO。
+6. 所有新增端口、账号、bucket、warehouse、endpoint 必须写入 .env.example 和 config/*.toml。
+7. 新增健康检查：
+   - API server health/readiness 中增加 MinIO、ClickHouse、Lakekeeper 可达性检测。
+
+二、Rust workspace 模块设计
+
+根据现有 workspace 风格新增或扩展 crate。不要破坏既有分层。
+
+建议新增/扩展：
+- crates/domain-assets：数据资产领域模型、状态机、领域事件。
+- crates/app-assets：资产应用服务、上传服务、审核服务、画像查询服务。
+- crates/infra-storage：MinIO/S3 object store 封装、presigned URL、HEAD object、checksum。
+- crates/infra-ingestion：格式识别、CSV/JSON/YAML/Excel/Parquet reader、Arrow schema 推断、RecordBatch stream。
+- crates/infra-lakehouse：Parquet writer、Iceberg catalog/writer 封装、ClickHouse query gateway。
+- crates/worker：接入摄取任务和画像任务 handler。
+
+如果项目已有类似 crate，请优先复用和扩展，不要重复创建概念相同的模块。
+
+三、依赖要求
+
+在 workspace 统一依赖中加入：
+- arrow、arrow-array、arrow-schema、arrow-csv、arrow-json
+- parquet
+- object_store with aws feature
+- iceberg 或当前官方 Apache Iceberg Rust crate
+- calamine with chrono feature
+- yaml_serde
+- mime_guess
+- infer
+- serde_json
+- csv
+- sha2
+- blake3
+- clickhouse
+- 需要的 async/stream/error 依赖，例如 tokio、futures、thiserror、anyhow、tracing
+
+注意：
+- YAML 不要使用已停止维护的 serde_yaml，使用 yaml_serde 或兼容 package rename。
+- 所有外部依赖版本必须能通过 cargo check。
+- 如果 iceberg Rust writer API 不满足需求，不要硬编码业务逻辑到具体实现；必须通过 IcebergRegistrar trait 隔离，并在 TODO 中说明可替换为 PyIceberg/Spark/Java sidecar committer。
+
+四、数据库迁移设计
+
+新增 SeaORM/SQLx migration，具体方式遵循当前项目规范。
+
+必须包含以下表或等价设计：
+
+1. data_assets
+字段至少包含：
+id、owner_user_id、title、slug、description、category、tags、visibility、status、current_version_id、created_at、updated_at、deleted_at。
+
+2. data_asset_versions
+字段至少包含：
+id、asset_id、version_no、version_label、status、schema_fingerprint、content_fingerprint、raw_total_bytes、parquet_total_bytes、row_count、table_count、created_by、created_at、updated_at。
+
+3. data_asset_files
+字段至少包含：
+id、asset_id、version_id、owner_user_id、original_filename、safe_filename、file_ext、declared_mime、detected_mime、detected_format、file_role、size_bytes、sha256、blake3、minio_bucket、minio_object_key、minio_etag、upload_status、ingestion_status、created_at、uploaded_at、completed_at。
+
+4. data_asset_tables
+字段至少包含：
+id、asset_id、version_id、source_file_id、table_name、display_name、source_path、source_sheet_name、table_kind、row_count、column_count、schema_json、schema_fingerprint、status、created_at、updated_at。
+
+5. data_asset_table_columns
+字段至少包含：
+id、table_id、ordinal、original_name、canonical_name、arrow_type、nullable、semantic_type、description、sample_values、null_count、distinct_estimate、min_value、max_value、quality_score、created_at。
+
+6. iceberg_table_refs
+字段至少包含：
+id、asset_id、version_id、table_id、catalog_name、warehouse_name、namespace、table_name、table_identifier、table_location、current_snapshot_id、schema_id、partition_spec_id、clickhouse_database、clickhouse_table_expr、status、created_at、updated_at。
+
+7. data_ingestion_jobs
+字段至少包含：
+id、asset_id、version_id、source_file_id、job_type、status、attempt_count、idempotency_key、input_format、parser_options、schema_strategy、schema_json、output_summary、error_code、error_message、started_at、finished_at、created_at、updated_at。
+
+8. data_quality_profiles
+字段至少包含：
+id、asset_id、version_id、table_id、row_count、column_count、file_count、parquet_size_bytes、raw_size_bytes、completeness_score、uniqueness_score、validity_score、consistency_score、overall_score、profiling_engine、profile_json、generated_at、created_at。
+
+9. data_quality_column_profiles
+字段至少包含：
+id、profile_id、table_id、column_name、arrow_type、null_count、null_ratio、distinct_estimate、duplicate_ratio、min_value、max_value、avg_value、stddev_value、top_values、pattern_summary、pii_signal、created_at。
+
+10. data_asset_review_records
+字段至少包含：
+id、asset_id、version_id、reviewer_user_id、review_status、review_comment、rejection_reason、submitted_at、reviewed_at、created_at。
+
+根据现有审计表设计，必要时补充 asset_audit_events 或复用已有审计日志。
+
+五、状态机要求
+
+数据资产状态：
+draft、uploading、ingest_pending、ingesting、profile_ready、submitted_for_review、approved、rejected、suspended、archived、failed。
+
+文件上传状态：
+pending、uploaded、completed、failed。
+
+文件摄取状态：
+not_started、queued、running、standardized、registered、profiled、failed。
+
+审核状态：
+submitted、reviewing、approved、rejected。
+
+所有状态流转必须通过领域服务或应用服务校验，不能在 route 层随意修改。
+
+六、MinIO 存储路径规范
+
+原始文件路径：
+hermes-raw/tenant={seller_id}/asset={asset_id}/version={version_id}/file={file_id}/original/{safe_original_filename}
+
+staging 路径：
+hermes-staging/ingestion_job={job_id}/...
+
+Iceberg warehouse：
+hermes-lakehouse/warehouse/...
+
+要求：
+- 原始文件必须保留。
+- PostgreSQL 必须保存 raw object 的 bucket/key/etag/size/checksum。
+- 标准化 Parquet 必须由 Iceberg 注册后才算 queryable。
+- 不允许 public API 暴露 MinIO 内部 key。
+- 上传完成时必须 HEAD object 校验对象存在。
+
+七、上传 API
+
+实现 Seller API：
+POST /seller/assets
+GET /seller/assets
+GET /seller/assets/{asset_id}
+PATCH /seller/assets/{asset_id}
+
+POST /seller/assets/{asset_id}/versions
+GET /seller/assets/{asset_id}/versions
+GET /seller/assets/{asset_id}/versions/{version_id}
+
+POST /seller/assets/{asset_id}/versions/{version_id}/files/upload-url
+POST /seller/assets/{asset_id}/versions/{version_id}/files/{file_id}/complete
+GET /seller/assets/{asset_id}/versions/{version_id}/files
+
+GET /seller/assets/{asset_id}/versions/{version_id}/ingestion-jobs
+GET /seller/assets/{asset_id}/versions/{version_id}/tables
+GET /seller/assets/{asset_id}/versions/{version_id}/tables/{table_id}
+GET /seller/assets/{asset_id}/versions/{version_id}/quality-profile
+
+POST /seller/assets/{asset_id}/versions/{version_id}/submit-review
+
+要求：
+- 全部 Seller API 必须登录。
+- 必须接入已完成的 AuthZ：卖家只能操作 own 资产。
+- upload-url 返回 pre-signed PUT URL。
+- complete 接口写 outbox 事件 DataAssetFileUploaded。
+- 不能让大文件穿过 API server。
+
+八、摄取 worker
+
+实现 DataAssetFileUploaded handler：
+1. 幂等创建 data_ingestion_jobs。
+2. 识别文件格式。
+3. 根据格式选择 reader。
+4. 推断 schema。
+5. 转换 Arrow RecordBatch。
+6. 写 Parquet。
+7. 注册 Iceberg 表。
+8. 使用 ClickHouse 验证 SELECT count()。
+9. 生成表级和列级质量画像。
+10. 更新数据库状态。
+11. 成功写 DataAssetProfileGenerated 事件。
+12. 失败写 DataAssetIngestionFailed 事件，并保留 error_code/error_message。
+
+支持格式：
+- CSV：支持 header、delimiter、quote、escape、encoding 配置；默认自动推断。
+- JSON：支持 JSON array、NDJSON、单对象。
+- YAML：只支持 list-of-map 或 map-of-list，复杂结构转 string/json 或标记 unsupported。
+- Excel：每个 sheet 转一张 logical table，默认跳过空 sheet。
+- Parquet：校验后可直接注册，必要时重写为平台规范 parquet。
+
+九、Schema 推断要求
+
+实现两阶段推断：
+sample inference + full validation。
+
+类型提升规则：
+Null + T -> Nullable<T>
+Int64 + Float64 -> Float64
+Int64 + Decimal -> Decimal128
+Date + Timestamp -> Timestamp
+Boolean + String -> Utf8
+复杂嵌套或混合类型 -> Utf8 JSON
+无法稳定推断 -> Utf8
+
+字段规范化：
+- 保存 original_name 和 canonical_name。
+- canonical_name 使用 snake_case。
+- 去除非法字符。
+- 处理空字段和重复字段。
+- 避免保留字冲突。
+- 生成 schema_fingerprint。
+
+十、Iceberg 设计
+
+默认采用：
+一个 data_asset_version 下的每张 logical table 对应一个 Iceberg table。
+
+命名：
+namespace = seller_{owner_user_id}
+table_name = asset_{asset_id}_v{version_no}_{logical_table_name}
+
+要求：
+- Iceberg 操作封装在 IcebergRegistrar trait。
+- 保存 iceberg_table_refs。
+- 保存 current_snapshot_id。
+- 保存 clickhouse_table_expr。
+- 如果 Rust Iceberg writer 暂时不可用，必须保留 trait 并提供明确 TODO，不要破坏业务流程。
+
+十一、ClickHouse 查询画像
+
+实现 QueryEngine trait，默认 ClickHouseQueryEngine。
+
+需要支持：
+- table_exists
+- count_rows
+- describe_table
+- profile_table
+- profile_columns
+- preview_rows，内部使用，public 不直接开放完整数据
+
+画像指标：
+表级：
+row_count、column_count、file_count、raw_size_bytes、parquet_size_bytes、compression_ratio、overall_score。
+
+列级：
+null_count、null_ratio、distinct_estimate、min、max、avg、stddev、top_values、pattern_summary、pii_signal。
+
+评分：
+overall_score = completeness * 0.35 + uniqueness * 0.20 + validity * 0.25 + consistency * 0.20。
+
+十二、审核流
+
+实现 Admin API：
+GET /admin/assets/review-queue
+GET /admin/assets/{asset_id}/versions/{version_id}/review
+POST /admin/assets/{asset_id}/versions/{version_id}/approve
+POST /admin/assets/{asset_id}/versions/{version_id}/reject
+POST /admin/assets/{asset_id}/suspend
+
+要求：
+- 管理员可以查看资产元数据、schema、质量画像、摄取摘要、敏感字段提示。
+- 管理员默认不能下载原始文件。
+- approve 后资产版本状态变 approved，public API 可见。
+- reject 必须填写 rejection_reason。
+- 审核操作必须写审计日志和 outbox 事件。
+
+十三、公开 API
+
+实现：
+GET /public/assets
+GET /public/assets/{slug}
+GET /public/assets/{slug}/quality-summary
+GET /public/assets/{slug}/schema-summary
+
+要求：
+- 只返回 approved 资产。
+- 不返回 MinIO key。
+- 不返回 ClickHouse 内部表名。
+- 不返回完整样本数据。
+- 仅展示摘要信息、质量评分、字段统计、版本信息。
+
+十四、测试要求
+
+必须新增测试：
+1. migration 测试。
+2. asset CRUD 权限测试。
+3. upload-url / complete 测试。
+4. CSV 摄取 E2E。
+5. JSON/JSONL 摄取 E2E。
+6. Excel 摄取 E2E。
+7. YAML 摄取 E2E。
+8. Parquet 摄取 E2E。
+9. Iceberg 注册测试。
+10. ClickHouse count/profile 测试。
+11. 质量画像生成测试。
+12. 审核通过/驳回测试。
+13. public API 只展示 approved 资产测试。
+14. 幂等测试：重复 DataAssetFileUploaded 不得重复注册表或重复生成画像。
+15. 失败测试：坏 CSV、坏 JSON、unsupported 文件必须进入 failed，并写 DLQ 或失败事件。
+
+十五、验收标准
+
+最终必须满足：
+- docker compose up 能启动所有必要服务。
+- cargo fmt 通过。
+- cargo clippy 通过，不能有关键 warning。
+- cargo test 通过。
+- API server 能启动。
+- 卖家能创建资产、版本、上传文件。
+- 上传 CSV/JSON/YAML/Excel/Parquet 后，worker 能完成摄取。
+- MinIO 中保留原始文件。
+- 标准化 Parquet 写入 lakehouse bucket。
+- Iceberg 表被注册。
+- ClickHouse 可以查询 Iceberg 表 count。
+- PostgreSQL 保存文件、schema、Iceberg ref、质量画像、审核记录。
+- 管理员可以审核。
+- 审核通过后 public API 可查询资产摘要。
+- 所有关键状态流转有审计日志。
+- 所有异步事件幂等。
+- README 或 docs 中补充 Phase 3.2 使用说明、架构说明、docker-compose 服务说明、调试命令、常见问题。

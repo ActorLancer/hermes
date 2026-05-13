@@ -1,583 +1,505 @@
-你现在是一个资深 Rust 后端架构开发 Agent。请在当前 backend Rust workspace 中实现 Phase 2: Identity & Auth Core，也就是“用户身份与认证核心模块”。
+你现在接手 ActorLancer/hermes 数据交易平台后端项目，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要开发分支为 dev。
 
-【项目背景】
-这是一个数据交易平台，不是单纯后台系统。产品形态是：
-- 公开交易门户 / Public Marketplace Portal：无需登录即可浏览、搜索、筛选、查看数据产品、查看供应商基础信息、查看质量摘要、查看链上存证摘要。
-- 登录后角色后台 / Role-based Dashboard：登录后根据 buyer / seller / admin 进入不同后台，用于购买、支付、发布、管理、审计等。
+当前背景：
+- 项目是 Rust 后端为主的数据交易平台。
+- 已完成认证核心模块 Phase 2 Identity & Auth Core。
+- 已完成 Auth Hardening：
+  - 暴露过的 QQ 邮箱授权码已处理。
+  - 忘记密码不再返回 404，避免账号枚举。
+  - 公开注册不允许注册 admin。
+  - bootstrap admin 只能通过迁移文件 backend/crates/migration/src/m20260512_000003_seed_bootstrap_admin.rs 创建。
+  - 认证 E2E 已完成且无问题。
+- 当前下一阶段目标是实现“异步基础设施前置”，为后续邮件、链上存证、质量检测、订单通知、文件处理、审计锚定等模块提供基础设施。
+- 技术栈以 Rust + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + Anvil 为主。
+- 数据库操作以 SeaORM 为主，复杂 SQL 可用 SQLx。
+- 本阶段不要实现完整数据资产、订单、支付、链上业务，只实现异步基础设施和 stub handler。
 
-公开接口不能全部要求登录。后续业务接口需要按 public / account / buyer / seller / admin 区分权限。
+总体目标：
+实现 Transactional Outbox + Outbox Relay + NATS JetStream + Worker Runtime + 幂等消费 + DLQ + 可观测能力。
 
-当前后端已经完成：
-- cli
-- api-server
-- infra-config
-- infra-observability
-- infra-db
-- infra-redis
-- migration
-- domain-kernel
-并且已经完成认证模块前置基础设施补强。
+核心架构：
+1. API 或业务服务在同一个 PostgreSQL transaction 内写业务数据和 outbox_events。
+2. Outbox Relay 从 outbox_events 中领取 pending 事件，发布到 NATS JetStream。
+3. NATS JetStream 使用 HERMES_EVENTS stream 存储正常事件。
+4. Worker 使用 durable pull consumer 消费事件。
+5. Worker 在 event_handler_runs 中记录消费状态，保证同一个 event_id + handler_name 只成功执行一次。
+6. 失败事件进入 dead_letter_events，并可发布到 HERMES_DLQ stream。
+7. CLI 支持初始化 JetStream、查看 outbox、查看 DLQ、重放 DLQ。
 
-【本阶段目标】
-实现完整认证核心模块，包括：
-1. 图片验证码；
-2. 邮箱验证码；
-3. 注册；
-4. 登录；
-5. 当前用户；
-6. 刷新令牌；
-7. 登出；
-8. Redis access token blacklist；
-9. 忘记密码；
-10. 重置密码；
-11. 修改密码；
-12. 基础角色保护；
-13. 认证审计；
-14. QQ SMTP 邮件发送；
-15. Handlebars 邮件模板；
-16. utoipa OpenAPI 文档；
-17. utoipa-swagger-ui 前端展示注册。
+请严格按照当前仓库已有代码风格、crate 拆分、配置系统、错误处理、日志系统、数据库迁移方式实现；不要破坏已有认证模块；不要重构无关代码；所有新增代码必须能 cargo fmt、cargo clippy、cargo test 通过。
 
-【硬性产品要求】
-必须遵守：
-1. 注册必须绑定邮箱。
-2. 注册必须校验图片验证码。
-3. 注册必须校验邮箱验证码。
-4. 注册成功后不自动登录，不返回 token。
-5. 登录必须完整走账号、密码、图片验证码、邮箱验证码。
-6. 登录建议设计为两步：
-   - POST /api/v1/auth/login/start：账号 + 密码 + 图片验证码，成功后发送邮箱验证码并返回 challenge_id；
-   - POST /api/v1/auth/login/verify：challenge_id + 邮箱验证码，成功后签发 token。
-7. 邮箱未验证不允许登录。由于注册前已验证邮箱，所以 users.email_verified_at 应该 not null。
-8. 账户只有登录和未登录，不设计部分登录。
-9. 用户角色只有 buyer / seller / admin。
-10. 一个用户只有一个角色。
-11. 不实现 roles/permissions/user_roles/role_permissions/RBAC 权限表。
-12. 第一阶段登出必须 blacklist access token，并使用 Redis。
-13. 登录审计要完整做，不能只做简单 login_attempts。
-14. 忘记密码、重置密码、修改密码都必须使用邮箱验证码。
-15. 邮件使用 QQ Email SMTP，但不要把授权码写入仓库、代码、toml 或测试。
-16. SMTP 密码必须通过环境变量 APP__MAIL__PASSWORD 或本地 ignored 配置文件注入。
-17. 使用 lettre + handlebars 抽象 infra-mail，后续可复用于通知模块。
-18. 使用 utoipa 生成 OpenAPI，并注册到现有 OpenAPIDoc。
-19. Swagger UI 必须能看到 Auth 接口和 bearerAuth 授权入口。
-20. 必须参考 backend/crates/api-server/src/openapi/health.rs 和 backend/crates/api-server/src/routes/health.rs 的现有实现风格。
+需要新增或调整的模块建议如下，最终以仓库现有结构为准：
+- crates/domain-events
+- crates/app-outbox
+- crates/infra-outbox-pg
+- crates/infra-nats
+- crates/app-worker
+- crates/worker-main
+- crates/migration
 
-【严格禁止】
-不要实现：
-- 数据产品业务；
-- 订单业务；
-- 支付业务；
-- 卖家数据产品发布业务；
-- 管理员数据产品审核业务；
-- 完整 RBAC；
-- 资源权限系统；
-- NATS/outbox；
-- 区块链业务；
-- 前端页面。
+如果当前 workspace 已有类似 crate，请优先复用和扩展，不要重复造同名能力。
 
-本阶段只做认证和认证审计。
+一、数据库迁移
 
-【需要优先阅读的文件】
-请先阅读并理解
-- docs/design/AuthModule.md（当前阶段的设计文档和实施访问，必须重点完整阅读此文档）
-- backend/Cargo.toml
-- backend/config/*.toml
-- crates/api-server/src/routes/health.rs
-- crates/api-server/src/openapi/health.rs
-- crates/api-server/src/openapi/mod.rs
-- crates/api-server/src/router.rs
-- crates/api-server/src/state.rs
-- crates/api-server/src/error.rs
-- crates/api-server/src/app.rs
-- crates/infra-config/src/lib.rs
-- crates/infra-config/src/submodels.rs
-- crates/infra-config/src/validator.rs
-- crates/infra-db/src/transaction.rs
-- crates/infra-db/src/error.rs
-- crates/infra-db/src/repository.rs
-- crates/infra-redis/src/key.rs
-- crates/infra-redis/src/ops.rs
-- crates/domain-kernel/src/*
-- crates/migration/src/lib.rs
+新增枚举和表：
 
-【依赖要求】
-在 workspace dependencies 中统一加入或复用：
-- argon2
-- password-hash
-- jsonwebtoken
-- rand_core，features 包含 getrandom
-- hmac
-- sha2
-- base64ct，features 包含 alloc
-- secrecy
-- zeroize
-- uuid，features 包含 serde、v7
-- validator，features 包含 derive
-- lettre = { workspace = true, features = ["tokio1", "smtp-transport", "builder"] }
-- handlebars
-- captcha-rs，若不兼容可改用 captcha
-- serde
-- serde_json
-- thiserror
-- async-trait
-- tracing
-- utoipa
-- utoipa-swagger-ui，features 包含 axum
-- tower-http = { workspace = true, features = ["trace", "cors", "request-id", "sensitive-headers"] }
+1. outbox_event_status:
+- pending
+- publishing
+- published
+- publish_failed
+- discarded
 
-时间库请检查现有项目。如果 domain-kernel 已统一使用 time，则继续用 time；如果 SeaORM entity 已统一使用 chrono，则继续用 chrono。不要混用。
+2. outbox_events:
+字段：
+- id UUID PRIMARY KEY
+- event_type TEXT NOT NULL
+- event_version INT NOT NULL DEFAULT 1
+- subject TEXT NOT NULL
+- aggregate_type TEXT NULL
+- aggregate_id UUID NULL
+- actor_user_id UUID NULL
+- correlation_id TEXT NULL
+- causation_id UUID NULL
+- payload JSONB NOT NULL
+- metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+- status outbox_event_status NOT NULL DEFAULT 'pending'
+- attempts INT NOT NULL DEFAULT 0
+- max_attempts INT NOT NULL DEFAULT 10
+- next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- locked_by TEXT NULL
+- locked_at TIMESTAMPTZ NULL
+- published_at TIMESTAMPTZ NULL
+- last_error TEXT NULL
+- occurred_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 
-【新增配置文件】
-新增：
-- backend/config/70-auth.toml
-- backend/config/75-mail.toml
-- backend/config/76-captcha.toml
+索引：
+- idx_outbox_events_pending on (status, next_attempt_at, created_at) where status in ('pending', 'publish_failed')
+- idx_outbox_events_aggregate on (aggregate_type, aggregate_id, occurred_at)
+- idx_outbox_events_correlation on (correlation_id)
+- idx_outbox_events_published_at on (published_at)
 
-70-auth.toml 至少包含：
-- issuer
-- audience
-- access_token_ttl_seconds
-- refresh_token_ttl_seconds
-- login_challenge_ttl_seconds
-- email_code_ttl_seconds
-- email_code_length
-- email_code_max_attempts
-- password_min_length
-- password_max_length
-- password_argon2_memory_cost_kib
-- password_argon2_time_cost
-- password_argon2_parallelism
-- refresh_token_bytes
-- hmac_secret
-- jwt_secret
-- access_token_blacklist_enabled
-- rate limit 配置
+3. event_handler_status:
+- processing
+- succeeded
+- failed
+- dead_lettered
+- skipped
 
-75-mail.toml 至少包含：
-- enabled
-- provider = "qq"
-- host = "smtp.qq.com"
-- port = 465
-- security = "smtps"
-- username = "${APP__MAIL__USERNAME}"
-- password = "${APP__MAIL__PASSWORD}"
-- from_email = "${APP__MAIL__FROM_EMAIL}"
-- from_name = "数据交易平台"
-- template_dir = "templates/mail"
-- timeout_seconds
+4. event_handler_runs:
+字段：
+- id UUID PRIMARY KEY DEFAULT gen_random_uuid()
+- event_id UUID NOT NULL
+- handler_name TEXT NOT NULL
+- event_type TEXT NOT NULL
+- subject TEXT NOT NULL
+- status event_handler_status NOT NULL DEFAULT 'processing'
+- attempts INT NOT NULL DEFAULT 0
+- max_attempts INT NOT NULL DEFAULT 5
+- first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- started_at TIMESTAMPTZ NULL
+- finished_at TIMESTAMPTZ NULL
+- last_error TEXT NULL
+- result JSONB NOT NULL DEFAULT '{}'::jsonb
+- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+唯一约束：
+- UNIQUE(event_id, handler_name)
+索引：
+- idx_event_handler_runs_status on (status, updated_at)
+- idx_event_handler_runs_event on (event_id)
 
-76-captcha.toml 至少包含：
-- enabled
-- length
-- width
-- height
-- ttl_seconds
-- max_attempts
-- complexity
-- image_format = "base64"
+5. dead_letter_source:
+- consumer_max_deliver
+- handler_permanent_failure
+- handler_panic
+- invalid_payload
+- manual
 
-注意：不要把任何真实 SMTP 授权码写入这些文件。
+6. dead_letter_status:
+- open
+- replaying
+- replayed
+- ignored
+- resolved
 
-【新增数据库迁移】
-新增 migration：
-- m20260512_000002_create_auth_tables.rs
+7. dead_letter_events:
+字段：
+- id UUID PRIMARY KEY DEFAULT gen_random_uuid()
+- original_event_id UUID NULL
+- original_subject TEXT NOT NULL
+- original_event_type TEXT NULL
+- original_stream TEXT NULL
+- original_consumer TEXT NULL
+- original_stream_seq BIGINT NULL
+- source dead_letter_source NOT NULL
+- status dead_letter_status NOT NULL DEFAULT 'open'
+- payload JSONB NOT NULL
+- metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+- error_message TEXT NULL
+- error_kind TEXT NULL
+- deliveries INT NULL
+- replay_count INT NOT NULL DEFAULT 0
+- last_replayed_at TIMESTAMPTZ NULL
+- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 
-创建表：
-1. users
-2. user_credentials
-3. email_verification_codes
-4. refresh_tokens
-5. auth_audit_logs
+索引：
+- idx_dead_letter_events_status on (status, created_at)
+- idx_dead_letter_events_original_event on (original_event_id)
+- idx_dead_letter_events_consumer on (original_consumer, created_at)
 
-users 要求：
-- id uuid primary key default gen_random_uuid()
-- username text not null unique
-- email text not null unique
-- email_normalized text not null unique
-- display_name text not null
-- role text not null check role in buyer/seller/admin
-- status text not null check status in active/locked/disabled/deleted
-- email_verified_at timestamptz not null
-- last_login_at timestamptz null
-- created_at/updated_at/deleted_at
+二、事件 Envelope
 
-user_credentials：
-- user_id uuid primary key references users(id)
-- password_hash text not null
-- password_updated_at
-- created_at/updated_at
+实现统一 EventEnvelope：
 
-email_verification_codes：
-- id uuid primary key
-- purpose in register/login/forgot_password/reset_password/change_password
-- user_id nullable
-- email_normalized
-- email_masked
-- code_hash
-- challenge_id nullable
-- attempts
-- max_attempts
-- expires_at
-- consumed_at nullable
-- request_ip
-- user_agent
-- request_id
-- created_at
-
-refresh_tokens：
-- id uuid primary key
-- user_id
-- session_id
-- token_hash unique
-- user_agent
-- ip_address
-- expires_at
-- revoked_at
-- revoked_reason
-- replaced_by_token_id
-- created_at
-
-auth_audit_logs：
-- id uuid primary key
-- user_id nullable
-- event_type
-- success
-- username nullable
-- email_hash nullable
-- role nullable
-- failure_code nullable
-- failure_message nullable
-- ip_address nullable
-- user_agent nullable
-- request_id nullable
-- session_id nullable
-- access_token_jti nullable
-- refresh_token_id nullable
-- challenge_id nullable
-- metadata jsonb nullable
-- created_at
-
-必须注册到 Migrator。
-
-【新增 crates】
-新增：
-1. crates/domain-user
-2. crates/app-auth
-3. crates/infra-auth
-4. crates/infra-mail
-5. crates/infra-captcha
-6. crates/infra-persistence
-
-【domain-user 要求】
-实现：
-- User
-- UserRole: Buyer/Seller/Admin
-- UserStatus: Active/Locked/Disabled/Deleted
-- Username
-- EmailAddress
-- 基础 validation
-- parse/display/serde
-
-不要依赖 axum、sea-orm、redis、api-server。
-
-【infra-auth 要求】
-实现：
-- Argon2id password hash/verify
-- JWT issue/verify
-- refresh token generate/hash
-- email code generate/hash/verify
-- HMAC-SHA256 token/code hash
-- secrecy 包装 secret
-
-JWT claims 必须包含：
-- sub
-- username
-- role
-- sid
-- jti
-- iss
-- aud
-- iat
-- exp
-
-【infra-mail 要求】
-实现：
-- QQ SMTP async mailer
-- lettre AsyncSmtpTransport
-- handlebars 模板加载
-- send template email
-- MemoryMailer 或 NoopMailer 用于测试
-
-新增模板目录：
-backend/templates/mail/
-- register_code.subject.hbs
-- register_code.html.hbs
-- login_code.subject.hbs
-- login_code.html.hbs
-- password_reset.subject.hbs
-- password_reset.html.hbs
-- password_change.subject.hbs
-- password_change.html.hbs
-
-【infra-captcha 要求】
-实现：
-- create captcha
-- 返回 captcha_id + image_base64 + expires_in
-- Redis 保存 answer_hash
-- verify captcha
-- 成功后删除
-- 失败 attempts + 1
-- 超过 max_attempts 后失败
-- 过期失败
-
-Redis key：
-- auth:captcha:{captcha_id}
-
-【Redis blacklist 要求】
-登出时：
-- 解析 access token jti 和 exp
-- Redis 写 auth:blacklist:access:{jti}
-- TTL = access token 剩余有效期
-
-认证中间件：
-- 每次校验 access token 时检查 blacklist
-- 如果 jti 已存在，返回 401
-
-【infra-persistence 要求】
-实现 SeaORM entities 和 repositories：
-entities:
-- users
-- user_credentials
-- email_verification_codes
-- refresh_tokens
-- auth_audit_logs
-
-repositories:
-- user_repository
-- credential_repository
-- email_code_repository
-- refresh_token_repository
-- auth_audit_repository
-
-Repository 方法应尽量接收 impl ConnectionTrait，以兼容普通连接和事务。
-
-【app-auth 要求】
-定义 ports traits：
-- UserRepository
-- CredentialRepository
-- EmailCodeRepository
-- RefreshTokenRepository
-- AuthAuditRepository
-- PasswordHasher
-- TokenIssuer
-- RefreshTokenGenerator
-- VerificationCodeGenerator
-- Mailer
-- CaptchaVerifier
-- RateLimiter
-- AccessTokenBlacklist
-
-实现 AuthService：
-- create_captcha
-- send_register_email_code
-- register
-- login_start
-- login_verify
-- refresh
-- logout
-- me
-- send_forgot_password_email_code
-- reset_password
-- send_change_password_email_code
-- change_password
-- my_auth_audit_logs
-- admin_auth_audit_logs
-
-所有写多表的场景必须使用事务：
-- register
-- login_verify
-- refresh
-- logout
-- reset_password
-- change_password
-
-【API 路由要求】
-新增：
-- crates/api-server/src/routes/auth.rs
-- crates/api-server/src/openapi/auth.rs
-- crates/api-server/src/extractors/current_user.rs 或 middleware/auth.rs
-
-注册路由：
-公开：
-- GET  /api/v1/auth/captcha
-- POST /api/v1/auth/register/email-code
-- POST /api/v1/auth/register
-- POST /api/v1/auth/login/start
-- POST /api/v1/auth/login/verify
-- POST /api/v1/auth/refresh
-- POST /api/v1/auth/password/forgot/email-code
-- POST /api/v1/auth/password/reset
-
-需要登录：
-- GET  /api/v1/auth/me
-- POST /api/v1/auth/logout
-- POST /api/v1/auth/password/change/email-code
-- POST /api/v1/auth/password/change
-- GET  /api/v1/auth/audit-logs
-
-需要 admin：
-- GET /api/v1/admin/auth/audit-logs
-
-【角色保护要求】
-实现：
-- CurrentUser
-- BuyerUser 或 require buyer
-- SellerUser 或 require seller
-- AdminUser 或 require admin
-
-本阶段 auth 模块至少要用 AdminUser 保护 /api/v1/admin/auth/audit-logs。
-不需要实现 buyer/seller 业务接口，但要提供可复用 extractor 或 guard。
-
-【OpenAPI 要求】
-必须参考现有：
-- crates/api-server/src/openapi/health.rs
-- crates/api-server/src/routes/health.rs
-
-新增：
-- crates/api-server/src/openapi/auth.rs
+字段：
+- event_id: Uuid
+- event_type: String
+- event_version: i32
+- subject: String
+- occurred_at: DateTime
+- producer: String
+- tenant_id: Option<Uuid>
+- actor_user_id: Option<Uuid>
+- correlation_id: Option<String>
+- causation_id: Option<Uuid>
+- aggregate_type: Option<String>
+- aggregate_id: Option<Uuid>
+- payload: serde_json::Value
+- metadata: serde_json::Value
 
 要求：
-1. 所有 Auth 请求/响应 DTO derive utoipa::ToSchema。
-2. 所有 auth handler 使用 #[utoipa::path]。
-3. protected 接口加 security(("bearerAuth" = []))。
-4. OpenAPIDoc 必须注册 Auth paths。
-5. OpenAPIDoc 必须注册 Auth schemas。
-6. OpenAPIDoc 必须注册 bearerAuth security scheme。
-7. Swagger UI 必须显示 Auth tag。
-8. Swagger UI 必须有 Authorize 输入 Bearer token 的能力。
-9. 不要创建第二个 Swagger UI。
-10. 保持现有 health OpenAPI 不被破坏。
-11. cargo run -p cli -- openapi 导出的文档必须包含 Auth 接口。
+- serde serialize/deserialize
+- 单元测试覆盖 JSON roundtrip
+- event_type 和 subject 不允许为空
+- event_version >= 1
 
-【响应和错误要求】
-使用现有 api-server error 模型。
-认证错误映射：
-- invalid credentials -> 401
-- invalid captcha -> 400 或 422
-- invalid email code -> 400 或 422
-- token expired -> 401
-- token blacklisted -> 401
-- permission denied -> 403
-- email already registered -> 409
-- username already registered -> 409
-- too many attempts -> 429
-- internal mail/db/redis failure -> 500
+三、Outbox Writer
 
-不要泄露：
-- 密码
-- 邮箱验证码
-- 图片验证码答案
-- token 明文
-- refresh token hash
-- SMTP 密码
-- 数据库底层错误细节
+实现 OutboxWriter trait：
 
-【审计要求】
-所有关键事件都要写 auth_audit_logs：
-- captcha_created
-- captcha_verified
-- register_email_code_sent
-- register_succeeded
-- register_failed
-- login_password_verified
-- login_email_code_sent
-- login_succeeded
-- login_failed
-- refresh_succeeded
-- refresh_failed
-- logout_succeeded
-- logout_failed
-- access_token_blacklisted
-- forgot_password_code_sent
-- reset_password_succeeded
-- reset_password_failed
-- change_password_succeeded
-- change_password_failed
+- append_in_tx(tx, NewOutboxEvent) -> Result<Uuid>
+- 必须支持在业务数据库 transaction 内写 outbox_events
+- transaction rollback 时 outbox event 必须回滚
+- transaction commit 时 outbox event 必须落库
 
-审计中不要存敏感明文。邮箱只存 hash 或 masked。
+NewOutboxEvent 包含：
+- event_type
+- event_version
+- subject
+- aggregate_type
+- aggregate_id
+- actor_user_id
+- correlation_id
+- causation_id
+- payload
+- metadata
 
-【测试要求】
-至少补充：
-1. domain-user 单元测试：
-   - role parse/display
-   - email normalize
-   - username validation
+四、Outbox Relay
 
-2. infra-auth 测试：
-   - password hash/verify
-   - jwt issue/verify
-   - refresh token hash
-   - email code hash
+实现 relay runtime：
 
-3. infra-mail 测试：
-   - handlebars 模板渲染
-   - MemoryMailer 发送记录
+1. 支持配置：
+- batch_size
+- poll_interval_ms
+- worker_id
+- max_attempts
+- nats_url
+- stream_name
+- environment
 
-4. infra-captcha 测试：
-   - generate
-   - verify success
-   - verify failure
-   - attempts limit
-   - expire
+2. 领取 pending events 使用 SQL：
+WITH picked AS (
+    SELECT id
+    FROM outbox_events
+    WHERE status IN ('pending', 'publish_failed')
+      AND next_attempt_at <= now()
+      AND attempts < max_attempts
+    ORDER BY created_at ASC
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE outbox_events o
+SET
+    status = 'publishing',
+    locked_by = $2,
+    locked_at = now(),
+    attempts = attempts + 1,
+    updated_at = now()
+FROM picked
+WHERE o.id = picked.id
+RETURNING o.*;
 
-5. infra-persistence 测试：
-   - create user
-   - create credential
-   - email code consume
-   - refresh token rotation
-   - audit insert/query
+3. 发布到 NATS JetStream：
+- subject 使用 outbox_events.subject
+- payload 使用 EventEnvelope JSON
+- header Nats-Msg-Id = outbox_events.id
+- 等待 publish ack
 
-6. app-auth 测试：
-   - register full flow
-   - register duplicate email
-   - login start
-   - login verify
-   - refresh rotation
-   - logout blacklist
-   - forgot/reset password
-   - change password
-   - admin audit query permission
+4. 发布成功：
+- status = published
+- published_at = now()
+- last_error = null
+- updated_at = now()
 
-7. api-server 测试：
-   - public auth route works
-   - /auth/me no token returns 401
-   - blacklisted token returns 401
-   - admin audit non-admin returns 403
-   - OpenAPI contains Auth paths and bearerAuth
+5. 发布失败：
+- status = publish_failed
+- last_error = error string
+- next_attempt_at = now() + backoff
+- updated_at = now()
 
-【质量门禁】
-完成后必须执行：
-- cargo fmt --all -- --check
-- cargo check --workspace
-- cargo test --workspace
-- cargo clippy --workspace --all-targets -- -D warnings
-- cargo run -p cli -- openapi
+6. 超过 max_attempts：
+- status = discarded
+- 写 dead_letter_events source = manual 或 handler_panic 中更合适的类型
+- 不再自动发布
 
-如果 serve/db status 依赖本地 Postgres/Redis，请在结果中说明是否执行以及原因。
+五、NATS JetStream Admin
 
-【最终交付】
-完成后请输出：
-1. 修改/新增文件清单；
-2. 新增 crates 说明；
-3. 新增配置文件说明；
-4. 新增数据库表说明；
-5. 新增接口清单；
-6. OpenAPI / Swagger UI 注册说明；
-7. 安全设计说明；
-8. 审计设计说明；
-9. 测试覆盖说明；
-10. 质量门禁结果；
-11. 下一阶段建议：公开数据产品门户 API、买家订单、卖家数据产品发布、管理员审核。
+实现 infra-nats admin：
 
-现在开始实现。优先保证代码可编译、测试通过、OpenAPI 正常导出、Swagger UI 可展示 Auth 接口。
+1. 创建 stream HERMES_EVENTS：
+- subjects: hermes.{env}.>
+- storage: file
+- retention: limits
+- duplicate_window: 10m
+- max_age: 开发可 7d
+- replicas: 开发 1
+
+2. 创建 stream HERMES_DLQ：
+- subjects: hermes.{env}.dlq.>
+- storage: file
+- retention: limits
+- max_age: 开发 30d
+- replicas: 开发 1
+
+3. 创建 durable pull consumers：
+- email-worker: hermes.{env}.email.>, max_deliver 5, ack_wait 60s
+- audit-worker: hermes.{env}.audit.>, max_deliver 5, ack_wait 30s
+- chain-worker: hermes.{env}.chain.>, max_deliver 8, ack_wait 120s
+- quality-worker: hermes.{env}.quality.>, max_deliver 5, ack_wait 300s
+- file-worker: hermes.{env}.file.>, max_deliver 5, ack_wait 300s
+
+4. CLI 支持：
+cargo run -p cli-main -- nats init
+
+六、Worker Runtime
+
+实现 EventHandler trait：
+
+#[async_trait::async_trait]
+pub trait EventHandler: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn interested_subjects(&self) -> &'static [&'static str];
+
+    async fn handle(
+        &self,
+        ctx: HandlerContext,
+        event: EventEnvelope,
+    ) -> Result<HandlerResult, HandlerError>;
+}
+
+HandlerResult：
+- Succeeded(serde_json::Value)
+- Skipped(String)
+
+HandlerError：
+- Transient(String)
+- Permanent(String)
+- InvalidPayload(String)
+
+实现 HandlerRegistry：
+- register(handler)
+- find_by_event_type 或 find_by_subject
+- 不允许重复 handler name
+
+Worker 消费逻辑：
+1. 从 durable pull consumer 拉取消息。
+2. 解析 EventEnvelope。
+3. 根据 subject/event_type 找 handler。
+4. 在 event_handler_runs 中做幂等。
+5. 如果 event_id + handler_name 已 succeeded，直接 ack。
+6. 如果未处理，执行 handler。
+7. 成功：
+   - event_handler_runs.status = succeeded
+   - ack
+8. transient failure：
+   - event_handler_runs.status = failed
+   - 记录 last_error
+   - nack 或不 ack，等待重投
+9. permanent failure / invalid payload：
+   - 写 dead_letter_events
+   - event_handler_runs.status = dead_lettered
+   - ack 或 term，避免无限重试
+10. handler panic 必须捕获，不允许 worker 整体崩溃。
+
+七、Stub Handlers
+
+实现以下 stub handler，用于验证基础设施：
+- EmailSendRequestedHandler
+  subject: hermes.{env}.email.send.v1
+  行为：只记录日志，不发真实邮件
+- AuditAppendRequestedHandler
+  subject: hermes.{env}.audit.append.v1
+  行为：只记录日志或写入简单审计 stub
+- ChainAnchorRequestedHandler
+  subject: hermes.{env}.chain.anchor.requested.v1
+  行为：只记录日志，不真实上链
+- QualityProfileRequestedHandler
+  subject: hermes.{env}.quality.profile.requested.v1
+  行为：只记录日志，不真实检测
+- FileScanRequestedHandler
+  subject: hermes.{env}.file.scan.requested.v1
+  行为：只记录日志，不真实扫描
+
+所有 stub handler 必须明确 TODO 注释，说明后续接入真实业务模块。
+
+八、DLQ Watcher
+
+实现 dlq watcher：
+1. 监听 JetStream advisory：
+   $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.{stream}.{consumer}
+2. 解析 advisory payload，获取：
+   - stream
+   - consumer
+   - stream_seq
+   - deliveries
+3. 根据 stream_seq 从原 stream 获取原始消息。
+4. 写入 dead_letter_events：
+   - source = consumer_max_deliver
+   - original_stream
+   - original_consumer
+   - original_stream_seq
+   - deliveries
+   - payload
+   - metadata
+5. 发布到 HERMES_DLQ：
+   subject = hermes.{env}.dlq.{consumer}
+6. 避免重复 DLQ 记录，可以通过 original_stream + original_consumer + original_stream_seq 做应用层去重，必要时增加唯一索引。
+
+九、CLI
+
+扩展 cli-main 或已有 CLI：
+- nats init
+- outbox list --status pending
+- outbox show <event_id>
+- outbox replay <event_id>
+- dlq list --status open
+- dlq show <dlq_id>
+- dlq replay <dlq_id>
+- dlq ignore <dlq_id> --reason "... "
+
+十、配置
+
+新增配置文件或环境变量：
+- NATS_URL
+- NATS_ENVIRONMENT=dev
+- OUTBOX_RELAY_ENABLED=true
+- OUTBOX_RELAY_BATCH_SIZE=50
+- OUTBOX_RELAY_POLL_INTERVAL_MS=1000
+- WORKER_ENABLED=true
+- WORKER_CONSUMER=email-worker
+- WORKER_CONCURRENCY=4
+- DLQ_WATCHER_ENABLED=true
+- WORKER_HEALTH_ADDR=0.0.0.0:18081
+
+十一、可观测
+
+所有日志必须使用 tracing，并包含：
+- event_id
+- event_type
+- subject
+- handler_name
+- correlation_id
+- attempts
+- stream
+- consumer
+- stream_seq
+- duration_ms
+- error_kind
+
+暴露 metrics：
+- outbox_pending_total
+- outbox_publish_success_total
+- outbox_publish_failed_total
+- outbox_publish_duration_ms
+- worker_message_received_total
+- worker_message_succeeded_total
+- worker_message_failed_total
+- worker_message_dead_lettered_total
+- worker_handler_duration_ms
+- dlq_open_total
+- dlq_replay_total
+
+worker-main 暴露：
+- GET /healthz
+- GET /readyz
+- GET /metrics
+
+readyz 至少检查：
+- PostgreSQL 连接
+- NATS 连接
+- HERMES_EVENTS stream 存在
+- HERMES_DLQ stream 存在
+- 必要 consumer 存在
+
+十二、测试要求
+
+必须实现单元测试和集成测试，至少覆盖：
+1. EventEnvelope JSON roundtrip。
+2. OutboxWriter 在 transaction commit 后写入事件。
+3. OutboxWriter 在 transaction rollback 后不写入事件。
+4. relay 能把 pending event 发布到 NATS 并标记 published。
+5. relay 在 NATS 不可用时标记 publish_failed 并设置 next_attempt_at。
+6. 多 relay 并发使用 FOR UPDATE SKIP LOCKED 不重复领取同一事件。
+7. worker 消费成功后写 event_handler_runs.succeeded 并 ack。
+8. 同一个 event_id + handler_name 重复投递时不重复执行 handler。
+9. transient failure 会触发 retry。
+10. permanent failure 会写 dead_letter_events。
+11. 超过 max_deliver 后 dlq watcher 能写 dead_letter_events。
+12. dlq replay 能重新发布事件。
+
+十三、文档
+
+新增 docs/asynchronous-infrastructure.md，内容包括：
+- 架构图，允许用 Mermaid
+- outbox 模式说明
+- NATS stream / consumer 说明
+- 数据库表说明
+- 事件命名规范
+- handler 开发规范
+- DLQ 处理流程
+- 本地启动步骤
+- 常见故障排查
+
+十四、Go Worker 预留
+
+可以新增 workers/go/README.md，说明未来 Go worker 必须遵守：
+- 使用同一 EventEnvelope JSON schema
+- 使用同一 NATS subject
+- 使用 event_handler_runs 做幂等
+- 成功 ack
+- 临时失败 nack
+- 永久失败写 dead_letter_events 并 ack/term
+
+不要在本阶段强制实现 Go worker，除非当前仓库已有明确需要。
+
+十五、最终验收
+
+完成后必须确保：
+- cargo fmt --all 通过
+- cargo clippy --workspace --all-targets -- -D warnings 通过
+- cargo test --workspace 通过
+- docker-compose 本地 PostgreSQL + NATS JetStream 环境下，至少能完成：
+  1. 写 outbox event
+  2. relay 发布到 NATS
+  3. worker 消费
+  4. event_handler_runs 记录 succeeded
+  5. 故意失败进入 DLQ
+  6. DLQ replay 成功
+
+请在实现过程中保持小步提交，优先保证编译和测试，不要一次性大规模改动认证模块或其他业务模块。
+第一轮只实现 Rust 版本 worker，不引入 Go；Go 只预留目录和协议说明。

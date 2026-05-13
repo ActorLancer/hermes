@@ -60,6 +60,34 @@ pub struct NatsConfig {
     pub url: String,
     pub host_port: u16,
     pub monitor_host_port: u16,
+    pub environment: String,
+    pub stream_events: String,
+    pub stream_dlq: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct OutboxRelayConfig {
+    pub enabled: bool,
+    pub batch_size: u64,
+    pub poll_interval_ms: u64,
+    pub worker_id: String,
+    pub max_attempts: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct WorkerConfig {
+    pub enabled: bool,
+    pub consumer: String,
+    pub concurrency: u64,
+    pub batch_size: u64,
+    pub health_enabled: bool,
+    pub health_addr: String,
+    pub auto_start_in_serve: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DlqWatcherConfig {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,6 +1,7 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use api_server::openapi::OpenApiOutputFormat;
+use app_outbox::OutboxEventStatus;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sea_orm_cli::MigrateSubcommands;
 
@@ -19,6 +20,14 @@ pub enum Commands {
     Openapi(OpenApiArgs),
     /// Database-related tooling
     Db(DbArgs),
+    /// NATS / JetStream operations
+    Nats(NatsArgs),
+    /// Outbox operations
+    Outbox(OutboxArgs),
+    /// Dead letter queue operations
+    Dlq(DlqArgs),
+    /// Worker runtime
+    Worker(WorkerArgs),
 }
 
 #[derive(Debug, Args, Default)]
@@ -29,12 +38,27 @@ pub struct ServeArgs {
     /// Override bind port from config
     #[arg(long)]
     pub port: Option<u16>,
+    /// Start async workers together with API process
+    #[arg(long, default_value_t = false)]
+    pub with_workers: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct OpenApiArgs {
     #[command(subcommand)]
     pub command: OpenApiCommands,
+}
+
+#[derive(Debug, Args)]
+pub struct NatsArgs {
+    #[command(subcommand)]
+    pub command: NatsCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NatsCommands {
+    /// Initialize JetStream streams and consumers
+    Init,
 }
 
 #[derive(Debug, Subcommand)]
@@ -102,6 +126,115 @@ pub struct OpenApiExportArgs {
     /// Output directory
     #[arg(long, default_value = "openapi")]
     pub output_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct OutboxArgs {
+    #[command(subcommand)]
+    pub command: OutboxCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutboxCommands {
+    List(OutboxListArgs),
+    Show(OutboxShowArgs),
+    Replay(OutboxReplayArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OutboxListArgs {
+    #[arg(long, value_enum)]
+    pub status: Option<CliOutboxStatus>,
+    #[arg(long, default_value_t = 100)]
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliOutboxStatus {
+    Pending,
+    Publishing,
+    Published,
+    PublishFailed,
+    Discarded,
+}
+
+impl From<CliOutboxStatus> for OutboxEventStatus {
+    fn from(value: CliOutboxStatus) -> Self {
+        match value {
+            CliOutboxStatus::Pending => OutboxEventStatus::Pending,
+            CliOutboxStatus::Publishing => OutboxEventStatus::Publishing,
+            CliOutboxStatus::Published => OutboxEventStatus::Published,
+            CliOutboxStatus::PublishFailed => OutboxEventStatus::PublishFailed,
+            CliOutboxStatus::Discarded => OutboxEventStatus::Discarded,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct OutboxShowArgs {
+    pub event_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct OutboxReplayArgs {
+    pub event_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct DlqArgs {
+    #[command(subcommand)]
+    pub command: DlqCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DlqCommands {
+    List(DlqListArgs),
+    Show(DlqShowArgs),
+    Replay(DlqReplayArgs),
+    Ignore(DlqIgnoreArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DlqListArgs {
+    #[arg(long)]
+    pub status: Option<String>,
+    #[arg(long, default_value_t = 100)]
+    pub limit: i64,
+}
+
+#[derive(Debug, Args)]
+pub struct DlqShowArgs {
+    pub dlq_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct DlqReplayArgs {
+    pub dlq_id: String,
+    #[arg(long)]
+    pub subject: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DlqIgnoreArgs {
+    pub dlq_id: String,
+    #[arg(long)]
+    pub reason: String,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerArgs {
+    #[arg(long, value_enum, default_value_t = WorkerRoleArg::All)]
+    pub role: WorkerRoleArg,
+    #[arg(long)]
+    pub consumer: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum WorkerRoleArg {
+    Relay,
+    Consumer,
+    Dlq,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

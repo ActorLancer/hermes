@@ -28,6 +28,9 @@ pub struct AppConfig {
     pub mail: MailConfig,
     pub captcha: CaptchaConfig,
     pub nats: NatsConfig,
+    pub outbox_relay: OutboxRelayConfig,
+    pub worker: WorkerConfig,
+    pub dlq_watcher: DlqWatcherConfig,
     pub storage: StorageConfig,
     pub smtp: SmtpConfig,
     pub chain: ChainConfig,
@@ -234,6 +237,38 @@ impl AppConfig {
             .set_default("nats.host_port", 14222)
             .map_err(ConfigError::Build)?
             .set_default("nats.monitor_host_port", 18222)
+            .map_err(ConfigError::Build)?
+            .set_default("nats.environment", "dev")
+            .map_err(ConfigError::Build)?
+            .set_default("nats.stream_events", "HERMES_EVENTS")
+            .map_err(ConfigError::Build)?
+            .set_default("nats.stream_dlq", "HERMES_DLQ")
+            .map_err(ConfigError::Build)?
+            .set_default("outbox_relay.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("outbox_relay.batch_size", 50)
+            .map_err(ConfigError::Build)?
+            .set_default("outbox_relay.poll_interval_ms", 1000)
+            .map_err(ConfigError::Build)?
+            .set_default("outbox_relay.worker_id", "relay-local")
+            .map_err(ConfigError::Build)?
+            .set_default("outbox_relay.max_attempts", 10)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.consumer", "email-worker")
+            .map_err(ConfigError::Build)?
+            .set_default("worker.concurrency", 4)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.batch_size", 32)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.health_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.health_addr", "0.0.0.0:18081")
+            .map_err(ConfigError::Build)?
+            .set_default("worker.auto_start_in_serve", false)
+            .map_err(ConfigError::Build)?
+            .set_default("dlq_watcher.enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("storage.minio_root_user", "minioadmin")
             .map_err(ConfigError::Build)?
@@ -580,6 +615,41 @@ impl AppConfig {
         builder = override_if_set(builder, "NATS_HOST_PORT", "nats.host_port")?;
         builder = override_if_set(builder, "NATS_MONITOR_HOST_PORT", "nats.monitor_host_port")?;
         builder = override_if_set(builder, "NATS_URL", "nats.url")?;
+        builder = override_if_set(builder, "NATS_ENVIRONMENT", "nats.environment")?;
+        builder = override_if_set(builder, "NATS_STREAM_EVENTS", "nats.stream_events")?;
+        builder = override_if_set(builder, "NATS_STREAM_DLQ", "nats.stream_dlq")?;
+
+        builder = override_if_set(builder, "OUTBOX_RELAY_ENABLED", "outbox_relay.enabled")?;
+        builder = override_if_set(
+            builder,
+            "OUTBOX_RELAY_BATCH_SIZE",
+            "outbox_relay.batch_size",
+        )?;
+        builder = override_if_set(
+            builder,
+            "OUTBOX_RELAY_POLL_INTERVAL_MS",
+            "outbox_relay.poll_interval_ms",
+        )?;
+        builder = override_if_set(builder, "OUTBOX_RELAY_WORKER_ID", "outbox_relay.worker_id")?;
+        builder = override_if_set(
+            builder,
+            "OUTBOX_RELAY_MAX_ATTEMPTS",
+            "outbox_relay.max_attempts",
+        )?;
+
+        builder = override_if_set(builder, "WORKER_ENABLED", "worker.enabled")?;
+        builder = override_if_set(builder, "WORKER_CONSUMER", "worker.consumer")?;
+        builder = override_if_set(builder, "WORKER_CONCURRENCY", "worker.concurrency")?;
+        builder = override_if_set(builder, "WORKER_BATCH_SIZE", "worker.batch_size")?;
+        builder = override_if_set(builder, "WORKER_HEALTH_ENABLED", "worker.health_enabled")?;
+        builder = override_if_set(builder, "WORKER_HEALTH_ADDR", "worker.health_addr")?;
+        builder = override_if_set(
+            builder,
+            "WORKER_AUTO_START_IN_SERVE",
+            "worker.auto_start_in_serve",
+        )?;
+
+        builder = override_if_set(builder, "DLQ_WATCHER_ENABLED", "dlq_watcher.enabled")?;
 
         builder = override_if_set(builder, "MINIO_ROOT_USER", "storage.minio_root_user")?;
         builder = override_if_set(
@@ -884,6 +954,22 @@ impl AppConfig {
         require_non_empty("nats.url", &self.nats.url)?;
         require_port("nats.host_port", self.nats.host_port)?;
         require_port("nats.monitor_host_port", self.nats.monitor_host_port)?;
+        require_non_empty("nats.environment", &self.nats.environment)?;
+        require_non_empty("nats.stream_events", &self.nats.stream_events)?;
+        require_non_empty("nats.stream_dlq", &self.nats.stream_dlq)?;
+
+        require_positive_u64("outbox_relay.batch_size", self.outbox_relay.batch_size)?;
+        require_positive_u64(
+            "outbox_relay.poll_interval_ms",
+            self.outbox_relay.poll_interval_ms,
+        )?;
+        require_positive_u64("outbox_relay.max_attempts", self.outbox_relay.max_attempts)?;
+        require_non_empty("outbox_relay.worker_id", &self.outbox_relay.worker_id)?;
+
+        require_non_empty("worker.consumer", &self.worker.consumer)?;
+        require_positive_u64("worker.concurrency", self.worker.concurrency)?;
+        require_positive_u64("worker.batch_size", self.worker.batch_size)?;
+        require_non_empty("worker.health_addr", &self.worker.health_addr)?;
 
         require_non_empty("storage.minio_root_user", &self.storage.minio_root_user)?;
         require_non_empty(

@@ -1,0 +1,23 @@
+[nats]
+environment = "dev"
+stream_events = "HERMES_EVENTS"
+stream_dlq = "HERMES_DLQ"
+
+[outbox_relay]
+enabled = true
+batch_size = 50
+poll_interval_ms = 1000
+worker_id = "relay-dev"
+max_attempts = 10
+
+[worker]
+enabled = true
+consumer = "email-worker"
+concurrency = 4
+batch_size = 32
+health_enabled = true
+health_addr = "0.0.0.0:18081"
+auto_start_in_serve = false
+
+[dlq_watcher]
+enabled = true

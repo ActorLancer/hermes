@@ -1,0 +1,28 @@
+[package]
+name = "worker-main"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-worker = { path = "../app-worker" }
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+infra-nats = { path = "../infra-nats" }
+infra-outbox-pg = { path = "../infra-outbox-pg" }
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+clap.workspace = true
+sqlx.workspace = true
+futures-util.workspace = true
+
+[lib]
+name = "worker_main"
+path = "src/lib.rs"
+
+[[bin]]
+name = "worker-main"
+path = "src/main.rs"

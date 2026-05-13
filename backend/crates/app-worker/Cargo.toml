@@ -1,0 +1,21 @@
+[package]
+name = "app-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-outbox = { path = "../app-outbox" }
+domain-events = { path = "../domain-events" }
+infra-nats = { path = "../infra-nats" }
+infra-outbox-pg = { path = "../infra-outbox-pg" }
+async-trait.workspace = true
+async-nats.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

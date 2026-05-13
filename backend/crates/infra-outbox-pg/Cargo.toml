@@ -1,0 +1,19 @@
+[package]
+name = "infra-outbox-pg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-outbox = { path = "../app-outbox" }
+async-trait.workspace = true
+serde_json.workspace = true
+sea-orm.workspace = true
+sqlx.workspace = true
+time.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

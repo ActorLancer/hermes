@@ -2,6 +2,7 @@ use anyhow::Context;
 use infra_config::AppConfig;
 use infra_observability::{init::init_observability, panic::install_panic_hook};
 use tracing::info;
+use worker_main::WorkerRole;
 
 use crate::cli::ServeArgs;
 
@@ -29,6 +30,15 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     );
 
     info!(address = %config.bind_addr(), "http server listening");
+
+    if args.with_workers || config.worker.auto_start_in_serve {
+        let worker_cfg = config.clone();
+        tokio::spawn(async move {
+            if let Err(err) = worker_main::run_embedded(worker_cfg, WorkerRole::All, None).await {
+                tracing::error!(error = %err, "embedded worker runtime exited unexpectedly");
+            }
+        });
+    }
 
     api_server::app::run(config).await
 }

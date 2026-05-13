@@ -1,0 +1,357 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use anyhow::Context;
+use app_worker::{
+    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
+    EmailSendRequestedHandler, FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT,
+    OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once,
+    run_dlq_watcher_once, run_relay_loop_once,
+};
+use axum::{Json, Router, routing::get};
+use futures_util::future::join_all;
+use infra_config::AppConfig;
+use infra_db::connect_database;
+use infra_nats::{ConsumerSpec, JetStreamAdmin, NatsRuntime, StreamSpec};
+use infra_outbox_pg::PgOutboxRepository;
+use tokio::{net::TcpListener, time};
+use tracing::error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRole {
+    Relay,
+    Consumer,
+    Dlq,
+    All,
+}
+
+impl WorkerRole {
+    pub fn includes_relay(self) -> bool {
+        matches!(self, Self::Relay | Self::All)
+    }
+    pub fn includes_consumer(self) -> bool {
+        matches!(self, Self::Consumer | Self::All)
+    }
+    pub fn includes_dlq(self) -> bool {
+        matches!(self, Self::Dlq | Self::All)
+    }
+}
+
+#[derive(Clone)]
+struct HealthState {
+    metrics: Arc<WorkerMetrics>,
+    pool: sqlx::PgPool,
+    nats: NatsRuntime,
+    events_stream: String,
+    dlq_stream: String,
+    consumers: Arc<Vec<String>>,
+}
+
+pub async fn run(
+    config: AppConfig,
+    role: WorkerRole,
+    consumer_name: Option<String>,
+) -> anyhow::Result<()> {
+    run_embedded(config, role, consumer_name).await
+}
+
+pub async fn run_embedded(
+    config: AppConfig,
+    role: WorkerRole,
+    consumer_name: Option<String>,
+) -> anyhow::Result<()> {
+    let db = connect_database(&config.database)
+        .await
+        .context("worker connect db failed")?;
+    let pool = db
+        .sqlx
+        .clone()
+        .context("worker requires database.enable_sqlx_pool=true")?;
+
+    let nats = NatsRuntime::connect(&config.nats.url)
+        .await
+        .context("worker connect nats failed")?;
+
+    let env = config.nats.environment.clone();
+    let events_stream_name = config.nats.stream_events.clone();
+    let dlq_stream_name = config.nats.stream_dlq.clone();
+
+    let admin = JetStreamAdmin::new(nats.clone());
+    admin
+        .init(
+            StreamSpec {
+                name: events_stream_name.clone(),
+                subjects: default_event_subjects(&env),
+                max_age: Duration::from_secs(7 * 24 * 3600),
+                duplicate_window: Duration::from_secs(600),
+            },
+            StreamSpec {
+                name: dlq_stream_name.clone(),
+                subjects: vec![format!("hermes.{env}.dlq.>")],
+                max_age: Duration::from_secs(30 * 24 * 3600),
+                duplicate_window: Duration::from_secs(600),
+            },
+            &default_consumers(&env, &events_stream_name),
+        )
+        .await
+        .context("worker init jetstream failed")?;
+
+    let repo = PgOutboxRepository::new(pool.clone());
+    let metrics = Arc::new(WorkerMetrics::default());
+
+    let mut registry = HandlerRegistry::default();
+    registry
+        .register(Arc::new(EmailSendRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(AuditAppendRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(ChainAnchorRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(QualityProfileRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(FileScanRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+
+    let consumer = consumer_name.unwrap_or_else(|| config.worker.consumer.clone());
+
+    let health_state = HealthState {
+        metrics: metrics.clone(),
+        pool: pool.clone(),
+        nats: nats.clone(),
+        events_stream: events_stream_name.clone(),
+        dlq_stream: dlq_stream_name.clone(),
+        consumers: Arc::new(
+            default_consumers(&env, &events_stream_name)
+                .into_iter()
+                .map(|c| c.durable_name)
+                .collect(),
+        ),
+    };
+
+    if config.worker.health_enabled {
+        let addr: SocketAddr = config
+            .worker
+            .health_addr
+            .parse()
+            .context("invalid worker health addr")?;
+        let app = Router::new()
+            .route("/healthz", get(healthz))
+            .route("/readyz", get(readyz))
+            .route("/metrics", get(metrics_handler))
+            .with_state(health_state);
+        tokio::spawn(async move {
+            match TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    if let Err(e) = axum::serve(listener, app).await {
+                        error!(error=%e, "worker health server exited");
+                    }
+                }
+                Err(e) => error!(error=%e, "worker health bind failed"),
+            }
+        });
+    }
+
+    let relay_repo = repo.clone();
+    let relay_nats = nats.clone();
+    let relay_metrics = metrics.clone();
+    let relay_cfg = OutboxRelayConfig {
+        batch_size: config.outbox_relay.batch_size as i64,
+        worker_id: config.outbox_relay.worker_id.clone(),
+        max_attempts: config.outbox_relay.max_attempts,
+    };
+
+    let pool_consumer = pool.clone();
+    let nats_consumer = nats.clone();
+    let registry_consumer = registry.clone();
+    let metrics_consumer = metrics.clone();
+    let runtime_cfg = ConsumerRuntimeConfig {
+        stream_name: events_stream_name,
+        consumer_name: consumer,
+        max_messages: config.worker.batch_size as usize,
+    };
+
+    let pool_dlq = pool.clone();
+    let nats_dlq = nats.clone();
+    let env_dlq = env.clone();
+    let mut dlq_subscription = if role.includes_dlq() && config.dlq_watcher.enabled {
+        Some(
+            nats.client
+                .subscribe(JS_ADVISORY_SUBJECT)
+                .await
+                .context("worker subscribe dlq advisory failed")?,
+        )
+    } else {
+        None
+    };
+
+    loop {
+        if role.includes_relay() && config.outbox_relay.enabled {
+            if let Err(e) =
+                run_relay_loop_once(&relay_repo, &relay_nats, &relay_metrics, &relay_cfg).await
+            {
+                error!(error=%e, "relay loop failed");
+            }
+        }
+
+        if role.includes_consumer() && config.worker.enabled {
+            let concurrency = config.worker.concurrency.max(1) as usize;
+            let mut tasks = Vec::with_capacity(concurrency);
+            for _ in 0..concurrency {
+                tasks.push(run_consumer_loop_once(
+                    &pool_consumer,
+                    &nats_consumer,
+                    &registry_consumer,
+                    &metrics_consumer,
+                    &runtime_cfg,
+                ));
+            }
+            for res in join_all(tasks).await {
+                if let Err(e) = res {
+                    error!(error=%e, "consumer loop failed");
+                }
+            }
+        }
+
+        if role.includes_dlq() && config.dlq_watcher.enabled {
+            if let Some(ref mut sub) = dlq_subscription {
+                if let Err(e) = run_dlq_watcher_once(&pool_dlq, &nats_dlq, &env_dlq, sub, 100).await
+                {
+                    error!(error=%e, "dlq watcher loop failed");
+                }
+            } else {
+                error!("dlq watcher is enabled but advisory subscription is missing");
+            }
+        }
+
+        time::sleep(Duration::from_millis(config.outbox_relay.poll_interval_ms)).await;
+    }
+}
+
+fn default_event_subjects(env: &str) -> Vec<String> {
+    vec![
+        format!("hermes.{env}.email.>"),
+        format!("hermes.{env}.audit.>"),
+        format!("hermes.{env}.chain.>"),
+        format!("hermes.{env}.quality.>"),
+        format!("hermes.{env}.file.>"),
+    ]
+}
+
+fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
+    vec![
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "email-worker".to_string(),
+            filter_subject: format!("hermes.{env}.email.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(60),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "audit-worker".to_string(),
+            filter_subject: format!("hermes.{env}.audit.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(30),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "chain-worker".to_string(),
+            filter_subject: format!("hermes.{env}.chain.>"),
+            max_deliver: 8,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "quality-worker".to_string(),
+            filter_subject: format!("hermes.{env}.quality.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(300),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "file-worker".to_string(),
+            filter_subject: format!("hermes.{env}.file.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(300),
+        },
+    ]
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"status":"ok"}))
+}
+
+async fn readyz(
+    axum::extract::State(state): axum::extract::State<HealthState>,
+) -> Json<serde_json::Value> {
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+
+    let admin = JetStreamAdmin::new(state.nats.clone());
+    let events_stream_ok = admin.stream_exists(&state.events_stream).await;
+    let dlq_stream_ok = admin.stream_exists(&state.dlq_stream).await;
+
+    let mut missing_consumers = Vec::new();
+    for consumer in state.consumers.iter() {
+        if !admin
+            .consumer_exists(&state.events_stream, consumer.as_str())
+            .await
+        {
+            missing_consumers.push(consumer.clone());
+        }
+    }
+
+    let ready = db_ok && events_stream_ok && dlq_stream_ok && missing_consumers.is_empty();
+    Json(serde_json::json!({
+        "status": if ready { "ok" } else { "error" },
+        "checks": {
+            "database": if db_ok { "ok" } else { "error" },
+            "events_stream": if events_stream_ok { "ok" } else { "error" },
+            "dlq_stream": if dlq_stream_ok { "ok" } else { "error" },
+            "consumers": if missing_consumers.is_empty() { "ok" } else { "error" }
+        },
+        "missing_consumers": missing_consumers
+    }))
+}
+
+async fn metrics_handler(axum::extract::State(state): axum::extract::State<HealthState>) -> String {
+    if let Ok(open) = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM dead_letter_events WHERE status = 'open'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    {
+        WorkerMetrics::set(&state.metrics.dlq_open_total, open.max(0) as u64);
+    }
+
+    if let Ok(replayed_total) = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(SUM(replay_count), 0) FROM dead_letter_events",
+    )
+    .fetch_one(&state.pool)
+    .await
+    {
+        WorkerMetrics::set(
+            &state.metrics.dlq_replay_total,
+            replayed_total.max(0) as u64,
+        );
+    }
+
+    let admin = JetStreamAdmin::new(state.nats.clone());
+    let mut lag_total: u64 = 0;
+    for consumer in state.consumers.iter() {
+        if let Ok(pending) = admin
+            .consumer_pending(&state.events_stream, consumer.as_str())
+            .await
+        {
+            lag_total = lag_total.saturating_add(pending);
+        }
+    }
+    WorkerMetrics::set(&state.metrics.nats_consumer_lag, lag_total);
+
+    state.metrics.render_prometheus()
+}
