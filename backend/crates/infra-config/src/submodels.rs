@@ -62,12 +62,12 @@ pub struct NatsConfig {
     pub monitor_host_port: u16,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct S3Config {
     pub endpoint: String,
     pub region: String,
     pub access_key: String,
-    pub secret_key: String,
+    pub secret_key: SecretString,
     pub force_path_style: bool,
     pub bucket_data_assets: String,
     pub bucket_samples: String,
@@ -75,23 +75,23 @@ pub struct S3Config {
     pub bucket_exports: String,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
     pub minio_root_user: String,
-    pub minio_root_password: String,
+    pub minio_root_password: SecretString,
     pub minio_api_host_port: u16,
     pub minio_console_host_port: u16,
     pub s3: S3Config,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SmtpConfig {
     pub mailpit_smtp_host_port: u16,
     pub mailpit_web_host_port: u16,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_username: String,
-    pub smtp_password: String,
+    pub smtp_password: SecretString,
     pub smtp_from: String,
 }
 
@@ -103,12 +103,12 @@ pub struct ChainConfig {
     pub evm_chain_id: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SecurityConfig {
     pub jwt_access_token_ttl_seconds: u64,
     pub jwt_refresh_token_ttl_seconds: u64,
-    pub jwt_secret: String,
-    pub password_pepper: String,
+    pub jwt_secret: SecretString,
+    pub password_pepper: SecretString,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -120,7 +120,7 @@ pub struct AuthRateLimitConfig {
     pub captcha_max_attempts: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
     pub issuer: String,
     pub audience: String,
@@ -136,13 +136,13 @@ pub struct AuthConfig {
     pub password_argon2_time_cost: u32,
     pub password_argon2_parallelism: u32,
     pub refresh_token_bytes: usize,
-    pub hmac_secret: String,
-    pub jwt_secret: String,
+    pub hmac_secret: SecretString,
+    pub jwt_secret: SecretString,
     pub access_token_blacklist_enabled: bool,
     pub bootstrap_admin_username: String,
     pub bootstrap_admin_email: String,
     pub bootstrap_admin_display_name: String,
-    pub bootstrap_admin_password: String,
+    pub bootstrap_admin_password: SecretString,
     pub rate_limit: AuthRateLimitConfig,
 }
 
@@ -154,7 +154,7 @@ pub enum MailSecurity {
     Starttls,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MailConfig {
     pub enabled: bool,
     pub provider: String,
@@ -162,7 +162,7 @@ pub struct MailConfig {
     pub port: u16,
     pub security: MailSecurity,
     pub username: String,
-    pub password: String,
+    pub password: SecretString,
     pub from_email: String,
     pub from_name: String,
     pub template_dir: String,

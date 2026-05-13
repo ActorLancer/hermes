@@ -9,6 +9,7 @@ use lettre::{
     message::{Mailbox, header::ContentType},
     transport::smtp::authentication::Credentials,
 };
+use secrecy::ExposeSecret;
 use tokio::sync::Mutex;
 
 #[derive(Clone)]
@@ -37,10 +38,11 @@ impl SmtpMailer {
         };
 
         builder = builder.port(config.port);
-        if !config.username.trim().is_empty() && !config.password.trim().is_empty() {
+        if !config.username.trim().is_empty() && !config.password.expose_secret().trim().is_empty()
+        {
             builder = builder.credentials(Credentials::new(
                 config.username.clone(),
-                config.password.clone(),
+                config.password.expose_secret().to_owned(),
             ));
         }
 
@@ -215,7 +217,7 @@ mod tests {
             port: 465,
             security: MailSecurity::Smtps,
             username: "u".to_string(),
-            password: "p".to_string(),
+            password: secrecy::SecretString::from("p"),
             from_email: "from@example.com".to_string(),
             from_name: "from".to_string(),
             template_dir,
@@ -236,7 +238,7 @@ mod tests {
             port: 1025,
             security: MailSecurity::Smtp,
             username: String::new(),
-            password: String::new(),
+            password: secrecy::SecretString::from(""),
             from_email: "no-reply@example.com".to_string(),
             from_name: "from".to_string(),
             template_dir,

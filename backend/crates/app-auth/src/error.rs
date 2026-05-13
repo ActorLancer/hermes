@@ -24,6 +24,8 @@ pub enum AppAuthError {
     UsernameAlreadyRegistered,
     #[error("too many attempts")]
     TooManyAttempts,
+    #[error("account not found")]
+    AccountNotFound,
     #[error("not found")]
     NotFound,
     #[error("service unavailable: {0}")]

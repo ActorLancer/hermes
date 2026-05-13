@@ -785,63 +785,67 @@ impl AuthService {
         )
         .await;
 
-        if let Some(user) = self.users.find_by_account(&req.account).await? {
-            let code = self
-                .code_generator
-                .generate_code(self.email_code_length)
-                .await?;
-            let code_hash = self
-                .code_generator
-                .hash_code(
-                    EmailCodePurpose::ForgotPassword,
-                    &code,
-                    &user.email_normalized,
-                )
-                .await?;
-            let expires_at = OffsetDateTime::now_utc()
-                + time::Duration::seconds(self.email_code_ttl_seconds as i64);
+        let user = self
+            .users
+            .find_by_account(&req.account)
+            .await?
+            .ok_or(AppAuthError::AccountNotFound)?;
 
-            self.email_codes
-                .create_email_code(CreateEmailCodeInput {
-                    purpose: EmailCodePurpose::ForgotPassword,
-                    user_id: Some(user.id),
-                    email_normalized: user.email_normalized.clone(),
-                    email_masked: mask_email(&user.email),
-                    code_hash,
-                    challenge_id: None,
-                    max_attempts: self.email_code_max_attempts,
-                    expires_at,
-                    context: ctx.clone(),
-                })
-                .await?;
+        let code = self
+            .code_generator
+            .generate_code(self.email_code_length)
+            .await?;
+        let code_hash = self
+            .code_generator
+            .hash_code(
+                EmailCodePurpose::ForgotPassword,
+                &code,
+                &user.email_normalized,
+            )
+            .await?;
+        let expires_at =
+            OffsetDateTime::now_utc() + time::Duration::seconds(self.email_code_ttl_seconds as i64);
 
-            self.mailer
-                .send_template_email(
-                    &user.email,
-                    "password_reset",
-                    serde_json::json!({
-                        "display_name": user.display_name,
-                        "code": code,
-                        "expires_in_minutes": self.email_code_ttl_seconds / 60
-                    }),
-                )
-                .await?;
+        self.email_codes
+            .create_email_code(CreateEmailCodeInput {
+                purpose: EmailCodePurpose::ForgotPassword,
+                user_id: Some(user.id),
+                email_normalized: user.email_normalized.clone(),
+                email_masked: mask_email(&user.email),
+                code_hash,
+                challenge_id: None,
+                max_attempts: self.email_code_max_attempts,
+                expires_at,
+                context: ctx.clone(),
+            })
+            .await?;
 
-            self.audits
-                .append_event(
-                    Some(user.id),
-                    "forgot_password_code_sent",
-                    true,
-                    &ctx,
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-        }
+        self.mailer
+            .send_template_email(
+                &user.email,
+                "password_reset",
+                serde_json::json!({
+                    "display_name": user.display_name,
+                    "code": code,
+                    "expires_in_minutes": self.email_code_ttl_seconds / 60
+                }),
+            )
+            .await?;
+
+        self.audits
+            .append_event(
+                Some(user.id),
+                "forgot_password_code_sent",
+                true,
+                &ctx,
+                None,
+                None,
+                None,
+            )
+            .await?;
 
         Ok(MessageResponse {
-            message: "如果账号存在，密码重置验证码将发送到绑定邮箱".to_string(),
+            message: "密码重置验证码已发送到绑定邮箱".to_string(),
         })
     }
 
@@ -1096,9 +1100,9 @@ mod tests {
         CaptchaVerifier, ChangePasswordRequest, ChangePasswordTxInput, CreateEmailCodeInput,
         CredentialRepository, CurrentUser, EmailCodePurpose, EmailCodeRepository,
         ForgotPasswordEmailCodeRequest, LoginChallenge, LoginChallengeStore, LoginStartRequest,
-        LoginVerifyRequest, LoginVerifyTxInput, LogoutTxInput, Mailer, NewUserRecord,
-        PasswordHasher, PasswordResetTxInput, RateLimiter, RefreshRequest, RefreshRotateTxInput,
-        RefreshTokenGenerator, RefreshTokenRecord, RefreshTokenRepository,
+        LoginVerifyRequest, LoginVerifyTxInput, LogoutRequest, LogoutTxInput, Mailer,
+        NewUserRecord, PasswordHasher, PasswordResetTxInput, RateLimiter, RefreshRequest,
+        RefreshRotateTxInput, RefreshTokenGenerator, RefreshTokenRecord, RefreshTokenRepository,
         RegisterEmailCodeRequest, RegisterRequest, RegisterTxInput, RoleGuard, TokenIssuer,
         UserAuthRecord, UserRepository, VerificationCodeGenerator,
     };
@@ -2050,5 +2054,155 @@ mod tests {
         };
         let err = service.admin_auth_audit_logs(&buyer).await;
         assert!(matches!(err, Err(AppAuthError::PermissionDenied)));
+    }
+
+    #[tokio::test]
+    async fn forgot_password_nonexistent_account_returns_error() {
+        let service = service();
+        let err = service
+            .send_forgot_password_email_code(
+                ForgotPasswordEmailCodeRequest {
+                    account: "no_such_user".to_string(),
+                    captcha_id: Uuid::now_v7(),
+                    captcha_answer: "okcaptcha".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect_err("should fail for nonexistent account");
+        assert!(matches!(err, AppAuthError::AccountNotFound));
+    }
+
+    #[tokio::test]
+    async fn refresh_with_revoked_token_fails() {
+        let service = service();
+        service
+            .send_register_email_code(
+                RegisterEmailCodeRequest {
+                    username: "dave".to_string(),
+                    email: "dave@example.com".to_string(),
+                    captcha_id: Uuid::now_v7(),
+                    captcha_answer: "okcaptcha".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect("send register code should succeed");
+        let user = service
+            .register(
+                RegisterRequest {
+                    username: "dave".to_string(),
+                    email: "dave@example.com".to_string(),
+                    display_name: "Dave".to_string(),
+                    password: "Password123!".to_string(),
+                    role: domain_user::UserRole::Buyer,
+                    email_code: "123456".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect("register should succeed")
+            .user;
+
+        let login = service
+            .login_start(
+                LoginStartRequest {
+                    account: "dave".to_string(),
+                    password: "Password123!".to_string(),
+                    captcha_id: Uuid::now_v7(),
+                    captcha_answer: "okcaptcha".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect("login start should succeed");
+
+        let tokens = service
+            .login_verify(
+                LoginVerifyRequest {
+                    challenge_id: login.challenge_id,
+                    email_code: "123456".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect("login verify should succeed");
+
+        let current = CurrentUser {
+            user_id: user.id,
+            username: user.username.clone(),
+            role: user.role,
+            session_id: Uuid::now_v7(),
+            jti: Uuid::now_v7(),
+            exp: time::OffsetDateTime::now_utc().unix_timestamp() + 900,
+        };
+
+        service
+            .logout(
+                &current,
+                LogoutRequest {
+                    refresh_token: tokens.refresh_token.clone(),
+                },
+                ctx(),
+                current.exp,
+            )
+            .await
+            .expect("logout should succeed");
+
+        let err = service
+            .refresh(
+                RefreshRequest {
+                    refresh_token: tokens.refresh_token,
+                },
+                ctx(),
+            )
+            .await
+            .expect_err("refresh with revoked token should fail");
+        assert!(matches!(err, AppAuthError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn register_duplicate_username_fails() {
+        let service = service();
+        service
+            .send_register_email_code(
+                RegisterEmailCodeRequest {
+                    username: "eve".to_string(),
+                    email: "eve@example.com".to_string(),
+                    captcha_id: Uuid::now_v7(),
+                    captcha_answer: "okcaptcha".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect("first code should succeed");
+
+        service
+            .register(
+                RegisterRequest {
+                    username: "eve".to_string(),
+                    email: "eve@example.com".to_string(),
+                    display_name: "Eve".to_string(),
+                    password: "Password123!".to_string(),
+                    role: domain_user::UserRole::Buyer,
+                    email_code: "123456".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect("first register should succeed");
+
+        service
+            .send_register_email_code(
+                RegisterEmailCodeRequest {
+                    username: "eve".to_string(),
+                    email: "eve2@example.com".to_string(),
+                    captcha_id: Uuid::now_v7(),
+                    captcha_answer: "okcaptcha".to_string(),
+                },
+                ctx(),
+            )
+            .await
+            .expect_err("duplicate username should fail email code send");
     }
 }

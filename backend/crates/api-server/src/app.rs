@@ -14,6 +14,7 @@ use infra_db::{check_database_health, connect_database, run_migrations};
 use infra_mail::SmtpMailer;
 use infra_persistence::SqlxAuthRepositories;
 use infra_redis::{cleanup::cleanup_mode_name, connect_redis};
+use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing::info;
@@ -47,7 +48,7 @@ fn inject_bootstrap_admin_env(config: &AppConfig) {
         );
         std::env::set_var(
             "APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
-            &config.auth.bootstrap_admin_password,
+            config.auth.bootstrap_admin_password.expose_secret(),
         );
     }
 }
@@ -96,14 +97,15 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let token_issuer = JwtTokenIssuer::new(JwtTokenIssuerConfig {
         issuer: config.auth.issuer.clone(),
         audience: config.auth.audience.clone(),
-        secret: config.auth.jwt_secret.clone(),
+        secret: config.auth.jwt_secret.expose_secret().to_owned(),
         access_token_ttl_seconds: config.auth.access_token_ttl_seconds,
     });
     let refresh_gen = HmacRefreshTokenGenerator::new(
         config.auth.refresh_token_bytes,
-        config.auth.hmac_secret.clone(),
+        config.auth.hmac_secret.expose_secret().to_owned(),
     );
-    let code_gen = HmacVerificationCodeGenerator::new(config.auth.hmac_secret.clone());
+    let code_gen =
+        HmacVerificationCodeGenerator::new(config.auth.hmac_secret.expose_secret().to_owned());
     if !config.mail.enabled {
         anyhow::bail!("mail is mandatory but disabled by config: mail.enabled=false");
     }
@@ -117,7 +119,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let captcha_service = RedisCaptchaService::new(
         redis.clone(),
         effective_captcha_config(&config),
-        config.auth.hmac_secret.clone(),
+        config.auth.hmac_secret.expose_secret().to_owned(),
     );
     let rate_limiter = RedisRateLimiter::new(redis.clone());
     let blacklist: std::sync::Arc<dyn app_auth::AccessTokenBlacklist> =

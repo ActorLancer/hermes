@@ -1,6 +1,7 @@
 use axum::{Router, routing::get};
 use infra_observability::http::{make_http_span, on_http_failure, on_http_response};
 use tower_http::{
+    cors::{AllowHeaders, AllowMethods, AllowOrigin, ExposeHeaders},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
 };
@@ -34,6 +35,23 @@ pub fn build_router(state: AppState) -> Router {
         .on_response(on_http_response) // 在响应时记录日志（状态码、延迟等）
         .on_failure(on_http_failure); // 在请求失败时记录错误日志
 
+    let cors_layer = {
+        let frontend = &state.config.http.frontend_base_url;
+        tower_http::cors::CorsLayer::new()
+            .allow_origin(AllowOrigin::list([
+                frontend
+                    .parse()
+                    .expect("frontend_base_url should be a valid origin"),
+                // Allow localhost:3000 for development convenience
+                "http://localhost:3000".parse().expect("valid origin"),
+            ]))
+            .allow_methods(AllowMethods::any())
+            .allow_headers(AllowHeaders::any())
+            .expose_headers(ExposeHeaders::list([axum::http::HeaderName::from_static(
+                "x-request-id",
+            )]))
+    };
+
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
@@ -41,10 +59,11 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", api_doc))
         // Axum applies layers inside-out, so this order yields:
-        // SetRequestId -> TraceLayer -> PropagateRequestId
+        // SetRequestId -> TraceLayer -> PropagateRequestId -> CorsLayer
         .layer(PropagateRequestIdLayer::x_request_id()) // 生成/设置请求 ID
         .layer(trace_layer) // 记录请求追踪信息
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid)) // 将请求 ID 传播到下游服务
+        .layer(cors_layer)
         .with_state(state)
 }
 
@@ -65,6 +84,7 @@ mod tests {
     use infra_mail::MemoryMailer;
     use infra_persistence::SqlxAuthRepositories;
     use infra_redis::connect_redis;
+    use secrecy::ExposeSecret;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -93,21 +113,21 @@ mod tests {
             token_issuer: std::sync::Arc::new(JwtTokenIssuer::new(JwtTokenIssuerConfig {
                 issuer: app_config.auth.issuer.clone(),
                 audience: app_config.auth.audience.clone(),
-                secret: app_config.auth.jwt_secret.clone(),
+                secret: app_config.auth.jwt_secret.expose_secret().to_owned(),
                 access_token_ttl_seconds: app_config.auth.access_token_ttl_seconds,
             })),
             refresh_generator: std::sync::Arc::new(HmacRefreshTokenGenerator::new(
                 app_config.auth.refresh_token_bytes,
-                app_config.auth.hmac_secret.clone(),
+                app_config.auth.hmac_secret.expose_secret().to_owned(),
             )),
             code_generator: std::sync::Arc::new(HmacVerificationCodeGenerator::new(
-                app_config.auth.hmac_secret.clone(),
+                app_config.auth.hmac_secret.expose_secret().to_owned(),
             )),
             mailer: std::sync::Arc::new(MemoryMailer::default()),
             captcha: std::sync::Arc::new(RedisCaptchaService::new(
                 redis_state.clone(),
                 effective_captcha_config(&app_config),
-                app_config.auth.hmac_secret.clone(),
+                app_config.auth.hmac_secret.expose_secret().to_owned(),
             )),
             rate_limiter: std::sync::Arc::new(RedisRateLimiter::new(redis_state.clone())),
             blacklist: std::sync::Arc::new(RedisAccessTokenBlacklist::new(redis_state.clone())),

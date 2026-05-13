@@ -77,6 +77,7 @@ fn map_auth_err(err: app_auth::AppAuthError) -> ApiError {
         EmailAlreadyRegistered => ApiError::conflict("email already registered"),
         UsernameAlreadyRegistered => ApiError::conflict("username already registered"),
         TooManyAttempts => ApiError::too_many_requests("too many attempts"),
+        AccountNotFound => ApiError::not_found("账户未注册"),
         NotFound => ApiError::not_found("not found"),
         ServiceUnavailable(_) => ApiError::InternalServerError,
         Internal => ApiError::InternalServerError,

@@ -10,7 +10,7 @@ use std::{
 };
 
 use config::{Config, ConfigBuilder, Environment, File};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
 use crate::errors::ConfigError;
@@ -743,16 +743,19 @@ impl AppConfig {
             output
         }
 
-        self.security.jwt_secret = expand(&self.security.jwt_secret);
-        self.security.password_pepper = expand(&self.security.password_pepper);
-        self.auth.hmac_secret = expand(&self.auth.hmac_secret);
-        self.auth.jwt_secret = expand(&self.auth.jwt_secret);
+        self.security.jwt_secret =
+            SecretString::from(expand(self.security.jwt_secret.expose_secret()));
+        self.security.password_pepper =
+            SecretString::from(expand(self.security.password_pepper.expose_secret()));
+        self.auth.hmac_secret = SecretString::from(expand(self.auth.hmac_secret.expose_secret()));
+        self.auth.jwt_secret = SecretString::from(expand(self.auth.jwt_secret.expose_secret()));
         self.auth.bootstrap_admin_username = expand(&self.auth.bootstrap_admin_username);
         self.auth.bootstrap_admin_email = expand(&self.auth.bootstrap_admin_email);
         self.auth.bootstrap_admin_display_name = expand(&self.auth.bootstrap_admin_display_name);
-        self.auth.bootstrap_admin_password = expand(&self.auth.bootstrap_admin_password);
+        self.auth.bootstrap_admin_password =
+            SecretString::from(expand(self.auth.bootstrap_admin_password.expose_secret()));
         self.mail.username = expand(&self.mail.username);
-        self.mail.password = expand(&self.mail.password);
+        self.mail.password = SecretString::from(expand(self.mail.password.expose_secret()));
         self.mail.from_email = expand(&self.mail.from_email);
     }
 
@@ -845,8 +848,8 @@ impl AppConfig {
         )?;
         require_positive_u64("auth.password_min_length", self.auth.password_min_length)?;
         require_positive_u64("auth.password_max_length", self.auth.password_max_length)?;
-        require_non_empty("auth.hmac_secret", &self.auth.hmac_secret)?;
-        require_non_empty("auth.jwt_secret", &self.auth.jwt_secret)?;
+        require_non_empty("auth.hmac_secret", self.auth.hmac_secret.expose_secret())?;
+        require_non_empty("auth.jwt_secret", self.auth.jwt_secret.expose_secret())?;
         require_non_empty(
             "auth.bootstrap_admin_username",
             &self.auth.bootstrap_admin_username,
@@ -861,7 +864,7 @@ impl AppConfig {
         )?;
         require_non_empty(
             "auth.bootstrap_admin_password",
-            &self.auth.bootstrap_admin_password,
+            self.auth.bootstrap_admin_password.expose_secret(),
         )?;
 
         require_non_empty("mail.provider", &self.mail.provider)?;
@@ -885,7 +888,7 @@ impl AppConfig {
         require_non_empty("storage.minio_root_user", &self.storage.minio_root_user)?;
         require_non_empty(
             "storage.minio_root_password",
-            &self.storage.minio_root_password,
+            self.storage.minio_root_password.expose_secret(),
         )?;
         require_port(
             "storage.minio_api_host_port",
@@ -898,7 +901,10 @@ impl AppConfig {
         require_non_empty("storage.s3.endpoint", &self.storage.s3.endpoint)?;
         require_non_empty("storage.s3.region", &self.storage.s3.region)?;
         require_non_empty("storage.s3.access_key", &self.storage.s3.access_key)?;
-        require_non_empty("storage.s3.secret_key", &self.storage.s3.secret_key)?;
+        require_non_empty(
+            "storage.s3.secret_key",
+            self.storage.s3.secret_key.expose_secret(),
+        )?;
         require_non_empty(
             "storage.s3.bucket_data_assets",
             &self.storage.s3.bucket_data_assets,
@@ -935,8 +941,14 @@ impl AppConfig {
             "security.jwt_refresh_token_ttl_seconds",
             self.security.jwt_refresh_token_ttl_seconds,
         )?;
-        require_non_empty("security.jwt_secret", &self.security.jwt_secret)?;
-        require_non_empty("security.password_pepper", &self.security.password_pepper)?;
+        require_non_empty(
+            "security.jwt_secret",
+            self.security.jwt_secret.expose_secret(),
+        )?;
+        require_non_empty(
+            "security.password_pepper",
+            self.security.password_pepper.expose_secret(),
+        )?;
 
         require_non_empty("logging.rust_log", &self.logging.rust_log)?;
         require_non_empty("logging.file.dir", &self.logging.file.dir)?;

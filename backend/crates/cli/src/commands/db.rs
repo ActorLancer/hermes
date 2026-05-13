@@ -4,6 +4,7 @@ use infra_db::{CheckState as DbCheckState, check_database_health, connect_databa
 use migration::Migrator;
 use migration::MigratorTrait;
 use sea_orm_cli::{MigrateSubcommands, run_migrate_generate, run_migrate_init};
+use secrecy::ExposeSecret;
 use secrecy::SecretString;
 
 use crate::cli::{DbArgs, DbCommands, DbMigrateArgs, DbStatusArgs};
@@ -25,7 +26,7 @@ fn inject_bootstrap_admin_env(config: &AppConfig) {
         );
         std::env::set_var(
             "APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
-            &config.auth.bootstrap_admin_password,
+            config.auth.bootstrap_admin_password.expose_secret(),
         );
     }
 }
