@@ -1,12 +1,30 @@
-use domain_kernel::config::AppConfig;
+use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+use app_auth::AuthService;
+use infra_config::AppConfig;
+use infra_db::DbState;
+use infra_redis::RedisState;
+
+#[derive(Clone)]
 pub struct AppState {
-    pub config: AppConfig,
+    pub config: Arc<AppConfig>,
+    pub db: Arc<DbState>,
+    pub redis: Option<Arc<RedisState>>,
+    pub auth_service: Arc<AuthService>,
 }
 
 impl AppState {
-    pub fn new(config: AppConfig) -> Self {
-        Self { config }
+    pub fn new(
+        config: AppConfig,
+        db: DbState,
+        redis: Option<RedisState>,
+        auth_service: AuthService,
+    ) -> Self {
+        Self {
+            config: Arc::new(config),
+            db: Arc::new(db),
+            redis: redis.map(Arc::new),
+            auth_service: Arc::new(auth_service),
+        }
     }
 }

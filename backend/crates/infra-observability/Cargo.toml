@@ -1,0 +1,25 @@
+[package]
+name = "infra-observability"
+version.workspace = true
+edition.workspace = true
+description = "Runtime logging and HTTP observability support"
+
+[dependencies]
+
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+infra-config = { path = "../infra-config" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-appender-localtime.workspace = true
+tracing-error.workspace = true
+tracing-log.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

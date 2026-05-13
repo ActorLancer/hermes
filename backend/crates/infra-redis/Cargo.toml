@@ -1,0 +1,19 @@
+[package]
+name = "infra-redis"
+version.workspace = true
+edition.workspace = true
+description = "Redis infrastructure with deadpool and common operations"
+
+[dependencies]
+infra-config = { path = "../infra-config" }
+deadpool-redis.workspace = true
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+secrecy.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

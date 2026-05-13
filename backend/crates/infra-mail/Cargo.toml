@@ -1,0 +1,20 @@
+[package]
+name = "infra-mail"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-auth = { path = "../app-auth" }
+infra-config = { path = "../infra-config" }
+async-trait.workspace = true
+lettre.workspace = true
+handlebars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+secrecy.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

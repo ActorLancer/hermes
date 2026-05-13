@@ -1,0 +1,24 @@
+[package]
+name = "infra-captcha"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-auth = { path = "../app-auth" }
+infra-config = { path = "../infra-config" }
+infra-redis = { path = "../infra-redis" }
+async-trait.workspace = true
+captcha.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64ct.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+rand_core.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

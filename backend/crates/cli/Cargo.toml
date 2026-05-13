@@ -5,12 +5,18 @@ edition.workspace = true
 description = "Hermes backend bootstrap entrypoint"
 
 [dependencies]
+infra-config = { path = "../infra-config" }
 anyhow.workspace = true
 api-server = { path = "../api-server" }
+clap.workspace = true
 domain-kernel = { path = "../domain-kernel" }
+infra-observability = { path = "../infra-observability" }
+infra-db = { path = "../infra-db" }
+migration = { path = "../migration" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+sea-orm-cli.workspace = true
+secrecy.workspace = true
 
 [[bin]]
 name = "hermes-backend"

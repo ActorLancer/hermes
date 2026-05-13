@@ -1,0 +1,188 @@
+use secrecy::SecretString;
+use serde::Deserialize;
+use std::net::IpAddr;
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppEnv {
+    Local,       // 本地开发
+    Development, // 开发服务器
+    Test,        // 测试环境
+    Staging,     // 预发布环境
+    Production,  // 生产环境
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AppMetaConfig {
+    pub app_name: String,
+    pub app_version: String,
+    pub app_env: AppEnv,
+    pub tz: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct HttpConfig {
+    pub host: IpAddr,
+    pub port: u16,
+    pub api_base_url: String,
+    pub frontend_base_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DatabaseConfig {
+    pub url: SecretString,
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub connect_timeout_secs: u64,
+    pub acquire_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub max_lifetime_secs: u64,
+    pub sql_logging: bool,
+    pub auto_migrate: bool,
+    pub enable_sqlx_pool: bool,
+    pub sqlx_max_connections: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RedisConfig {
+    pub enabled: bool,
+    pub url: SecretString,
+    pub max_connections: usize,
+    pub connect_timeout_secs: u64,
+    pub command_timeout_secs: u64,
+    pub pool_timeout_secs: u64,
+    pub key_prefix: String,
+    pub cleanup_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NatsConfig {
+    pub url: String,
+    pub host_port: u16,
+    pub monitor_host_port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: SecretString,
+    pub force_path_style: bool,
+    pub bucket_data_assets: String,
+    pub bucket_samples: String,
+    pub bucket_quality_reports: String,
+    pub bucket_exports: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageConfig {
+    pub minio_root_user: String,
+    pub minio_root_password: SecretString,
+    pub minio_api_host_port: u16,
+    pub minio_console_host_port: u16,
+    pub s3: S3Config,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SmtpConfig {
+    pub mailpit_smtp_host_port: u16,
+    pub mailpit_web_host_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_username: String,
+    pub smtp_password: SecretString,
+    pub smtp_from: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainConfig {
+    pub anvil_chain_id: u64,
+    pub anvil_host_port: u16,
+    pub evm_rpc_url: String,
+    pub evm_chain_id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecurityConfig {
+    pub jwt_access_token_ttl_seconds: u64,
+    pub jwt_refresh_token_ttl_seconds: u64,
+    pub jwt_secret: SecretString,
+    pub password_pepper: SecretString,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AuthRateLimitConfig {
+    pub login_fail_max_attempts: u64,
+    pub login_fail_window_seconds: u64,
+    pub email_code_send_interval_seconds: u64,
+    pub email_code_daily_limit: u64,
+    pub captcha_max_attempts: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub access_token_ttl_seconds: u64,
+    pub refresh_token_ttl_seconds: u64,
+    pub login_challenge_ttl_seconds: u64,
+    pub email_code_ttl_seconds: u64,
+    pub email_code_length: u8,
+    pub email_code_max_attempts: u64,
+    pub password_min_length: u64,
+    pub password_max_length: u64,
+    pub password_argon2_memory_cost_kib: u32,
+    pub password_argon2_time_cost: u32,
+    pub password_argon2_parallelism: u32,
+    pub refresh_token_bytes: usize,
+    pub hmac_secret: SecretString,
+    pub jwt_secret: SecretString,
+    pub access_token_blacklist_enabled: bool,
+    pub bootstrap_admin_username: String,
+    pub bootstrap_admin_email: String,
+    pub bootstrap_admin_display_name: String,
+    pub bootstrap_admin_password: SecretString,
+    pub rate_limit: AuthRateLimitConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MailSecurity {
+    Smtp,
+    Smtps,
+    Starttls,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MailConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub host: String,
+    pub port: u16,
+    pub security: MailSecurity,
+    pub username: String,
+    pub password: SecretString,
+    pub from_email: String,
+    pub from_name: String,
+    pub template_dir: String,
+    pub timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptchaImageFormat {
+    Base64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CaptchaConfig {
+    pub enabled: bool,
+    pub length: usize,
+    pub width: usize,
+    pub height: usize,
+    pub ttl_seconds: u64,
+    pub max_attempts: u64,
+    pub complexity: u8,
+    pub image_format: CaptchaImageFormat,
+}

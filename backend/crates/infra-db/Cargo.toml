@@ -1,0 +1,20 @@
+[package]
+name = "infra-db"
+version.workspace = true
+edition.workspace = true
+description = "PostgreSQL infrastructure (SeaORM primary + optional SQLx pool)"
+
+[dependencies]
+infra-config = { path = "../infra-config" }
+migration = { path = "../migration" }
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+time.workspace = true
+secrecy.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

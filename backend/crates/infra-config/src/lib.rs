@@ -1,0 +1,1050 @@
+pub mod errors;
+mod logging;
+mod submodels;
+mod validator;
+
+use std::{
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+use config::{Config, ConfigBuilder, Environment, File};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+
+use crate::errors::ConfigError;
+pub use logging::*;
+pub use submodels::*;
+use validator::{require_non_empty, require_port, require_positive_u64};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    pub app: AppMetaConfig,
+    pub http: HttpConfig,
+    pub database: DatabaseConfig,
+    pub redis: RedisConfig,
+    pub auth: AuthConfig,
+    pub mail: MailConfig,
+    pub captcha: CaptchaConfig,
+    pub nats: NatsConfig,
+    pub storage: StorageConfig,
+    pub smtp: SmtpConfig,
+    pub chain: ChainConfig,
+    pub security: SecurityConfig,
+    pub logging: LoggingConfig,
+}
+
+impl AppConfig {
+    pub fn load() -> Result<Self, ConfigError> {
+        Self::load_dotenv()?;
+
+        let mut builder = Self::base_builder()?;
+        builder = Self::add_config_dir_sources(builder)?;
+        builder = builder.add_source(
+            Environment::with_prefix("APP")
+                .separator("__")
+                .try_parsing(true),
+        );
+        builder = Self::apply_legacy_env_overrides(builder)?;
+
+        let settings = builder.build().map_err(ConfigError::Build)?;
+        Self::from_settings(settings)
+    }
+
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::load()
+    }
+
+    pub fn bind_addr(&self) -> String {
+        format!("{}:{}", self.http.host, self.http.port)
+    }
+
+    fn load_dotenv() -> Result<(), ConfigError> {
+        match dotenvy::dotenv() {
+            Ok(_) => Ok(()),
+            Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ConfigError::Dotenv(err)),
+        }
+    }
+
+    fn base_builder() -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
+        let builder = Config::builder()
+            .set_default("app.app_name", "data-trading-platform")
+            .map_err(ConfigError::Build)?
+            .set_default("app.app_version", env!("CARGO_PKG_VERSION"))
+            .map_err(ConfigError::Build)?
+            .set_default("app.app_env", "local")
+            .map_err(ConfigError::Build)?
+            .set_default("app.tz", "Asia/Shanghai")
+            .map_err(ConfigError::Build)?
+            .set_default("http.host", "127.0.0.1")
+            .map_err(ConfigError::Build)?
+            .set_default("http.port", 8080)
+            .map_err(ConfigError::Build)?
+            .set_default("http.api_base_url", "http://localhost:8080")
+            .map_err(ConfigError::Build)?
+            .set_default("http.frontend_base_url", "http://localhost:3000")
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "database.url",
+                "postgres://postgres:postgres@localhost:15432/data_trading",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("database.max_connections", 16)
+            .map_err(ConfigError::Build)?
+            .set_default("database.min_connections", 2)
+            .map_err(ConfigError::Build)?
+            .set_default("database.connect_timeout_secs", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("database.acquire_timeout_secs", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("database.idle_timeout_secs", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("database.max_lifetime_secs", 1800)
+            .map_err(ConfigError::Build)?
+            .set_default("database.sql_logging", true)
+            .map_err(ConfigError::Build)?
+            .set_default("database.auto_migrate", true)
+            .map_err(ConfigError::Build)?
+            .set_default("database.enable_sqlx_pool", true)
+            .map_err(ConfigError::Build)?
+            .set_default("database.sqlx_max_connections", 4)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.url", "redis://:redis@localhost:16379/0")
+            .map_err(ConfigError::Build)?
+            .set_default("redis.max_connections", 20)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.connect_timeout_secs", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.command_timeout_secs", 3)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.pool_timeout_secs", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("redis.key_prefix", "dtp:dev")
+            .map_err(ConfigError::Build)?
+            .set_default("redis.cleanup_patterns", vec!["*"])
+            .map_err(ConfigError::Build)?
+            .set_default("auth.issuer", "data-trading-platform")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.audience", "data-trading-platform-api")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.access_token_ttl_seconds", 900)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.refresh_token_ttl_seconds", 2_592_000)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.login_challenge_ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.email_code_ttl_seconds", 600)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.email_code_length", 6)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.email_code_max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_min_length", 12)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_max_length", 128)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_argon2_memory_cost_kib", 19_456)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_argon2_time_cost", 2)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.password_argon2_parallelism", 1)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.refresh_token_bytes", 32)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.hmac_secret", "${APP__AUTH__HMAC_SECRET}")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.jwt_secret", "${APP__AUTH__JWT_SECRET}")
+            .map_err(ConfigError::Build)?
+            .set_default("auth.access_token_blacklist_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_username",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_USERNAME}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_email",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_EMAIL}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_display_name",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "auth.bootstrap_admin_password",
+                "${APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD}",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.login_fail_max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.login_fail_window_seconds", 900)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.email_code_send_interval_seconds", 60)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.email_code_daily_limit", 20)
+            .map_err(ConfigError::Build)?
+            .set_default("auth.rate_limit.captcha_max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.provider", "qq")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.host", "smtp.qq.com")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.port", 465)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.security", "smtps")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.username", "${APP__MAIL__USERNAME}")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.password", "${APP__MAIL__PASSWORD}")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.from_email", "${APP__MAIL__FROM_EMAIL}")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.from_name", "数据交易平台")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.template_dir", "templates/mail")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.timeout_seconds", 10)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.length", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.width", 130)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.height", 40)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.max_attempts", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.complexity", 3)
+            .map_err(ConfigError::Build)?
+            .set_default("captcha.image_format", "base64")
+            .map_err(ConfigError::Build)?
+            .set_default("nats.url", "nats://localhost:14222")
+            .map_err(ConfigError::Build)?
+            .set_default("nats.host_port", 14222)
+            .map_err(ConfigError::Build)?
+            .set_default("nats.monitor_host_port", 18222)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.minio_root_user", "minioadmin")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.minio_root_password", "minioadmin")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.minio_api_host_port", 19000)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.minio_console_host_port", 19001)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.endpoint", "http://localhost:19000")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.region", "us-east-1")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.access_key", "minioadmin")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.secret_key", "minioadmin")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.force_path_style", true)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.bucket_data_assets", "data-assets")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.bucket_samples", "data-samples")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.bucket_quality_reports", "quality-reports")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.bucket_exports", "exports")
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.mailpit_smtp_host_port", 1025)
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.mailpit_web_host_port", 8025)
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.smtp_host", "localhost")
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.smtp_port", 1025)
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.smtp_username", "")
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.smtp_password", "")
+            .map_err(ConfigError::Build)?
+            .set_default("smtp.smtp_from", "no-reply@datatrading.local")
+            .map_err(ConfigError::Build)?
+            .set_default("chain.anvil_chain_id", 31337)
+            .map_err(ConfigError::Build)?
+            .set_default("chain.anvil_host_port", 8545)
+            .map_err(ConfigError::Build)?
+            .set_default("chain.evm_rpc_url", "http://localhost:8545")
+            .map_err(ConfigError::Build)?
+            .set_default("chain.evm_chain_id", 31337)
+            .map_err(ConfigError::Build)?
+            .set_default("security.jwt_access_token_ttl_seconds", 900)
+            .map_err(ConfigError::Build)?
+            .set_default("security.jwt_refresh_token_ttl_seconds", 2592000)
+            .map_err(ConfigError::Build)?
+            .set_default("security.jwt_secret", "dev-only-change-me-please")
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "security.password_pepper",
+                "dev-only-password-pepper-change-me",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("logging.app_name", "data-trading-platform")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.app_version", env!("CARGO_PKG_VERSION"))
+            .map_err(ConfigError::Build)?
+            .set_default("logging.environment", "local")
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "logging.rust_log",
+                "info,tower_http=info,hyper=warn,h2=warn",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("logging.log_level", "info")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.log_format", "pretty")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.log_output", "stdout")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.dir", "logs")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.prefix", "api")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.rotation", "daily")
+            .map_err(ConfigError::Build)?
+            .set_default("logging.file.non_blocking", true)
+            .map_err(ConfigError::Build)?;
+
+        Ok(builder)
+    }
+
+    fn add_config_dir_sources(
+        mut builder: ConfigBuilder<config::builder::DefaultState>,
+    ) -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
+        let config_dir = env::var("APP_CONFIG_DIR").unwrap_or_else(|_| "config".to_string());
+        let path = Path::new(&config_dir);
+        if !path.exists() {
+            return Ok(builder);
+        }
+        if !path.is_dir() {
+            return Err(ConfigError::Validation {
+                field: "APP_CONFIG_DIR",
+                reason: format!("{config_dir} is not a directory"),
+            });
+        }
+
+        let mut files: Vec<PathBuf> = fs::read_dir(path)?
+            .filter_map(|entry| entry.ok().map(|item| item.path()))
+            .filter(|p| p.extension().map(|ext| ext == "toml").unwrap_or(false))
+            .collect();
+
+        files.sort();
+
+        for file in files {
+            builder = builder.add_source(File::from(file).required(false));
+        }
+
+        Ok(builder)
+    }
+
+    fn apply_legacy_env_overrides(
+        mut builder: ConfigBuilder<config::builder::DefaultState>,
+    ) -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
+        fn override_if_set(
+            mut builder: ConfigBuilder<config::builder::DefaultState>,
+            env_key: &str,
+            config_key: &str,
+        ) -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
+            if let Ok(v) = env::var(env_key) {
+                builder = builder
+                    .set_override(config_key, v)
+                    .map_err(ConfigError::Build)?;
+            }
+            Ok(builder)
+        }
+
+        builder = override_if_set(builder, "TZ", "app.tz")?;
+        builder = override_if_set(builder, "APP_NAME", "app.app_name")?;
+        builder = override_if_set(builder, "APP_VERSION", "app.app_version")?;
+        builder = override_if_set(builder, "APP_ENV", "app.app_env")?;
+        builder = override_if_set(builder, "APP_HOST", "http.host")?;
+        builder = override_if_set(builder, "APP_PORT", "http.port")?;
+        builder = override_if_set(builder, "API_BASE_URL", "http.api_base_url")?;
+        builder = override_if_set(builder, "FRONTEND_BASE_URL", "http.frontend_base_url")?;
+
+        builder = override_if_set(builder, "DATABASE_URL", "database.url")?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_MAX_CONNECTIONS",
+            "database.max_connections",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_MIN_CONNECTIONS",
+            "database.min_connections",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_CONNECT_TIMEOUT_SECS",
+            "database.connect_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_ACQUIRE_TIMEOUT_SECS",
+            "database.acquire_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_IDLE_TIMEOUT_SECS",
+            "database.idle_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_MAX_LIFETIME_SECS",
+            "database.max_lifetime_secs",
+        )?;
+        builder = override_if_set(builder, "DATABASE_SQL_LOGGING", "database.sql_logging")?;
+        builder = override_if_set(builder, "DATABASE_AUTO_MIGRATE", "database.auto_migrate")?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_ENABLE_SQLX_POOL",
+            "database.enable_sqlx_pool",
+        )?;
+        builder = override_if_set(
+            builder,
+            "DATABASE_SQLX_MAX_CONNECTIONS",
+            "database.sqlx_max_connections",
+        )?;
+
+        builder = override_if_set(builder, "REDIS_ENABLED", "redis.enabled")?;
+        builder = override_if_set(builder, "REDIS_URL", "redis.url")?;
+        builder = override_if_set(builder, "REDIS_MAX_CONNECTIONS", "redis.max_connections")?;
+        builder = override_if_set(
+            builder,
+            "REDIS_CONNECT_TIMEOUT_SECS",
+            "redis.connect_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "REDIS_COMMAND_TIMEOUT_SECS",
+            "redis.command_timeout_secs",
+        )?;
+        builder = override_if_set(
+            builder,
+            "REDIS_POOL_TIMEOUT_SECS",
+            "redis.pool_timeout_secs",
+        )?;
+        builder = override_if_set(builder, "REDIS_KEY_PREFIX", "redis.key_prefix")?;
+        if let Ok(v) = env::var("REDIS_CLEANUP_PATTERNS") {
+            let patterns: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if !patterns.is_empty() {
+                builder = builder
+                    .set_override("redis.cleanup_patterns", patterns)
+                    .map_err(ConfigError::Build)?;
+            }
+        }
+
+        builder = override_if_set(builder, "APP__AUTH__ISSUER", "auth.issuer")?;
+        builder = override_if_set(builder, "APP__AUTH__AUDIENCE", "auth.audience")?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__ACCESS_TOKEN_TTL_SECONDS",
+            "auth.access_token_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__REFRESH_TOKEN_TTL_SECONDS",
+            "auth.refresh_token_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__LOGIN_CHALLENGE_TTL_SECONDS",
+            "auth.login_challenge_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__EMAIL_CODE_TTL_SECONDS",
+            "auth.email_code_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__EMAIL_CODE_LENGTH",
+            "auth.email_code_length",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__EMAIL_CODE_MAX_ATTEMPTS",
+            "auth.email_code_max_attempts",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_MIN_LENGTH",
+            "auth.password_min_length",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_MAX_LENGTH",
+            "auth.password_max_length",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_ARGON2_MEMORY_COST_KIB",
+            "auth.password_argon2_memory_cost_kib",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_ARGON2_TIME_COST",
+            "auth.password_argon2_time_cost",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__PASSWORD_ARGON2_PARALLELISM",
+            "auth.password_argon2_parallelism",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__REFRESH_TOKEN_BYTES",
+            "auth.refresh_token_bytes",
+        )?;
+        builder = override_if_set(builder, "APP__AUTH__HMAC_SECRET", "auth.hmac_secret")?;
+        builder = override_if_set(builder, "APP__AUTH__JWT_SECRET", "auth.jwt_secret")?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__ACCESS_TOKEN_BLACKLIST_ENABLED",
+            "auth.access_token_blacklist_enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_USERNAME",
+            "auth.bootstrap_admin_username",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_EMAIL",
+            "auth.bootstrap_admin_email",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME",
+            "auth.bootstrap_admin_display_name",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
+            "auth.bootstrap_admin_password",
+        )?;
+
+        builder = override_if_set(builder, "APP__MAIL__ENABLED", "mail.enabled")?;
+        builder = override_if_set(builder, "APP__MAIL__PROVIDER", "mail.provider")?;
+        builder = override_if_set(builder, "APP__MAIL__HOST", "mail.host")?;
+        builder = override_if_set(builder, "APP__MAIL__PORT", "mail.port")?;
+        builder = override_if_set(builder, "APP__MAIL__SECURITY", "mail.security")?;
+        builder = override_if_set(builder, "APP__MAIL__USERNAME", "mail.username")?;
+        builder = override_if_set(builder, "APP__MAIL__PASSWORD", "mail.password")?;
+        builder = override_if_set(builder, "APP__MAIL__FROM_EMAIL", "mail.from_email")?;
+        builder = override_if_set(builder, "APP__MAIL__FROM_NAME", "mail.from_name")?;
+        builder = override_if_set(builder, "APP__MAIL__TEMPLATE_DIR", "mail.template_dir")?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__TIMEOUT_SECONDS",
+            "mail.timeout_seconds",
+        )?;
+
+        builder = override_if_set(builder, "APP__CAPTCHA__ENABLED", "captcha.enabled")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__LENGTH", "captcha.length")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__WIDTH", "captcha.width")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__HEIGHT", "captcha.height")?;
+        builder = override_if_set(builder, "APP__CAPTCHA__TTL_SECONDS", "captcha.ttl_seconds")?;
+        builder = override_if_set(
+            builder,
+            "APP__CAPTCHA__MAX_ATTEMPTS",
+            "captcha.max_attempts",
+        )?;
+        builder = override_if_set(builder, "APP__CAPTCHA__COMPLEXITY", "captcha.complexity")?;
+        builder = override_if_set(
+            builder,
+            "APP__CAPTCHA__IMAGE_FORMAT",
+            "captcha.image_format",
+        )?;
+
+        builder = override_if_set(builder, "NATS_HOST_PORT", "nats.host_port")?;
+        builder = override_if_set(builder, "NATS_MONITOR_HOST_PORT", "nats.monitor_host_port")?;
+        builder = override_if_set(builder, "NATS_URL", "nats.url")?;
+
+        builder = override_if_set(builder, "MINIO_ROOT_USER", "storage.minio_root_user")?;
+        builder = override_if_set(
+            builder,
+            "MINIO_ROOT_PASSWORD",
+            "storage.minio_root_password",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MINIO_API_HOST_PORT",
+            "storage.minio_api_host_port",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MINIO_CONSOLE_HOST_PORT",
+            "storage.minio_console_host_port",
+        )?;
+        builder = override_if_set(builder, "S3_ENDPOINT", "storage.s3.endpoint")?;
+        builder = override_if_set(builder, "S3_REGION", "storage.s3.region")?;
+        builder = override_if_set(builder, "S3_ACCESS_KEY", "storage.s3.access_key")?;
+        builder = override_if_set(builder, "S3_SECRET_KEY", "storage.s3.secret_key")?;
+        builder = override_if_set(
+            builder,
+            "S3_FORCE_PATH_STYLE",
+            "storage.s3.force_path_style",
+        )?;
+        builder = override_if_set(
+            builder,
+            "S3_BUCKET_DATA_ASSETS",
+            "storage.s3.bucket_data_assets",
+        )?;
+        builder = override_if_set(builder, "S3_BUCKET_SAMPLES", "storage.s3.bucket_samples")?;
+        builder = override_if_set(
+            builder,
+            "S3_BUCKET_QUALITY_REPORTS",
+            "storage.s3.bucket_quality_reports",
+        )?;
+        builder = override_if_set(builder, "S3_BUCKET_EXPORTS", "storage.s3.bucket_exports")?;
+
+        builder = override_if_set(
+            builder,
+            "MAILPIT_SMTP_HOST_PORT",
+            "smtp.mailpit_smtp_host_port",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MAILPIT_WEB_HOST_PORT",
+            "smtp.mailpit_web_host_port",
+        )?;
+        builder = override_if_set(builder, "SMTP_HOST", "smtp.smtp_host")?;
+        builder = override_if_set(builder, "SMTP_PORT", "smtp.smtp_port")?;
+        builder = override_if_set(builder, "SMTP_USERNAME", "smtp.smtp_username")?;
+        builder = override_if_set(builder, "SMTP_PASSWORD", "smtp.smtp_password")?;
+        builder = override_if_set(builder, "SMTP_FROM", "smtp.smtp_from")?;
+
+        builder = override_if_set(builder, "ANVIL_CHAIN_ID", "chain.anvil_chain_id")?;
+        builder = override_if_set(builder, "ANVIL_HOST_PORT", "chain.anvil_host_port")?;
+        builder = override_if_set(builder, "EVM_RPC_URL", "chain.evm_rpc_url")?;
+        builder = override_if_set(builder, "EVM_CHAIN_ID", "chain.evm_chain_id")?;
+
+        builder = override_if_set(
+            builder,
+            "JWT_ACCESS_TOKEN_TTL_SECONDS",
+            "security.jwt_access_token_ttl_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "JWT_REFRESH_TOKEN_TTL_SECONDS",
+            "security.jwt_refresh_token_ttl_seconds",
+        )?;
+        builder = override_if_set(builder, "JWT_SECRET", "security.jwt_secret")?;
+        builder = override_if_set(builder, "PASSWORD_PEPPER", "security.password_pepper")?;
+
+        builder = override_if_set(builder, "APP_NAME", "logging.app_name")?;
+        builder = override_if_set(builder, "APP_VERSION", "logging.app_version")?;
+        builder = override_if_set(builder, "APP_ENV", "logging.environment")?;
+        builder = override_if_set(builder, "LOG_FORMAT", "logging.log_format")?;
+        builder = override_if_set(builder, "LOG_OUTPUT", "logging.log_output")?;
+        builder = override_if_set(builder, "LOG_FILE_DIR", "logging.file.dir")?;
+        builder = override_if_set(builder, "LOG_FILE_PREFIX", "logging.file.prefix")?;
+        builder = override_if_set(builder, "LOG_FILE_ROTATION", "logging.file.rotation")?;
+        builder = override_if_set(
+            builder,
+            "LOG_FILE_NON_BLOCKING",
+            "logging.file.non_blocking",
+        )?;
+
+        let mut rust_log_overridden = false;
+
+        if let Ok(v) = env::var("RUST_LOG") {
+            rust_log_overridden = true;
+            builder = builder
+                .set_override("logging.rust_log", v.clone())
+                .map_err(ConfigError::Build)?;
+            if let Some(level) = v
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+            {
+                builder = builder
+                    .set_override("logging.log_level", level)
+                    .map_err(ConfigError::Build)?;
+            }
+        }
+
+        if let Ok(v) = env::var("LOG_LEVEL") {
+            builder = builder
+                .set_override("logging.log_level", v.clone())
+                .map_err(ConfigError::Build)?;
+            if !rust_log_overridden {
+                builder = builder
+                    .set_override("logging.rust_log", v)
+                    .map_err(ConfigError::Build)?;
+            }
+        }
+
+        Ok(builder)
+    }
+
+    fn from_settings(settings: Config) -> Result<Self, ConfigError> {
+        let mut parsed: Self = settings
+            .try_deserialize()
+            .map_err(ConfigError::Deserialize)?;
+
+        parsed.expand_env_templates();
+
+        // Keep logging metadata aligned with app metadata unless explicitly overridden.
+        parsed.logging.app_name = parsed.app.app_name.clone();
+        parsed.logging.app_version = parsed.app.app_version.clone();
+        parsed.logging.environment = parsed.app.app_env.clone();
+        parsed.logging.timezone = parsed.app.tz.clone();
+
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    fn expand_env_templates(&mut self) {
+        fn expand(value: &str) -> String {
+            let mut output = String::new();
+            let mut rest = value;
+            while let Some(start) = rest.find("${") {
+                output.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find('}') {
+                    let key = &after[..end];
+                    if let Ok(v) = env::var(key) {
+                        output.push_str(&v);
+                    } else {
+                        output.push_str("${");
+                        output.push_str(key);
+                        output.push('}');
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    output.push_str(&rest[start..]);
+                    rest = "";
+                }
+            }
+            output.push_str(rest);
+            output
+        }
+
+        self.security.jwt_secret =
+            SecretString::from(expand(self.security.jwt_secret.expose_secret()));
+        self.security.password_pepper =
+            SecretString::from(expand(self.security.password_pepper.expose_secret()));
+        self.auth.hmac_secret = SecretString::from(expand(self.auth.hmac_secret.expose_secret()));
+        self.auth.jwt_secret = SecretString::from(expand(self.auth.jwt_secret.expose_secret()));
+        self.auth.bootstrap_admin_username = expand(&self.auth.bootstrap_admin_username);
+        self.auth.bootstrap_admin_email = expand(&self.auth.bootstrap_admin_email);
+        self.auth.bootstrap_admin_display_name = expand(&self.auth.bootstrap_admin_display_name);
+        self.auth.bootstrap_admin_password =
+            SecretString::from(expand(self.auth.bootstrap_admin_password.expose_secret()));
+        self.mail.username = expand(&self.mail.username);
+        self.mail.password = SecretString::from(expand(self.mail.password.expose_secret()));
+        self.mail.from_email = expand(&self.mail.from_email);
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        require_non_empty("app.app_name", &self.app.app_name)?;
+        require_non_empty("app.app_version", &self.app.app_version)?;
+        require_non_empty("app.tz", &self.app.tz)?;
+
+        require_port("http.port", self.http.port)?;
+        require_non_empty("http.api_base_url", &self.http.api_base_url)?;
+        require_non_empty("http.frontend_base_url", &self.http.frontend_base_url)?;
+
+        require_non_empty("database.url", self.database.url.expose_secret())?;
+        require_positive_u64(
+            "database.max_connections",
+            u64::from(self.database.max_connections),
+        )?;
+        require_positive_u64(
+            "database.min_connections",
+            u64::from(self.database.min_connections),
+        )?;
+        require_positive_u64(
+            "database.connect_timeout_secs",
+            self.database.connect_timeout_secs,
+        )?;
+        require_positive_u64(
+            "database.acquire_timeout_secs",
+            self.database.acquire_timeout_secs,
+        )?;
+        require_positive_u64(
+            "database.idle_timeout_secs",
+            self.database.idle_timeout_secs,
+        )?;
+        require_positive_u64(
+            "database.max_lifetime_secs",
+            self.database.max_lifetime_secs,
+        )?;
+        require_positive_u64(
+            "database.sqlx_max_connections",
+            u64::from(self.database.sqlx_max_connections),
+        )?;
+
+        require_non_empty("redis.url", self.redis.url.expose_secret())?;
+        require_positive_u64("redis.max_connections", self.redis.max_connections as u64)?;
+        require_positive_u64(
+            "redis.connect_timeout_secs",
+            self.redis.connect_timeout_secs,
+        )?;
+        require_positive_u64(
+            "redis.command_timeout_secs",
+            self.redis.command_timeout_secs,
+        )?;
+        require_positive_u64("redis.pool_timeout_secs", self.redis.pool_timeout_secs)?;
+        if self.redis.cleanup_patterns.is_empty() {
+            return Err(ConfigError::Validation {
+                field: "redis.cleanup_patterns",
+                reason: "must not be empty".to_string(),
+            });
+        }
+        for (idx, pattern) in self.redis.cleanup_patterns.iter().enumerate() {
+            if pattern.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "redis.cleanup_patterns",
+                    reason: format!("item at index {idx} must not be blank"),
+                });
+            }
+        }
+
+        require_non_empty("auth.issuer", &self.auth.issuer)?;
+        require_non_empty("auth.audience", &self.auth.audience)?;
+        require_positive_u64(
+            "auth.access_token_ttl_seconds",
+            self.auth.access_token_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.refresh_token_ttl_seconds",
+            self.auth.refresh_token_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.login_challenge_ttl_seconds",
+            self.auth.login_challenge_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.email_code_ttl_seconds",
+            self.auth.email_code_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "auth.email_code_max_attempts",
+            self.auth.email_code_max_attempts,
+        )?;
+        require_positive_u64("auth.password_min_length", self.auth.password_min_length)?;
+        require_positive_u64("auth.password_max_length", self.auth.password_max_length)?;
+        require_non_empty("auth.hmac_secret", self.auth.hmac_secret.expose_secret())?;
+        require_non_empty("auth.jwt_secret", self.auth.jwt_secret.expose_secret())?;
+        require_non_empty(
+            "auth.bootstrap_admin_username",
+            &self.auth.bootstrap_admin_username,
+        )?;
+        require_non_empty(
+            "auth.bootstrap_admin_email",
+            &self.auth.bootstrap_admin_email,
+        )?;
+        require_non_empty(
+            "auth.bootstrap_admin_display_name",
+            &self.auth.bootstrap_admin_display_name,
+        )?;
+        require_non_empty(
+            "auth.bootstrap_admin_password",
+            self.auth.bootstrap_admin_password.expose_secret(),
+        )?;
+
+        require_non_empty("mail.provider", &self.mail.provider)?;
+        require_non_empty("mail.host", &self.mail.host)?;
+        require_port("mail.port", self.mail.port)?;
+        require_non_empty("mail.from_email", &self.mail.from_email)?;
+        require_non_empty("mail.template_dir", &self.mail.template_dir)?;
+        require_positive_u64("mail.timeout_seconds", self.mail.timeout_seconds)?;
+
+        require_positive_u64("captcha.length", self.captcha.length as u64)?;
+        require_positive_u64("captcha.width", self.captcha.width as u64)?;
+        require_positive_u64("captcha.height", self.captcha.height as u64)?;
+        require_positive_u64("captcha.ttl_seconds", self.captcha.ttl_seconds)?;
+        require_positive_u64("captcha.max_attempts", self.captcha.max_attempts)?;
+        require_positive_u64("captcha.complexity", self.captcha.complexity as u64)?;
+
+        require_non_empty("nats.url", &self.nats.url)?;
+        require_port("nats.host_port", self.nats.host_port)?;
+        require_port("nats.monitor_host_port", self.nats.monitor_host_port)?;
+
+        require_non_empty("storage.minio_root_user", &self.storage.minio_root_user)?;
+        require_non_empty(
+            "storage.minio_root_password",
+            self.storage.minio_root_password.expose_secret(),
+        )?;
+        require_port(
+            "storage.minio_api_host_port",
+            self.storage.minio_api_host_port,
+        )?;
+        require_port(
+            "storage.minio_console_host_port",
+            self.storage.minio_console_host_port,
+        )?;
+        require_non_empty("storage.s3.endpoint", &self.storage.s3.endpoint)?;
+        require_non_empty("storage.s3.region", &self.storage.s3.region)?;
+        require_non_empty("storage.s3.access_key", &self.storage.s3.access_key)?;
+        require_non_empty(
+            "storage.s3.secret_key",
+            self.storage.s3.secret_key.expose_secret(),
+        )?;
+        require_non_empty(
+            "storage.s3.bucket_data_assets",
+            &self.storage.s3.bucket_data_assets,
+        )?;
+        require_non_empty("storage.s3.bucket_samples", &self.storage.s3.bucket_samples)?;
+        require_non_empty(
+            "storage.s3.bucket_quality_reports",
+            &self.storage.s3.bucket_quality_reports,
+        )?;
+        require_non_empty("storage.s3.bucket_exports", &self.storage.s3.bucket_exports)?;
+
+        require_port(
+            "smtp.mailpit_smtp_host_port",
+            self.smtp.mailpit_smtp_host_port,
+        )?;
+        require_port(
+            "smtp.mailpit_web_host_port",
+            self.smtp.mailpit_web_host_port,
+        )?;
+        require_non_empty("smtp.smtp_host", &self.smtp.smtp_host)?;
+        require_port("smtp.smtp_port", self.smtp.smtp_port)?;
+        require_non_empty("smtp.smtp_from", &self.smtp.smtp_from)?;
+
+        require_positive_u64("chain.anvil_chain_id", self.chain.anvil_chain_id)?;
+        require_port("chain.anvil_host_port", self.chain.anvil_host_port)?;
+        require_non_empty("chain.evm_rpc_url", &self.chain.evm_rpc_url)?;
+        require_positive_u64("chain.evm_chain_id", self.chain.evm_chain_id)?;
+
+        require_positive_u64(
+            "security.jwt_access_token_ttl_seconds",
+            self.security.jwt_access_token_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "security.jwt_refresh_token_ttl_seconds",
+            self.security.jwt_refresh_token_ttl_seconds,
+        )?;
+        require_non_empty(
+            "security.jwt_secret",
+            self.security.jwt_secret.expose_secret(),
+        )?;
+        require_non_empty(
+            "security.password_pepper",
+            self.security.password_pepper.expose_secret(),
+        )?;
+
+        require_non_empty("logging.rust_log", &self.logging.rust_log)?;
+        require_non_empty("logging.file.dir", &self.logging.file.dir)?;
+        require_non_empty("logging.file.prefix", &self.logging.file.prefix)?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use config::{File, FileFormat};
+
+    use super::{AppConfig, AppEnv, LogFormat, LogOutput, LogRotation};
+    use crate::errors::ConfigError;
+
+    fn load_from_overrides(pairs: &[(&str, &str)]) -> Result<AppConfig, ConfigError> {
+        let mut builder = AppConfig::base_builder()?;
+        for (key, value) in pairs {
+            builder = builder
+                .set_override(*key, *value)
+                .map_err(ConfigError::Build)?;
+        }
+        let settings = builder.build().map_err(ConfigError::Build)?;
+        AppConfig::from_settings(settings)
+    }
+
+    #[test]
+    fn uses_logging_defaults() {
+        let cfg = load_from_overrides(&[]).expect("defaults should load");
+
+        assert_eq!(cfg.app.app_env, AppEnv::Local);
+        assert_eq!(cfg.logging.log_format, LogFormat::Pretty);
+        assert_eq!(cfg.logging.log_output, LogOutput::Stdout);
+        assert_eq!(cfg.logging.file.rotation, LogRotation::Daily);
+        assert!(cfg.logging.file.non_blocking);
+        assert_eq!(
+            cfg.logging.rust_log,
+            "info,tower_http=info,hyper=warn,h2=warn"
+        );
+    }
+
+    #[test]
+    fn parses_logging_enums() {
+        let cfg = load_from_overrides(&[
+            ("logging.log_format", "compact"),
+            ("logging.log_output", "both"),
+            ("logging.file.rotation", "hourly"),
+        ])
+        .expect("enum parsing should work");
+
+        assert_eq!(cfg.logging.log_format, LogFormat::Compact);
+        assert_eq!(cfg.logging.log_output, LogOutput::Both);
+        assert_eq!(cfg.logging.file.rotation, LogRotation::Hourly);
+    }
+
+    #[test]
+    fn fails_for_invalid_ip_addr() {
+        let err = load_from_overrides(&[("http.host", "not-an-ip")]).expect_err("invalid ip");
+        match err {
+            ConfigError::Deserialize(_) => {}
+            other => panic!("unexpected error type: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn later_toml_sources_override_earlier_sources() {
+        let base = AppConfig::base_builder().expect("base builder");
+        let settings = base
+            .add_source(File::from_str("http.port = 8080", FileFormat::Toml))
+            .add_source(File::from_str("http.port = 18080", FileFormat::Toml))
+            .build()
+            .expect("settings should build");
+
+        let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
+        assert_eq!(cfg.http.port, 18080);
+    }
+
+    #[test]
+    fn parses_redis_cleanup_patterns_from_toml() {
+        let base = AppConfig::base_builder().expect("base builder");
+        let settings = base
+            .add_source(File::from_str(
+                r#"
+                [redis]
+                cleanup_patterns = ["auth:captcha:*", "!*"]
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .expect("settings should build");
+
+        let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
+        assert_eq!(
+            cfg.redis.cleanup_patterns,
+            vec!["auth:captcha:*".to_string(), "!*".to_string()]
+        );
+    }
+}

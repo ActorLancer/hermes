@@ -1,0 +1,18 @@
+[package]
+name = "migration"
+version.workspace = true
+edition.workspace = true
+description = "SeaORM migrations for Hermes backend"
+
+[lib]
+name = "migration"
+path = "src/lib.rs"
+
+[dependencies]
+sea-orm-migration.workspace = true
+async-trait = "0.1"
+argon2.workspace = true
+password-hash.workspace = true
+rand_core.workspace = true
+time.workspace = true
+uuid.workspace = true

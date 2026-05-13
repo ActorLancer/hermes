@@ -1,0 +1,28 @@
+[package]
+name = "infra-auth"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-auth = { path = "../app-auth" }
+domain-user = { path = "../domain-user" }
+infra-redis = { path = "../infra-redis" }
+argon2.workspace = true
+password-hash.workspace = true
+jsonwebtoken.workspace = true
+rand_core.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64ct.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

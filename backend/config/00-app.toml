@@ -1,6 +1,7 @@
 [app]
-app_name = "hermes-backend"
-app_env = "development"
+app_name = "data-trading-platform"
+app_version = "0.1.0"
+app_env = "local"
 tz = "Asia/Shanghai"
 
 [http]
@@ -13,10 +14,18 @@ frontend_base_url = "http://localhost:3000"
 jwt_access_token_ttl_seconds = 900
 jwt_refresh_token_ttl_seconds = 2592000
 # jwt_secret = "dev-only-change-me-please"
-jwt_secret = "5686"
+jwt_secret = "LunaTrade2026_SecureKey_A1x9"
 # password_pepper = "dev-only-password-pepper-change-me"
-password_pepper = "5686"
+password_pepper = "LunaTrade2026_SecureKey_A1x9"
 
 [logging]
+rust_log = "info,tower_http=info,hyper=warn,h2=warn"
 log_level = "info"
 log_format = "pretty"
+log_output = "both"
+
+[logging.file]
+dir = "logs"
+prefix = "api"
+rotation = "minutely"
+non_blocking = true

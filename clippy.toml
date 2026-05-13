@@ -1,4 +1,4 @@
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300
 enum-variant-name-threshold = 4
-struct-excessive-bools-threshold = 4
+max-struct-bools = 4

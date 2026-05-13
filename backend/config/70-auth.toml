@@ -1,0 +1,46 @@
+[auth]
+# JWT 签发者和受众标识
+issuer = "data-trading-platform"
+audience = "data-trading-platform-api"
+
+# 访问令牌和刷新令牌有效期
+access_token_ttl_seconds = 900
+refresh_token_ttl_seconds = 2592000
+
+# 登录挑战（如验证码/MFA）的有效期
+login_challenge_ttl_seconds = 300
+# 邮件验证码有效期
+email_code_ttl_seconds = 60
+# 验证码位数
+email_code_length = 6
+# 验证码最大尝试次数
+email_code_max_attempts = 5
+
+# 密码最小/最大长度
+password_min_length = 12
+password_max_length = 128
+# Argon2 密码哈希参数
+password_argon2_memory_cost_kib = 19456 # 密码哈希内存成本
+password_argon2_time_cost = 2 # 密码哈希时间成本（迭代次数）
+password_argon2_parallelism = 1 # 密码哈希并行度
+
+# 刷新令牌字节数
+refresh_token_bytes = 32 # 刷新令牌字节数
+# HMAC 密钥和 JWT 密钥
+hmac_secret = "${APP__AUTH__HMAC_SECRET}" # HMAC 密钥
+jwt_secret = "${APP__AUTH__JWT_SECRET}" # JWT 密钥
+access_token_blacklist_enabled = true # 访问令牌黑名单启用
+
+# 引导管理员用户名、邮箱、显示名和密码
+bootstrap_admin_username = "${APP__AUTH__BOOTSTRAP_ADMIN_USERNAME}" # 引导管理员用户名
+bootstrap_admin_email = "${APP__AUTH__BOOTSTRAP_ADMIN_EMAIL}" # 引导管理员邮箱
+bootstrap_admin_display_name = "${APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME}" # 引导管理员显示名
+bootstrap_admin_password = "${APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD}" # 引导管理员密码
+
+# 登录速率限制
+[auth.rate_limit]
+login_fail_max_attempts = 5 # 登录失败最大尝试次数
+login_fail_window_seconds = 90 # 登录失败窗口秒数
+email_code_send_interval_seconds = 30 # 邮件验证码发送间隔秒数
+email_code_daily_limit = 999 # 邮件验证码每日限制
+captcha_max_attempts = 5 # 验证码最大尝试次数

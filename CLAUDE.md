@@ -4,151 +4,87 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. The system is in **early scaffolding stage** — directory structures exist but most source files are not yet implemented.
+Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: pure backend business loop — auth module is implemented, rest is scaffolding.
 
-Core principle: business data stays off-chain; authorization rules, transaction state, quotas, settlement, and audit proofs go on-chain. An off-chain API gateway controls data access based on on-chain authorization state.
+Core principle: business data stays off-chain; authorization rules, transaction state, quotas, settlement, and audit proofs go on-chain.
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|-----------|
 | Backend API | Rust, Axum, Tokio |
-| Database | PostgreSQL accessed via SeaORM (CRUD/writes) + SQLx (complex queries/statistics/search) |
+| Database | PostgreSQL — SQLx for all queries (SeaORM only used for migrations) |
 | Cache / Rate limiting | Redis |
-| Async messaging | NATS JetStream via PostgreSQL Outbox pattern |
-| Object storage | MinIO / S3-compatible |
-| Blockchain | EVM, Solidity, Foundry, Anvil (local dev) |
-| Frontend | Next.js, TypeScript, Tailwind, shadcn/ui, TanStack Query |
-| Optional services | Go (Temporal workflows, event indexing), Python (data profiling, ML scoring), C++ (fast hash, native profiler) |
+| Async messaging | NATS JetStream via PostgreSQL Outbox (not yet implemented) |
+| Object storage | MinIO / S3-compatible (not yet implemented) |
+| Blockchain | EVM, Solidity, Foundry, Anvil (not yet implemented) |
+| Frontend | Next.js, TypeScript, Tailwind, shadcn/ui (not yet implemented) |
 
 ## Project Structure
 
 ```
 hermes/
-├── backend/            # Rust workspace root (Cargo.toml, Cargo.lock in backend/)
-│   └── crates/         # Currently empty — all crate scaffolding TBD
-├── contracts/          # Solidity contracts (Foundry project), currently scaffolding
-├── frontend/           # Next.js app, currently scaffolding
-├── services-go/        # Future Go services (NOT first phase)
-├── services-python/    # Future Python services (NOT first phase)
-├── services-cpp/       # Future C++ services (NOT first phase)
-├── schemas/            # Cross-language contracts: OpenAPI, AsyncAPI, JSON Schema
-├── infra/              # Docker configs, future K8s/Terraform
-├── tests/              # E2E, contract-integration, fixtures
-├── tools/              # Dev tools: seed-data, load-test, sample-datasets
-├── docs/               # Architecture & product docs (mostly Chinese)
-├── scripts/            # check-dev-stack.sh
-├── docker-compose.yml  # Local dev dependencies
-├── Makefile            # Top-level dev commands
-├── .env                # Local dev environment variables (ignored by Git)
-├── rust-toolchain.toml # Pins Rust 1.85.0
-├── clippy.toml         # Clippy config
-└── deny.toml           # cargo-deny license/security audit config
+├── backend/                  # Rust workspace root
+│   ├── Cargo.toml            # Workspace manifest with all dependency versions
+│   ├── config/               # Layered TOML config files (00- through 76-)
+│   ├── crates/               # 14 crates (see below)
+│   ├── templates/mail/       # Handlebars email templates
+│   └── tests/scripts/        # Bash integration test scripts
+├── contracts/                # Solidity (Foundry), scaffold only
+├── frontend/                 # Next.js, scaffold only
+├── docs/                     # Architecture & product docs (mostly Chinese)
+├── docker-compose.yml        # Local dev dependencies
+├── Makefile                  # Top-level dev commands
+└── scripts/                  # check-dev-stack.sh
 ```
 
-## Rust Backend Architecture (Hexagonal / Ports & Adapters)
-
-The backend uses a layered architecture with strict dependency direction:
+## Rust Backend Crates (what actually exists)
 
 ```
-api-server (HTTP entry point, routes, middleware, OpenAPI)
-  └─> app-services (use case orchestration)
-        ├─> domain-* (pure business rules, NO infra dependencies)
-        └─> ports (traits: Repository, Query, ObjectStorage, MessageBus, ChainProvider, etc.)
-              <── infra-* (concrete implementations: SeaORM, SQLx, NATS, Redis, MinIO, EVM, SMTP, JWT, Argon2)
+api-server (HTTP: routes, middleware, OpenAPI, extractors, state assembly)
+  └─> app-auth (use case orchestration + trait definitions for all auth dependencies)
+        ├─> domain-user (User, Username, EmailAddress, UserRole, UserStatus)
+        └─> domain-kernel (TypedUuid, Timestamp, DomainError, pagination, validation)
+              <── infra-* (concrete implementations, injected via Arc<dyn Trait>)
 ```
 
-**Key rules:**
-- `domain-*` crates must NOT depend on any `infra-*` crate
-- `app-services` must NOT directly depend on SeaORM, SQLx, NATS, MinIO, or EVM SDKs
-- `app-services` only depends on `ports` traits, `domain-*` models
-- SeaORM entities must NOT leak into domain or API layers
-- SQLx queries return DTOs, not domain aggregates
+**Actual crates and their roles:**
 
-### Planned Crates
+| Crate | Purpose |
+|-------|---------|
+| `api-server` | Axum HTTP server: routes (`/api/v1/auth`, `/health`), OpenAPI docs via utoipa, Swagger UI, `CurrentUser` extractor, `AppState` assembly |
+| `app-auth` | **Central auth crate**. Defines ALL port traits (18 traits in `ports.rs`), `AuthService` struct with constructor injection, request/response models, error types. No infrastructure dependencies — only depends on `domain-user` and `domain-kernel`. |
+| `domain-user` | `User`, `Username`, `EmailAddress`, `UserRole` (buyer/seller/admin), `UserStatus` |
+| `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers, hash traits |
+| `infra-persistence` | SeaORM entities (5 tables) + single `SqlxAuthRepositories` struct implementing ALL auth port traits via SQLx. One struct implements ~12 traits. |
+| `infra-auth` | `JwtTokenIssuer`, `Argon2PasswordHasher`, `HmacRefreshTokenGenerator`, `HmacVerificationCodeGenerator`, `RedisRateLimiter`, `RedisAccessTokenBlacklist`, `SimpleRoleGuard` |
+| `infra-captcha` | `RedisCaptchaService` (image CAPTCHA), `RedisLoginChallengeStore` (login challenge state) |
+| `infra-mail` | `MemoryMailer` (stores emails in Vec for tests), Handlebars template rendering |
+| `infra-db` | PostgreSQL connection pool (SQLx), health check, migration runner |
+| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops |
+| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models, env var overrides |
+| `infra-observability` | Tracing init, JSON stdout logging, request-id/trace-id, HTTP trace layer, panic hook |
+| `cli` | `serve` (start API server with auto-migration), `db` (migrate/seed subcommands), `openapi` (dump OpenAPI JSON) |
+| `migration` | SeaORM migrations: extensions, auth tables, bootstrap admin seed |
 
-**Domain crates** (`domain-*`):
-- `domain-kernel` — shared base types: ID, time, money, hash, status, pagination, errors
-- `domain-auth` — credentials, password rules, session, refresh/access tokens, login attempts, auth providers
-- `domain-identity` — users, organizations, roles, permissions, wallet bindings
-- `domain-assets` — data assets, versions, files, metadata, quality reports, review lifecycle
-- `domain-marketplace` — listings, pricing plans, categories, visibility rules
-- `domain-orders` — orders, order items, payments, escrow, disputes, lifecycle
-- `domain-licenses` — licenses, license terms, access grants, quotas, tokens, lifecycle
-- `domain-access` — API keys, short-term tokens, API call records, downloads, deliveries
-- `domain-audit` — business audit logs, audit events, Merkle proofs, anchor batches
-- `domain-notifications` — email messages, in-app notifications, templates
+### Key architectural patterns
 
-**Application & Ports:**
-- `app-services` — use case orchestration (register_user, create_order, issue_license, etc.)
-- `ports` — trait definitions for Repository, Query, ObjectStorage, MessageBus, ChainProvider, EmailSender, PasswordHasher, TokenIssuer, WalletVerifier, Clock
+**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields (not constructor injection). Each field is a trait defined in `app-auth::ports`. The `api-server` wires concrete `infra-*` implementations in tests and in `cli serve`. See `router.rs` tests for the wiring pattern.
 
-**Infrastructure crates** (`infra-*`):
-- `infra-db` — SeaORM entities/repositories/mappers + SQLx queries/DTOs/SQL files + connection pool
-- `infra-auth` — JWT issuance/validation, Argon2 password hashing, wallet signature verification, session management
-- `infra-nats` — NATS JetStream publisher, subscriber, subjects, stream/consumer management
-- `infra-redis` — cache, rate limiting, distributed locks
-- `infra-storage` — MinIO/S3 upload, download URL generation
-- `infra-email` — SMTP sending, template rendering
-- `infra-chain-evm` — EVM RPC client, contract bindings, transaction signing, event decoding
-- `infra-chain-solana` — reserved for Solana adapter (future)
-- `infra-observability` — tracing, structured logging, metrics, request_id/trace_id/correlation_id
-- `infra-config` — settings struct, env parsing, secrets
+**Config layering** — TOML files in `backend/config/` are loaded in numeric order, then overridden by env vars. `AppConfig` in `infra-config` owns typed sub-structs (Database, Redis, Auth, Mail, Captcha, etc.). Config files exist for services not yet implemented (NATS, storage, chain) — those keys are parsed but not consumed at runtime.
 
-**Workers & Runtime:**
-- `task-types` — NATS/Outbox message type definitions
-- `worker-runtime` — shared worker framework: retry, idempotency, DLQ, heartbeats
-- `worker-outbox-relay` — scans `outbox_events` table, publishes to NATS JetStream
-- `worker-chain` — submits EVM transactions for asset registration, license issuance, usage reporting, audit anchoring, escrow
-- `worker-chain-confirm` — polls tx receipts, confirms finality, syncs chain_status to business tables
-- `worker-quality` — downloads files from MinIO, runs CSV/JSON/Parquet profiling, generates quality reports
-- `worker-email` — consumes `email.send` tasks, renders templates, sends via SMTP
-- `worker-usage` — aggregates API call logs, builds usage Merkle trees, produces chain.usage.report tasks
-- `worker-audit` — batches audit logs, builds Merkle trees, produces chain.audit.anchor tasks
+**Single repository struct** — `infra_persistence::SqlxAuthRepositories` implements ALL auth port traits (~12 traits) on one struct backed by a single SQLx pool. Clone is cheap (pool clone).
 
-**Binaries:**
-- `api-server` — main HTTP API server
-- `cli` — admin CLI (seed data, create admin, hash files, verify Merkle proofs, check chain status)
+**Auth flow** — Two-step login: `login/start` (returns challenges + CAPTCHA) → `login/verify` (submits email code + password, returns tokens). Registration uses email verification code + CAPTCHA. Password reset similarly two-step.
 
-### Database Strategy
-
-- **SeaORM**: all CRUD, simple queries, pagination, transactional writes, Repository implementations
-- **SQLx**: complex reads only — statistics, aggregations, search, reports, dashboards
-- **Repository trait** (in `ports`): write-oriented, aggregate persistence, simple entity queries
-- **Query trait** (in `ports`): read-oriented, complex search/statistics/reports
-- SQL files live in `infra-db/src/sqlx/sql/` — do NOT inline long SQL in Rust code
-
-This is close to CQRS-lite but not a full CQRS implementation in phase 1.
-
-### Async Task System
-
-All async work flows through: **PostgreSQL Outbox → NATS JetStream → Worker processes**
-
-- `api-server` writes domain events to `outbox_events` table within business transactions
-- `worker-outbox-relay` polls `outbox_events` and publishes to NATS JetStream
-- Dedicated workers consume specific subjects and process tasks
-- `inbox_events` table ensures idempotent consumption
-- Failed tasks go to dead-letter; retry with exponential backoff
-- `worker_heartbeats` table tracks worker liveness
-
-### Auth vs Identity Split
-
-- **domain-auth** resolves "who are you, how do you log in" (credentials, sessions, tokens, login attempts)
-- **domain-identity** resolves "which org do you belong to, what can you access" (users, orgs, roles, permissions)
-- Phase 1 auth APIs: `register`, `login`, `logout`, `refresh`, `me`
-- Future: wallet signature login, password reset, MFA, OAuth/OIDC
-
-### Audit vs Observability Split
-
-- **domain-audit**: business audit logs — persisted to DB, Merkle-rooted, chain-anchored, verifiable. Tracks business actions (login, asset upload, order payment, license issuance, API calls, admin operations).
-- **infra-observability**: system runtime logs — stdout JSON, structured tracing, Prometheus metrics. NOT persisted to PostgreSQL. Consumed by Loki/Grafana.
+**Error handling** — `app_auth::AppAuthError` enum with `#[error]` derive, converted to HTTP responses in `api-server::error::ApiError`. Each crate defines its own error type.
 
 ## Local Development
 
 ### Starting Dependencies
 
 ```bash
-docker compose up -d                 # Start all: postgres, redis, nats, minio, mailpit, anvil
+docker compose up -d                 # Start PostgreSQL, Redis, NATS, MinIO, Mailpit, Anvil
 make dev-stack-check                  # Verify all services healthy
 ```
 
@@ -175,13 +111,37 @@ make backend-clippy                   # cargo clippy --workspace --all-targets -
 make backend-run PKG=api-server       # cargo run -p api-server
 ```
 
-## Development Phase Plan
+Run a single test (from `backend/` directory):
+```bash
+cargo test -p api-server router::tests::health_live_returns_200
+```
 
-1. **Phase 1** (current): Pure backend business loop — auth, assets, orders, licenses, access without blockchain integration
-2. **Phase 2A**: Basic on-chain anchoring — hash key business events on-chain
-3. **Phase 2B**: On-chain authorization automation — LicenseManager, UsageMeter, DataEscrow
-4. **Phase 3**: Frontend MVP — complete demo-able system
-5. **Phase 4**: Engineering hardening — retries, DLQ, heartbeats, monitoring, tests, advanced quality detection
+Run the CLI directly:
+```bash
+cd backend && cargo run -p cli -- serve          # Start API server
+cd backend && cargo run -p cli -- db migrate     # Run pending migrations
+cd backend && cargo run -p cli -- db seed        # Seed bootstrap admin
+cd backend && cargo run -p cli -- openapi        # Dump OpenAPI JSON to stdout
+```
+
+### Integration Test Scripts
+
+Bash scripts in `backend/tests/scripts/` exercise the full auth flow against a running server:
+- `auth_test.sh` — full happy-path flow (CAPTCHA → register → login → refresh → logout)
+- `auth_negative_smoke.sh` — error cases for each endpoint
+- `auth_negative_full_chain.sh` — interactive script using a real email inbox
+- `audit_app_config_consumption.sh` — checks that every config key is consumed at runtime
+
+### Email Templates
+
+Handlebars templates in `backend/templates/mail/`. Naming convention: `{purpose}_{lang}.hbs` (e.g., `register_zh.hbs`, `login_zh.hbs`). The `MemoryMailer` in tests stores rendered emails; production will use SMTP via `lettre`.
+
+## Rust Edition & Tooling
+
+- **Rust 1.85.0** (pinned in `rust-toolchain.toml`)
+- **Edition 2024** (all crates)
+- Workspace resolver v3
+- Default-members: `cli` only (so `cargo run` in backend/ runs the CLI)
 
 ## Conventional Commits
 
