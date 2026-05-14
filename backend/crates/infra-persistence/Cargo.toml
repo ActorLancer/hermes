@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+app-assets = { path = "../app-assets" }
 app-auth = { path = "../app-auth" }
+app-outbox = { path = "../app-outbox" }
 domain-user = { path = "../domain-user" }
 infra-db = { path = "../infra-db" }
 async-trait.workspace = true

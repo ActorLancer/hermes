@@ -226,3 +226,22 @@ pub struct AuthzConfig {
     pub audit_deny_enabled: bool,
     pub audit_admin_action_enabled: bool,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LakehouseConfig {
+    pub enabled: bool,
+    pub lakekeeper_catalog_url: String,
+    pub lakekeeper_management_url: String,
+    pub warehouse_name: String,
+    pub catalog_name: String,
+    pub clickhouse_url: String,
+    pub clickhouse_user: String,
+    pub clickhouse_password: SecretString,
+    pub clickhouse_database: String,
+    pub clickhouse_http_host_port: u16,
+    pub clickhouse_native_host_port: u16,
+    pub raw_bucket: String,
+    pub lakehouse_bucket: String,
+    pub staging_bucket: String,
+    pub export_bucket: String,
+}

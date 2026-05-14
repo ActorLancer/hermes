@@ -1,0 +1,531 @@
+# Agent 开发任务：Phase 8 License / Access Grant + Delivery Access Foundation
+
+你正在开发数据交易平台 ActorLancer/hermes（必须完整阅读 docs/design/delivery-access-foundation.md 文档，此文档是本阶段实现目标的技术设计和实施方案。）：
+
+- GitHub：`https://github.com/ActorLancer/hermes`
+- 分支：`dev`
+- 技术栈：Rust workspace + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + Iceberg + ClickHouse + SeaORM/SQLx + outbox_events + worker
+- 当前已完成：基础设施、认证、安全加固、日志、异步 outbox/worker/NATS/DLQ、轻量 AuthZ、数据资产湖仓底座、文件上传存储、数据摄取标准化、Iceberg 注册、ClickHouse 查询分析、数据质量画像、Review/Notification、Listing/Sales Plan、Order/Alipay Sandbox Payment
+- 当前目标：实现 Phase 7：License / Access Grant，并完成 Delivery / Access 的基础底座，为后续下载交付与 API 调用交付打基础
+
+## 一、必须遵循的产品目标
+
+这是数据交易平台，不是普通文件商城。平台支持：
+
+1. 公开市场匿名浏览数据产品
+2. 登录后购买、支付、发布、审核、授权、交付
+3. 一个数据产品可以有多个销售方案
+4. 一个销售方案可以包含不同交付方式
+5. 目前主交付方式：
+   - 文件下载 + Pre-signed URL
+   - API 按次收费调用
+6. API 提供方接入方式：
+   - Hosted 模式：卖家上传数据，平台托管并生成 API
+   - Proxy 模式：平台代理转发到卖家 API
+7. 日志、审计、用量记录非常重要
+8. 管理员不能直接查看或使用买卖双方真实数据内容
+9. 本阶段要先实现 License / Access Grant，但要为 Delivery / Access 保留完整扩展接口
+
+## 二、本阶段范围
+
+必须完成：
+
+- License 许可证模型
+- Access Grant 访问授权模型
+- 授权状态机
+- 授权范围 scope
+- 授权额度 quota
+- Download entitlement
+- API entitlement
+- API key 管理
+- Download token 管理
+- 授权校验 service
+- 授权缓存 Redis
+- quota Redis 原子扣减
+- usage_events
+- download/api access logs
+- order.paid 事件消费
+- 幂等生成 license / grants / entitlements
+- outbox 事件
+- 审计日志
+- 管理员 suspend/resume/revoke
+- 买家查询自己的 license/grant
+- 全面测试
+
+可以做 MVP，但必须预留：
+
+- APISIX Gateway route sync
+- OpenMeter usage event exporter
+- Lago billing extension
+- API Gateway provider abstraction
+- Hosted API query template
+- Proxy API provider connection
+
+## 三、架构要求
+
+### 1. License
+
+License 是订单支付成功后生成的许可证。
+
+要求：
+
+- 关联 buyer/seller/order/asset/listing/sales_plan
+- 保存 sales_plan_snapshot、asset_snapshot、price_snapshot
+- 状态：pending, active, suspended, expired, revoked, exhausted
+- 支持 valid_from / valid_until
+- 支持 revoke_reason
+- 使用 idempotency_key 防止重复生成
+- 所有状态变更写 audit_logs
+- 所有生成过程由 worker 消费 order.paid.v1 事件触发
+
+### 2. Access Grant
+
+Access Grant 是具体访问授权。
+
+要求：
+
+- 一个 License 可以生成多个 Access Grant
+- grant 关联 license/buyer/seller/asset/asset_version/listing/sales_plan
+- delivery_mode：
+  - file_download
+  - api_hosted
+  - api_proxy
+- 状态：active, suspended, expired, revoked, exhausted
+- 保存 policy_snapshot / scope_snapshot / quota_snapshot
+- 支持 valid_from / valid_until
+- 支持幂等生成
+- 支持 Redis 缓存
+
+### 3. Scope
+
+必须支持：
+
+- asset
+- asset_version
+- file_object
+- iceberg_table
+- clickhouse_view
+- api_endpoint
+- field_set
+- row_filter
+
+### 4. Quota
+
+必须支持：
+
+- download_count
+- api_call
+- rows
+- bytes
+- daily_api_call
+- monthly_api_call
+
+要求：
+
+- PostgreSQL 是事实源
+- Redis 是快速扣减层
+- Redis 扣减必须原子化，使用 Lua 或等价方式
+- 必须有 reconcile 设计
+- 并发测试不能超扣
+
+### 5. Download Entitlement
+
+要求：
+
+- 绑定 grant
+- 指定 bucket/object_key
+- 支持 object_hash/object_size
+- 支持 max_downloads/used_downloads
+- 支持 presign_ttl_seconds
+- 支持 token_ttl_seconds
+- 支持 allow_range
+- 支持 force_broker_streaming
+- 支持 allowed_ip_cidrs
+- MinIO bucket 必须保持 private
+- 不允许公开匿名下载
+- 不得直接暴露 object key 给前端
+
+下载流程：
+
+1. 买家请求创建 download token
+2. 校验 grant/license/scope/quota/IP
+3. 创建 download_tokens，只存 token_hash
+4. 返回一次性 token
+5. 买家访问 `/v1/delivery/downloads/{token}`
+6. broker 校验 token
+7. broker 生成极短期 presigned URL
+8. 默认 broker 流式转发 MinIO 对象
+9. 成功后记录 consumed_at
+10. 写 download_access_logs
+11. 写 usage_events
+12. 写 audit/outbox
+
+### 6. API Entitlement
+
+要求：
+
+- provider_mode：hosted/proxy
+- endpoint_id
+- max_calls/used_calls
+- rate_limit_per_minute
+- rate_limit_per_hour
+- max_rows_per_call
+- max_response_bytes
+- timeout_ms
+- charge_policy：
+  - on_request_accepted
+  - on_success
+  - on_provider_response
+- allowed_ip_cidrs
+- status
+
+### 7. API Key
+
+要求：
+
+- 支持为 grant 创建 API key
+- key 明文只返回一次
+- 数据库只存 prefix + hash
+- 支持 revoke
+- 支持 expires_at
+- 支持 last_used_at
+- 日志不能打印明文 key
+
+建议 key 格式：
+
+`hm_test_{prefix}.{secret}`
+`hm_live_{prefix}.{secret}`
+
+### 8. Hosted API
+
+本阶段至少完成底座：
+
+- api_provider_connections 支持 provider_mode=hosted
+- api_endpoint_specs 支持 hosted_query_template
+- Hosted API 只能使用预定义 SQL 模板
+- 买家不能传 SQL
+- 参数必须 JSON Schema 校验
+- 查询 ClickHouse 时使用 readonly 用户
+- 设置 max_rows/max_response_bytes/timeout
+- query_id = request_id
+- 写 api_call_logs / usage_events
+
+### 9. Proxy API
+
+本阶段至少完成底座：
+
+- api_provider_connections 支持 provider_mode=proxy
+- 保存 seller/provider/base_url/auth_type/encrypted_credentials
+- endpoint_specs 保存 method/public_path/upstream_path/request_schema/response_schema
+- 禁止买家传 upstream URL
+- 禁止买家覆盖 Authorization/Host/X-Forwarded-For 等危险 header
+- provider credentials 必须加密存储
+- 支持 timeout
+- 支持响应大小限制
+- 写 api_call_logs / usage_events
+
+## 四、数据库迁移要求
+
+新增迁移文件，命名遵循当前项目迁移规范。
+
+必须创建以下表：
+
+- licenses
+- license_status_history
+- access_grants
+- access_grant_scopes
+- access_grant_quotas
+- download_entitlements
+- download_tokens
+- download_access_logs
+- api_entitlements
+- api_access_keys
+- api_provider_connections
+- api_endpoint_specs
+- api_call_logs
+- usage_events
+- gateway_route_bindings
+
+所有表必须：
+
+- uuid 主键
+- created_at
+- updated_at，如适用
+- status CHECK
+- 必要索引
+- 必要 unique constraint
+- 必要 FK
+- 不存明文 token/api key/provider secret
+
+## 五、Redis Key 设计
+
+统一前缀：
+
+`hermes:{env}:access:*`
+
+必须实现：
+
+- `hermes:{env}:access:license:{license_id}`
+- `hermes:{env}:access:grant:{grant_id}`
+- `hermes:{env}:access:api_key_prefix:{prefix}`
+- `hermes:{env}:access:download_token:{token_hash}`
+- `hermes:{env}:quota:api_call:{grant_id}:{endpoint_id}`
+- `hermes:{env}:quota:download:{grant_id}:{entitlement_id}`
+- `hermes:{env}:rl:api:{grant_id}:{endpoint_id}:{window}`
+
+要求：
+
+- TTL 不得超过授权有效期
+- revoke/suspend 时必须失效缓存
+- quota 扣减必须原子化
+- Redis 不可用时必须有 PostgreSQL fallback
+
+## 六、outbox / worker 要求
+
+新增事件：
+
+- license.issue_requested.v1
+- license.issued.v1
+- access_grant.create_requested.v1
+- access_grant.created.v1
+- delivery_entitlement.create_requested.v1
+- download.token.issued.v1
+- download.started.v1
+- download.completed.v1
+- download.failed.v1
+- api.call.accepted.v1
+- api.call.completed.v1
+- api.call.failed.v1
+- quota.consumed.v1
+- grant.exhausted.v1
+- license.expired.v1
+- license.revoked.v1
+- usage.metered.v1
+- gateway.route_sync_requested.v1
+
+必须保证：
+
+- 事件不可变
+- 幂等处理
+- processed_events 防重
+- 失败进入 DLQ
+- 重试不会重复生成 license/grant
+- 数据库写入与 outbox 写入在同一事务
+
+## 七、API 要求
+
+实现以下 API：
+
+### 买家 API
+
+- `GET /v1/me/licenses`
+- `GET /v1/me/access-grants`
+- `GET /v1/me/access-grants/{grant_id}`
+- `POST /v1/access/check`
+- `GET /v1/access/grants/{grant_id}/downloads`
+- `POST /v1/access/grants/{grant_id}/downloads/{entitlement_id}/tokens`
+- `GET /v1/access/grants/{grant_id}/api-keys`
+- `POST /v1/access/grants/{grant_id}/api-keys`
+- `DELETE /v1/access/grants/{grant_id}/api-keys/{key_id}`
+
+### 交付 API MVP
+
+- `GET /v1/delivery/downloads/{download_token}`
+- `GET /v1/gateway/apis/{endpoint_key}`
+- `POST /v1/gateway/apis/{endpoint_key}`
+
+### 管理员 API
+
+- `POST /v1/admin/licenses/{license_id}/suspend`
+- `POST /v1/admin/licenses/{license_id}/resume`
+- `POST /v1/admin/licenses/{license_id}/revoke`
+- `POST /v1/admin/access-grants/{grant_id}/suspend`
+- `POST /v1/admin/access-grants/{grant_id}/resume`
+- `POST /v1/admin/access-grants/{grant_id}/revoke`
+
+权限要求：
+
+- 买家只能查看自己的 license/grant
+- 卖家只能看聚合销售/调用情况，不得直接访问买家 token/key
+- 管理员只能做审核/纠纷/状态处理，不得直接下载真实数据
+- 所有接口接入现有 AuthZ can() 体系
+
+## 八、docker-compose 变化
+
+在当前 docker-compose 中新增可选 profile：
+
+- `gateway`
+
+加入服务：
+
+- etcd
+- apisix
+
+APISIX 配置文件放到：
+
+`infra/docker/apisix/config.yaml`
+
+APISIX 只作为可选开发服务，不得让系统强依赖它才能通过核心测试。
+
+OpenMeter 本阶段只做 exporter trait，不强制加入 compose。
+
+## 九、外部依赖建议
+
+Rust 侧可使用：
+
+- `aws-config`
+- `aws-sdk-s3`
+- `clickhouse`
+- `reqwest`
+- `argon2`
+- `rand`
+- `hmac`
+- `sha2`
+- `ipnet`
+- `jsonschema`
+- `serde_json`
+- `async-nats`
+- `redis`
+- `sea-orm`
+- `sqlx`
+- `utoipa`
+
+如果项目已有等价依赖，优先复用现有版本。
+
+## 十、测试要求
+
+必须新增全面测试。
+
+### 单元测试
+
+- License 状态机
+- AccessGrant 状态机
+- Scope match
+- Quota consume
+- API key hash/verify
+- Download token hash/verify
+- IP/CIDR 校验
+- Query template 参数校验
+
+### Repository 测试
+
+- create license 幂等
+- duplicate order.paid 不重复生成
+- create grants transaction
+- revoke license 后 grant 状态处理
+- quota optimistic lock
+- usage_events insert
+
+### Redis 测试
+
+- grant cache
+- quota atomic decrement
+- rate limit
+- token TTL
+- revoke cache invalidation
+
+### Worker 测试
+
+- order.paid -> license
+- license.issued -> grant
+- grant.created -> entitlements
+- 重复事件幂等
+- 失败进入 DLQ
+
+### Download E2E
+
+- 已购买可创建 token
+- 未购买不可创建 token
+- 非 owner 不可下载
+- token 过期失败
+- token 二次使用失败
+- 超出下载次数失败
+- revoked grant 失败
+- IP 不匹配失败
+- 成功下载写 log/usage
+
+### API Hosted E2E
+
+- API key 调用成功
+- API key 错误失败
+- quota 不足失败
+- 参数 schema 错误失败
+- SQL 注入参数不生效
+- max_rows 生效
+- ClickHouse timeout 记录失败
+- usage_events 正确写入
+
+### API Proxy E2E
+
+- Proxy GET 成功
+- Proxy POST 成功
+- provider timeout
+- provider 5xx
+- 响应体过大失败
+- 危险 header 被过滤
+- provider credential 不泄露
+- charge_policy 正确
+
+### 安全测试
+
+- token/api key 明文不入库
+- 日志不打印 secret
+- MinIO bucket private
+- admin 不能直接下载数据
+- seller 不能查看 buyer secret
+
+### 并发测试
+
+- 并发 API 调用不超扣 quota
+- 并发同 token 下载只允许一次成功
+- Redis 故障 fallback PostgreSQL
+- PostgreSQL 乐观锁冲突可重试
+
+## 十一、验收标准
+
+完成后必须满足：
+
+1. `cargo fmt --all` 通过
+2. `cargo clippy --workspace --all-targets -- -D warnings` 通过
+3. `cargo test --workspace` 通过
+4. 数据库 migration 可从空库执行成功
+5. docker compose 默认服务正常
+6. gateway profile 可启动 APISIX
+7. order.paid 事件可幂等生成 license/grant/entitlement
+8. 买家能查询自己的授权
+9. 未购买用户不能访问
+10. download token 可生成、可校验、可过期、可防重放
+11. API key 可生成、可撤销、可鉴权
+12. Hosted API MVP 可调用 ClickHouse 查询模板
+13. Proxy API MVP 可转发受控 provider endpoint
+14. 所有访问都有 access log
+15. 所有可计量行为都有 usage_events
+16. 所有状态变更都有 audit log
+17. 所有敏感信息不明文落库、不进入日志
+
+## 十二、实现注意事项
+
+- 不要推翻现有模块
+- 优先复用已有 auth、authz、outbox、worker、audit、config、database、redis、storage 设计
+- 所有新增能力必须有清晰边界
+- 不要在本阶段强行做完整计费系统
+- 不要强依赖 OpenMeter/Lago
+- 不要让 APISIX 成为核心测试前置条件
+- 不要开放任意 SQL
+- 不要直接暴露 MinIO object key
+- 不要让卖家 provider URL 由买家输入
+- 不要在日志中打印 token/api key/provider credential
+- 复杂 SQL 可用 sqlx，普通 CRUD 可用 SeaORM
+- 所有状态流转必须有审计
+- 所有 worker 必须幂等
+- 所有 quota 扣减必须可并发安全
+
+请在实现前先阅读当前代码结构和已有约定，然后按最小侵入方式实现。实现完成后输出：
+
+1. 修改文件清单
+2. 数据库迁移说明
+3. 新增配置说明
+4. 新增 API 列表
+5. 测试运行结果
+6. 已知限制
+7. 下一阶段 Phase 8 Delivery / Access 建议

@@ -8,10 +8,12 @@ use std::{
 use tempfile::NamedTempFile;
 use utoipa::OpenApi;
 
+mod assets;
 mod auth;
 mod authz;
 mod health;
 
+pub use assets::AssetsApiDoc;
 pub use auth::AuthApiDoc;
 pub use authz::AuthzApiDoc;
 pub use health::HealthApiDoc;
@@ -27,13 +29,14 @@ pub trait ApiDocProvider {
 }
 
 pub fn get_api_docs_registry() -> ApiDocRegistry {
-    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc, &AuthApiDoc, &AuthzApiDoc])
+    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc, &AuthApiDoc, &AuthzApiDoc, &AssetsApiDoc])
 }
 
 pub fn merged_openapi() -> utoipa::openapi::OpenApi {
     let mut merged = HealthApiDoc::openapi();
     merged.merge(AuthApiDoc::openapi());
     merged.merge(AuthzApiDoc::openapi());
+    merged.merge(AssetsApiDoc::openapi());
     merged
 }
 

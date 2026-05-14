@@ -152,7 +152,7 @@ services:
     user: "0:0"
     ports:
       - "18123:8123"
-      - "19000:9000"
+      - "19100:9000"
     environment:
       CLICKHOUSE_DB: default
       CLICKHOUSE_USER: default

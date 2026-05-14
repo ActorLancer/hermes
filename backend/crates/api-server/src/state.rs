@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use app_assets::AssetService;
 use app_auth::AuthService;
 use app_authz::DefaultAuthorizationService;
 use infra_config::AppConfig;
@@ -13,6 +14,7 @@ pub struct AppState {
     pub redis: Option<Arc<RedisState>>,
     pub auth_service: Arc<AuthService>,
     pub authz_service: Arc<DefaultAuthorizationService>,
+    pub asset_service: Option<Arc<AssetService>>,
 }
 
 impl AppState {
@@ -29,6 +31,12 @@ impl AppState {
             redis: redis.map(Arc::new),
             auth_service: Arc::new(auth_service),
             authz_service: Arc::new(authz_service),
+            asset_service: None,
         }
+    }
+
+    pub fn with_asset_service(mut self, asset_service: AssetService) -> Self {
+        self.asset_service = Some(Arc::new(asset_service));
+        self
     }
 }

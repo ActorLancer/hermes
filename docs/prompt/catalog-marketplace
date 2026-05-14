@@ -1,0 +1,552 @@
+你正在开发数据交易平台 ActorLancer/hermes：
+
+- GitHub：`https://github.com/ActorLancer/hermes`
+- 分支：`dev`
+- 技术栈：Rust workspace + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + ClickHouse + Anvil + Solidity
+- 当前已完成：基础设施、认证、安全加固、日志、outbox/worker/NATS/DLQ、轻量 AuthZ、数据资产湖仓底座、质量画像、审核通知、Listing/Sales Plan、Order/Alipay Sandbox Payment、License / Access Grant、Delivery / Access、Chain / Anchor / Contract Automation
+- 当前目标：实现 Phase 10：Catalog / Marketplace
+
+## 一、阶段目标
+
+实现公开数据交易市场（必须完整阅读 docs/design/catalog-marketplace.md 文档，这是此阶段执行的设计方案和实施计划文档）：
+
+1. Public Catalog 产品列表
+2. 数据产品详情页聚合 API
+3. 搜索 / 筛选 / 排序 / Facet
+4. 分类 / 标签
+5. 卖家公开主页
+6. 质量画像公开摘要展示
+7. 链上证明公开摘要展示
+8. 销售方案展示
+9. 购买入口 Purchase Intent
+10. 卖家市场管理 API
+11. 管理员 Catalog 运营 API
+12. Catalog Indexer Worker
+13. Redis 缓存
+14. 前端预留结构和 DTO 类型
+
+Catalog 是读模型，不是交易事实源。不能推翻现有 asset/listing/sales_plan/order/license/delivery/chain 模块。
+
+## 二、禁止事项
+
+- 不要重新实现资产上传
+- 不要重新实现订单支付
+- 不要重新实现 License / Access Grant
+- 不要重新实现 Delivery / Access
+- 不要重新实现 Chain Proof
+- 不要暴露 MinIO object key
+- 不要暴露真实文件路径
+- 不要暴露 API key
+- 不要暴露 download token
+- 不要暴露 provider credential
+- 不要公开未审核资产
+- 不要公开下架 listing
+- 不要公开 inactive sales_plan
+- 不要泄露 buyer_id
+- 不要让 admin 直接下载真实数据
+- 不要让 Meilisearch 成为 MVP 硬依赖
+
+## 三、数据库迁移
+
+新增或补齐以下表：
+
+- catalog_products
+- catalog_product_snapshots
+- catalog_search_documents
+- catalog_categories
+- catalog_tags
+- catalog_product_tags
+- catalog_product_categories
+- seller_public_profiles
+- marketplace_metrics
+- catalog_impressions
+- catalog_clicks
+- catalog_search_queries
+- catalog_index_jobs
+- catalog_curations
+
+要求：
+
+- uuid 主键
+- created_at / updated_at
+- status CHECK
+- 必要 FK
+- 必要索引
+- idempotency_key unique
+- public_slug unique
+- search_vector GIN index
+- tags/categories/delivery_modes GIN index
+- pg_trgm extension
+- title/search_text trigram index
+
+启用：
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+````
+
+## 四、搜索设计
+
+MVP 使用 PostgreSQL 搜索：
+
+* Full Text Search
+* tsvector
+* GIN index
+* pg_trgm 模糊搜索
+* SQL facet 聚合
+
+实现 `CatalogSearchEngine` trait：
+
+* `PostgresCatalogSearchEngine`：默认实现
+* `MeilisearchCatalogSearchEngine`：可选占位，不作为核心依赖
+
+支持查询参数：
+
+* q
+* category
+* tags
+* seller
+* delivery_mode
+* price_min
+* price_max
+* quality_min
+* chain_verified
+* sample_available
+* preview_available
+* data_region
+* data_update_frequency
+* sort
+* page
+* page_size
+
+支持排序：
+
+* relevance
+* published_desc
+* price_asc
+* price_desc
+* quality_desc
+* trust_desc
+* popularity_desc
+* sales_desc
+
+## 五、Catalog Indexer
+
+实现 Catalog Indexer Worker。
+
+监听事件：
+
+* asset.review.approved.v1
+* asset.version.published.v1
+* quality.report.generated.v1
+* listing.published.v1
+* listing.unpublished.v1
+* sales_plan.created.v1
+* sales_plan.updated.v1
+* sales_plan.disabled.v1
+* chain.anchor.confirmed.v1
+* seller.profile.updated.v1
+* order.paid.v1
+* delivery.completed.v1
+* api.call.completed.v1
+
+流程：
+
+1. 收到事件
+2. 创建 catalog_index_jobs
+3. worker 锁定 job
+4. 聚合 asset/version/listing/sales_plan/quality/chain/seller
+5. upsert catalog_products
+6. upsert catalog_search_documents
+7. create catalog_product_snapshots
+8. refresh marketplace_metrics
+9. invalidate Redis cache
+10. emit catalog.product.indexed.v1
+
+公开条件：
+
+* asset approved
+* asset_version active/published
+* listing online/published
+* 至少一个 sales_plan active
+* seller active
+* product visibility public
+
+否则 product hidden/suspended。
+
+## 六、Redis 设计
+
+使用 cache-aside。
+
+实现 key：
+
+* `hermes:{env}:catalog:product_detail:{public_slug}`
+* `hermes:{env}:catalog:search:{query_hash}`
+* `hermes:{env}:catalog:facets:{filter_hash}`
+* `hermes:{env}:catalog:categories:tree`
+* `hermes:{env}:catalog:tags:popular`
+* `hermes:{env}:catalog:seller:{public_slug}`
+* `hermes:{env}:catalog:trending:{window}`
+
+TTL：
+
+* product detail：600s
+* search result：120s
+* facets：300s
+* categories/tags：1800s
+* seller：600s
+
+以下事件必须主动失效缓存：
+
+* catalog.product.indexed.v1
+* listing.unpublished.v1
+* sales_plan.updated.v1
+* quality.report.generated.v1
+* chain.anchor.confirmed.v1
+* seller.profile.updated.v1
+
+## 七、API 设计
+
+### Public API
+
+实现：
+
+* `GET /v1/public/catalog/products`
+* `GET /v1/public/catalog/products/{slug}`
+* `GET /v1/public/catalog/categories`
+* `GET /v1/public/catalog/tags`
+* `GET /v1/public/catalog/facets`
+* `GET /v1/public/catalog/sellers/{seller_slug}`
+
+未登录用户可访问，但只能看到 public + published + approved 内容。
+
+### Purchase Intent API
+
+实现：
+
+* `POST /v1/catalog/products/{slug}/purchase-intents`
+
+要求登录 buyer。
+
+校验：
+
+* listing online
+* sales_plan active
+* asset approved
+* asset_version active
+* seller active
+* buyer 可购买
+* 价格快照正确
+
+返回：
+
+* can_purchase
+* price_snapshot
+* create_order_endpoint
+
+不要在这里重新实现订单，只连接已有订单创建流程。
+
+### Seller API
+
+实现：
+
+* `GET /v1/seller/marketplace/products`
+* `GET /v1/seller/marketplace/products/{product_id}`
+* `GET /v1/seller/marketplace/products/{product_id}/metrics`
+* `POST /v1/seller/marketplace/products/{product_id}/refresh-index`
+* `GET /v1/seller/public-profile`
+* `PUT /v1/seller/public-profile`
+
+卖家只能操作自己的商品。
+
+### Admin API
+
+实现：
+
+* `GET /v1/admin/catalog/products`
+* `GET /v1/admin/catalog/products/{product_id}`
+* `POST /v1/admin/catalog/products/{product_id}/hide`
+* `POST /v1/admin/catalog/products/{product_id}/restore`
+* `POST /v1/admin/catalog/products/{product_id}/refresh-index`
+* `GET /v1/admin/catalog/index-jobs`
+* `POST /v1/admin/catalog/index-jobs/{job_id}/retry`
+* `GET /v1/admin/catalog/categories`
+* `POST /v1/admin/catalog/categories`
+* `PUT /v1/admin/catalog/categories/{category_id}`
+* `GET /v1/admin/catalog/tags`
+* `POST /v1/admin/catalog/tags`
+* `PUT /v1/admin/catalog/tags/{tag_id}`
+* `GET /v1/admin/catalog/curations`
+* `POST /v1/admin/catalog/curations`
+* `PUT /v1/admin/catalog/curations/{curation_id}`
+* `DELETE /v1/admin/catalog/curations/{curation_id}`
+
+## 八、前端预留结构
+
+如果项目已有 frontend，则补充以下结构；如果没有，只创建 docs 或 DTO 类型说明即可，不要强行搭建完整前端。
+
+建议结构：
+
+```text
+frontend/src/app/marketplace/page.tsx
+frontend/src/app/marketplace/[slug]/page.tsx
+frontend/src/app/marketplace/categories/[slug]/page.tsx
+frontend/src/app/marketplace/sellers/[slug]/page.tsx
+frontend/src/app/seller/marketplace/page.tsx
+frontend/src/app/admin/catalog/page.tsx
+
+frontend/src/features/catalog/api.ts
+frontend/src/features/catalog/types.ts
+frontend/src/features/catalog/components/ProductCard.tsx
+frontend/src/features/catalog/components/ProductGrid.tsx
+frontend/src/features/catalog/components/ProductSearchBar.tsx
+frontend/src/features/catalog/components/ProductFilters.tsx
+frontend/src/features/catalog/components/ProductSortSelect.tsx
+frontend/src/features/catalog/components/QualityBadge.tsx
+frontend/src/features/catalog/components/ChainProofBadge.tsx
+frontend/src/features/catalog/components/DeliveryModeBadge.tsx
+frontend/src/features/catalog/components/SalesPlanCard.tsx
+frontend/src/features/catalog/components/SellerProfileCard.tsx
+frontend/src/features/catalog/components/PurchasePanel.tsx
+```
+
+所有 mock 数据必须加 TODO 注释：
+
+```ts
+// TODO: replace mock data with /v1/public/catalog/products API
+```
+
+## 九、docker-compose 变化
+
+MVP 不新增默认服务。
+
+可选增加 profile `search`：
+
+* meilisearch
+
+但不得让核心测试依赖 Meilisearch。
+
+如果添加 Meilisearch，配置：
+
+* `MEILI_ENV=development`
+* `MEILI_MASTER_KEY`
+* volume 持久化
+* host port 默认 17700
+
+## 十、配置文件
+
+新增：
+
+* `backend/config/110-catalog.toml`
+* `backend/config/111-search.toml`
+
+配置内容：
+
+* default_page_size
+* max_page_size
+* cache TTL
+* indexer 开关
+* indexer lock seconds
+* search provider
+* postgres search language
+* trigram threshold
+* meilisearch endpoint，占位关闭
+
+## 十一、outbox 事件
+
+新增事件：
+
+* catalog.product.index_requested.v1
+* catalog.product.indexed.v1
+* catalog.product.unpublished.v1
+* catalog.search_document.updated.v1
+* catalog.cache.invalidated.v1
+* catalog.metrics.updated.v1
+* catalog.seller_profile.updated.v1
+* catalog.category.updated.v1
+* catalog.tag.updated.v1
+
+所有 index job 必须幂等。
+
+## 十二、测试要求
+
+### 单元测试
+
+* CatalogProduct 状态机
+* public_slug 生成
+* 产品公开条件判断
+* 价格区间聚合
+* 交付方式聚合
+* 质量摘要生成
+* 链上证明摘要生成
+* filter parser
+* sort parser
+* facet 聚合
+
+### Repository 测试
+
+* catalog_products upsert
+* catalog_search_documents upsert
+* snapshots version 递增
+* catalog_index_jobs 幂等创建
+* SKIP LOCKED 锁定
+* category/tag CRUD
+* seller profile upsert
+* marketplace metrics 更新
+
+### Search 测试
+
+* title 命中
+* summary 命中
+* tags 命中
+* 模糊搜索命中
+* category filter
+* delivery_mode filter
+* quality_min filter
+* chain_verified filter
+* price range filter
+* sort=quality_desc
+* sort=price_asc
+* sort=popularity_desc
+* pagination
+
+### Redis 测试
+
+* product detail cache hit/miss
+* search cache hit/miss
+* facet cache hit/miss
+* category cache
+* tag cache
+* product indexed 后缓存失效
+* listing unpublished 后缓存失效
+
+### Indexer 测试
+
+* listing.published -> catalog product published
+* listing.unpublished -> hidden
+* quality.report.generated -> quality_summary 更新
+* sales_plan.updated -> price range 更新
+* chain.anchor.confirmed -> chain_verified 更新
+* seller.profile.updated -> seller snapshot 更新
+* 重复事件不重复创建
+* failed job retry
+* max_attempts 后 dead
+
+### Public API E2E
+
+* 未登录访问产品列表
+* 未登录访问产品详情
+* hidden 商品不可见
+* suspended 商品不可见
+* 未审核资产不可见
+* 搜索正确
+* 筛选正确
+* 排序正确
+* 详情包含 sales_plans
+* 详情包含 quality summary
+* 详情包含 chain proof summary
+* 不返回 MinIO object key
+* 不返回 provider credential
+
+### Purchase Intent E2E
+
+* 未登录失败
+* buyer 成功
+* inactive sales_plan 失败
+* offline listing 失败
+* rejected asset 失败
+* suspended seller 失败
+* price snapshot 正确
+* 返回 create order endpoint
+
+### Seller API E2E
+
+* 卖家只能看自己的 marketplace products
+* 卖家不能刷新别人商品
+* 卖家可更新 public profile
+* metrics 不泄露 buyer key/token
+
+### Admin API E2E
+
+* admin hide product
+* admin restore product
+* admin 管理 category/tag
+* admin 管理 curations
+* admin retry index job
+* 普通用户不能访问 admin API
+
+### 安全测试
+
+* 不泄露真实文件路径
+* 不泄露 MinIO object key
+* 不泄露 API key
+* 不泄露 download token
+* 不泄露 provider credential
+* 不泄露 buyer_id
+* hidden slug 不能访问
+* 未审核资产不能访问
+* SQL injection 不生效
+* page_size 超限被限制
+
+## 十三、验收标准
+
+必须通过：
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+并满足：
+
+1. 空库 migration 成功
+2. 默认 docker compose 正常
+3. 不启动 Meilisearch 时核心功能可用
+4. listing published 后自动生成 catalog product
+5. quality / chain / sales_plan 更新后 catalog 自动刷新
+6. public catalog search 可搜索、筛选、排序、分页
+7. product detail 聚合展示质量、链上证明、销售方案
+8. purchase intent 正确校验并返回订单创建入口
+9. Redis 缓存命中和失效正确
+10. public API 不泄露任何敏感信息
+11. seller/admin API 权限正确
+12. E2E 跑通：
+    资产审核通过 -> Listing 上架 -> Catalog 可搜索 -> 详情可查看 -> 选择销售方案 -> 创建 purchase intent -> 进入订单创建
+
+## 十四、实现完成后输出
+
+请输出：
+
+1. 修改文件清单
+2. 新增 migration 清单
+3. 新增配置文件说明
+4. 新增 API 列表
+5. 搜索实现说明
+6. Redis key 说明
+7. outbox 事件说明
+8. 前端预留结构说明
+9. 测试运行结果
+10. 已知限制
+11. 下一阶段 Phase 11 前端完整接入建议
+
+Phase 10 的关键是：**把平台已有的可信能力变成买家能理解、能搜索、能比较、能购买的商品体验**。
+
+优先级建议：
+
+```text
+第一优先级：Catalog 数据模型 + Indexer
+第二优先级：Public Search/List API
+第三优先级：Product Detail 聚合 API
+第四优先级：Purchase Intent
+第五优先级：Seller/Admin Marketplace API
+第六优先级：前端 DTO 和页面结构预留
+````
+
+完成 Phase 10 后，下一步才是：
+
+```text
+Phase 11：前端完整接入
+```
+
+也就是把公开市场、买家后台、卖家后台、管理员后台完整连接到后端 API。

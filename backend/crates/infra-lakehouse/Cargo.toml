@@ -1,0 +1,19 @@
+[package]
+name = "infra-lakehouse"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-assets = { path = "../app-assets" }
+infra-config = { path = "../infra-config" }
+anyhow.workspace = true
+async-trait.workspace = true
+clickhouse.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

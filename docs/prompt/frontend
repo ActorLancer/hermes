@@ -1,0 +1,575 @@
+# Agent 开发任务：Phase 11 前端完整接入
+
+你正在开发数据交易平台 ActorLancer/hermes：
+
+- GitHub：`https://github.com/ActorLancer/hermes`
+- 分支：`dev`
+- 当前后端已完成：
+  - 认证 / AuthZ
+  - 数据资产上传
+  - 数据湖仓底座
+  - 数据质量画像
+  - 审核通知
+  - Listing / Sales Plan
+  - Order / Alipay Sandbox Payment
+  - License / Access Grant
+  - Delivery / Access
+  - Chain / Anchor / Contract Automation
+  - Catalog / Marketplace
+- 当前目标：实现 Phase 11：前端完整接入
+
+## 一、阶段目标
+
+实现完整前端（必须完整阅读 docs/design/frontend.md 文档，这是此阶段执行的设计方案和实施计划文档）：
+
+1. 公开市场前台
+2. 认证页面
+3. 买家后台
+4. 卖家后台
+5. 管理员后台
+6. API 类型生成
+7. API Client
+8. 登录态管理
+9. 角色权限守卫
+10. 完整支付流程
+11. 完整下载 / API Key / 用量流程
+12. 链上证明展示
+13. 完整 E2E 测试
+
+## 二、推荐技术栈
+
+使用：
+
+- Next.js App Router
+- React
+- TypeScript
+- Tailwind CSS
+- shadcn/ui
+- TanStack Query
+- openapi-typescript
+- openapi-fetch
+- React Hook Form
+- Zod
+- Playwright
+- MSW
+- Vitest
+- Testing Library
+
+如果项目已有前端技术栈，优先兼容现有结构，不要盲目重建。
+
+## 三、工程结构
+
+实现或整理以下结构：
+
+```text
+frontend/
+├── src/
+│   ├── app/
+│   │   ├── auth/
+│   │   ├── marketplace/
+│   │   ├── buyer/
+│   │   ├── seller/
+│   │   ├── admin/
+│   │   └── payment/
+│   ├── features/
+│   │   ├── auth/
+│   │   ├── catalog/
+│   │   ├── buyer/
+│   │   ├── seller/
+│   │   ├── admin/
+│   │   ├── assets/
+│   │   ├── quality/
+│   │   ├── listings/
+│   │   ├── orders/
+│   │   ├── payments/
+│   │   ├── access/
+│   │   ├── delivery/
+│   │   ├── chain/
+│   │   └── audit/
+│   ├── shared/
+│   │   ├── api/
+│   │   ├── auth/
+│   │   ├── config/
+│   │   ├── hooks/
+│   │   ├── layouts/
+│   │   ├── lib/
+│   │   ├── stores/
+│   │   ├── types/
+│   │   └── ui/
+│   ├── generated/api/
+│   ├── mocks/
+│   └── tests/
+````
+
+## 四、路由要求
+
+### 公开路由
+
+* `/`
+* `/marketplace`
+* `/marketplace/[slug]`
+* `/marketplace/categories/[slug]`
+* `/marketplace/sellers/[slug]`
+* `/auth/login`
+* `/auth/register`
+* `/auth/forgot-password`
+* `/auth/reset-password`
+* `/payment/return`
+* `/payment/success`
+* `/payment/failed`
+
+### 买家路由
+
+* `/buyer`
+* `/buyer/orders`
+* `/buyer/payments`
+* `/buyer/licenses`
+* `/buyer/grants`
+* `/buyer/downloads`
+* `/buyer/api-keys`
+* `/buyer/usage`
+* `/buyer/proofs`
+
+### 卖家路由
+
+* `/seller`
+* `/seller/assets`
+* `/seller/assets/new`
+* `/seller/assets/[assetId]`
+* `/seller/listings`
+* `/seller/listings/[listingId]`
+* `/seller/sales-plans`
+* `/seller/provider-connections`
+* `/seller/marketplace`
+* `/seller/orders`
+* `/seller/delivery`
+* `/seller/proofs`
+
+### 管理员路由
+
+* `/admin`
+* `/admin/reviews`
+* `/admin/users`
+* `/admin/assets`
+* `/admin/catalog`
+* `/admin/orders`
+* `/admin/payments`
+* `/admin/licenses`
+* `/admin/delivery`
+* `/admin/chain`
+* `/admin/audit`
+* `/admin/system`
+
+## 五、API 接入要求
+
+后端已有 OpenAPI 时必须生成类型：
+
+```bash
+openapi-typescript ../backend/openapi.json -o src/generated/api/schema.d.ts
+```
+
+使用 openapi-fetch 创建统一 client。
+
+实现：
+
+* request interceptor
+* auth token 注入
+* X-Request-Id
+* response error normalize
+* 401 自动处理
+* 403 权限页
+* 422 表单错误映射
+* 500 显示 request_id
+
+不要在页面组件中直接写 API 请求。每个 feature 必须有自己的 `api.ts`。
+
+## 六、状态管理要求
+
+使用：
+
+* TanStack Query 管服务端状态
+* React Hook Form 管表单状态
+* Zod 做表单校验
+* URL search params 管市场搜索筛选
+* Zustand 或 Context 管轻量 UI 状态
+
+不要把服务端状态重复放入 Redux/Zustand。
+
+定义统一 query keys：
+
+* auth.me
+* catalog.list
+* catalog.detail
+* catalog.categories
+* catalog.tags
+* buyer.orders
+* buyer.licenses
+* buyer.grants
+* buyer.downloads
+* buyer.apiKeys
+* buyer.usage
+* seller.assets
+* seller.listings
+* seller.marketplace
+* admin.reviews
+* admin.catalog
+* admin.chain
+* admin.audit
+
+mutation 成功后必须 invalidate 相关 query。
+
+## 七、认证与权限
+
+实现：
+
+* AuthProvider
+* useAuth
+* RoleGuard
+* Can
+* ProtectedLayout
+* ForbiddenPage
+
+权限规则：
+
+* `/buyer/*`：buyer 或 admin
+* `/seller/*`：seller 或 admin
+* `/admin/*`：admin
+* `/marketplace/*`：公开
+* purchase intent：buyer
+* download token：buyer
+* API key：buyer
+* asset upload：seller
+* review approve/reject：admin
+
+前端权限只做体验控制，后端仍然是安全边界。
+
+## 八、页面功能要求
+
+### 公开市场
+
+实现：
+
+* 首页
+* 市场搜索列表
+* 搜索框
+* 筛选器
+* 排序
+* 分页
+* 商品卡片
+* 商品详情页
+* 质量画像展示
+* 链上证明展示
+* 销售方案选择
+* 购买入口
+* 卖家公开主页
+
+### 买家后台
+
+实现：
+
+* 概览
+* 订单列表
+* 支付状态
+* License 列表
+* Access Grant 列表
+* 下载入口
+* 下载记录
+* API Key 创建 / 撤销
+* API Key 明文只展示一次
+* 用量记录
+* 链上证明
+
+### 卖家后台
+
+实现：
+
+* 概览
+* 数据资产列表
+* 数据资产上传向导
+* 文件上传
+* 质量画像展示
+* 提交审核
+* Listing 管理
+* Sales Plan 管理
+* Provider Connection 管理
+* 市场指标
+* 订单统计
+* 交付统计
+* 链上证明
+
+### 管理员后台
+
+实现：
+
+* 审核中心
+* 用户管理
+* 资产管理
+* Catalog 管理
+* 订单 / 支付管理
+* License / Grant 管理
+* Delivery 监控
+* Chain Anchor 任务
+* Audit Logs
+* Worker / DLQ / System 页面
+
+## 九、核心组件
+
+实现或复用：
+
+* PublicLayout
+* DashboardLayout
+* BuyerLayout
+* SellerLayout
+* AdminLayout
+* DataTable
+* StatusBadge
+* MoneyText
+* DateTimeText
+* CopyButton
+* JsonViewer
+* EmptyState
+* ErrorState
+* PageHeader
+* ConfirmDialog
+* FileUploadDropzone
+* ProductCard
+* ProductFilters
+* QualityBadge
+* ChainProofBadge
+* DeliveryModeBadge
+* SalesPlanCard
+* PurchasePanel
+* AssetUploadWizard
+* QualityProfilePanel
+* ReviewTimeline
+* OrderStatusBadge
+* PaymentStatusBadge
+* LicenseCard
+* AccessGrantCard
+* QuotaProgress
+* DownloadTokenDialog
+* ApiKeyRevealDialog
+* ChainProofCard
+* MerkleProofViewer
+* ReviewDecisionDialog
+* AuditLogTable
+* DLQMessageTable
+
+## 十、支付流程
+
+实现：
+
+1. 商品详情页选择 Sales Plan
+2. 创建 purchase intent
+3. 创建订单
+4. 创建支付
+5. 跳转支付宝沙箱
+6. `/payment/return` 接收返回
+7. 轮询订单 / 支付状态
+8. paid 后跳转 buyer orders / grants
+9. pending 显示等待
+10. failed 显示失败和重试入口
+
+## 十一、下载与 API Key 流程
+
+### 下载
+
+1. 买家查看 grants
+2. 选择可下载 grant
+3. 创建 download token
+4. 立即触发下载
+5. 不持久化 token
+6. 刷新下载日志
+
+### API Key
+
+1. 买家选择 API grant
+2. 创建 API key
+3. 弹窗显示明文 key
+4. 用户复制
+5. 关闭后不再展示
+6. 支持撤销 key
+7. 展示调用示例
+
+## 十二、链上证明展示
+
+实现：
+
+* asset chain proof
+* version chain proof
+* quality proof
+* license proof
+* grant proof
+* download proof
+* API usage Merkle proof
+* tx hash copy
+* block number
+* contract address
+* payload hash
+* merkle root
+* proof verify result
+
+## 十三、测试要求
+
+### Unit Tests
+
+覆盖：
+
+* query key
+* api error normalize
+* auth guard
+* role check
+* money/date format
+* Zod schemas
+* filter parser
+* sort parser
+* URL search params parser
+
+### Component Tests
+
+覆盖：
+
+* ProductCard
+* ProductFilters
+* SalesPlanCard
+* PurchasePanel
+* AssetUploadWizard
+* QualitySummaryCard
+* ChainProofCard
+* AccessGrantCard
+* DownloadTokenDialog
+* ApiKeyRevealDialog
+* ReviewDecisionDialog
+* DataTable
+
+### Integration Tests
+
+覆盖：
+
+* 市场搜索页搜索和筛选
+* 商品详情页选择销售方案
+* 登录后 purchase intent
+* 买家订单页刷新支付状态
+* 卖家资产上传流程
+* 管理员审核流程
+* 链上 proof 查询
+
+### Playwright E2E
+
+实现三条主链路：
+
+1. 买家链路：
+
+   * 游客浏览市场
+   * 查看商品详情
+   * 登录
+   * 创建订单
+   * 支付返回
+   * 查看 License / Grant
+   * 下载文件
+   * 创建 API Key
+   * 查看 usage
+
+2. 卖家链路：
+
+   * 登录
+   * 上传资产
+   * 查看质量画像
+   * 提交审核
+   * 创建 Listing
+   * 创建 Sales Plan
+   * 查看市场指标
+
+3. 管理员链路：
+
+   * 登录
+   * 审核资产
+   * 管理 Catalog
+   * 查看订单支付
+   * 查看 Delivery logs
+   * 查看 Chain anchor
+   * 重试失败任务
+
+安全测试：
+
+* 普通用户不能访问 admin
+* 买家不能访问其他买家订单
+* 卖家不能访问其他卖家资产
+* 未登录不能创建订单
+* 未登录不能创建 download token
+* hidden 商品不能通过 slug 访问
+* API key / token 不进入 localStorage
+
+## 十四、Mock 与开发体验
+
+使用 MSW：
+
+* 本地没有后端时可以 mock API
+* 组件测试使用 mock handler
+* E2E 默认连接真实后端
+* 必要时提供 mock mode
+
+所有 mock 数据必须标注：
+
+```ts
+// TODO: replace mock data with real backend API
+```
+
+## 十五、验收标准
+
+必须通过：
+
+```bash
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm test:e2e
+pnpm build
+```
+
+并满足：
+
+1. 前台市场可搜索、筛选、排序、查看详情
+2. 登录 / 注册 / 退出可用
+3. 角色路由守卫正确
+4. 买家能完成购买、支付状态查看、授权查看、下载、API Key 管理
+5. 卖家能上传资产、查看质量画像、提交审核、创建 Listing / Sales Plan
+6. 管理员能审核、管理 Catalog、查看链上任务和系统任务
+7. 前端不泄露 API key、download token、provider credential
+8. 所有关键页面有 loading / empty / error 状态
+9. 所有 mutation 后相关 query 正确刷新
+10. E2E 跑通完整交易闭环
+
+## 十六、实现完成后输出
+
+请输出：
+
+1. 修改文件清单
+2. 新增页面清单
+3. 新增组件清单
+4. API 接入清单
+5. 权限路由说明
+6. 状态管理说明
+7. 测试运行结果
+8. 已知限制
+9. 后续 UI 优化建议
+
+
+最终实施顺序
+建议让 Agent 按这个顺序做：
+
+```text id="0sa9f5"
+Step 1：前端工程基础、依赖、目录结构
+Step 2：OpenAPI 类型生成与 API Client
+Step 3：AuthProvider、登录注册、角色守卫
+Step 4：Public Marketplace
+Step 5：Buyer Dashboard
+Step 6：Seller Dashboard
+Step 7：Admin Dashboard
+Step 8：支付 / 下载 / API Key / 链上证明联调
+Step 9：MSW + Unit + Component Tests
+Step 10：Playwright E2E
+Step 11：UI 细节修复与生产化整理
+````
+
+完成 Phase 11 后，你的平台就从“后端能力完整”进入“用户可真实使用”的阶段。

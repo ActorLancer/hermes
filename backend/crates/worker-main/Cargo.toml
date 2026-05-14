@@ -14,6 +14,7 @@ infra-redis = { path = "../infra-redis" }
 domain-authz = { path = "../domain-authz" }
 domain-events = { path = "../domain-events" }
 app-authz = { path = "../app-authz" }
+infra-ingestion = { path = "../infra-ingestion" }
 anyhow.workspace = true
 axum.workspace = true
 tokio.workspace = true
@@ -24,6 +25,9 @@ clap.workspace = true
 sqlx.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
+hex.workspace = true
+sha2.workspace = true
+chrono.workspace = true
 
 [lib]
 name = "worker_main"

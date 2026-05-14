@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use crate::authz_handler::AuthzCacheInvalidationHandler;
+use crate::{
+    assets_handler::DataAssetFileUploadedHandler, authz_handler::AuthzCacheInvalidationHandler,
+};
 use anyhow::Context;
 use app_worker::{
     AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
@@ -116,6 +118,12 @@ pub async fn run_embedded(
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(FileScanRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(DataAssetFileUploadedHandler::new(
+            pool.clone(),
+            env.clone(),
+        )))
         .map_err(anyhow::Error::msg)?;
 
     if let Some(redis) = connect_redis(&config.redis)

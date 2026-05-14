@@ -1,3 +1,4 @@
+mod assets_handler;
 mod authz_handler;
 mod run;
 

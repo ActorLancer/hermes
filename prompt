@@ -1,505 +1,337 @@
-你现在接手 ActorLancer/hermes 数据交易平台后端项目，GitHub 仓库为 https://github.com/ActorLancer/hermes，主要开发分支为 dev。
+你是资深 Rust 后端工程师、数据平台工程师和数据湖仓架构师。当前项目是 ActorLancer/hermes 数据交易平台，GitHub 仓库为 https://github.com/ActorLancer/hermes，默认开发分支是 dev。当前已完成：基础 Rust workspace、PostgreSQL、Redis、MinIO、NATS、Anvil、日志配置、认证核心模块、认证安全加固、outbox_events + worker + NATS JetStream + DLQ + PostgreSQL 的异步基础设施、轻量 AuthZ + RBAC + Ownership + State Guard + resource_grants + Redis 权限缓存 + 审计日志。不要重复实现这些已完成内容，只能在其基础上扩展。
 
-当前背景：
-- 项目是 Rust 后端为主的数据交易平台。
-- 已完成认证核心模块 Phase 2 Identity & Auth Core。
-- 已完成 Auth Hardening：
-  - 暴露过的 QQ 邮箱授权码已处理。
-  - 忘记密码不再返回 404，避免账号枚举。
-  - 公开注册不允许注册 admin。
-  - bootstrap admin 只能通过迁移文件 backend/crates/migration/src/m20260512_000003_seed_bootstrap_admin.rs 创建。
-  - 认证 E2E 已完成且无问题。
-- 当前下一阶段目标是实现“异步基础设施前置”，为后续邮件、链上存证、质量检测、订单通知、文件处理、审计锚定等模块提供基础设施。
-- 技术栈以 Rust + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + Anvil 为主。
-- 数据库操作以 SeaORM 为主，复杂 SQL 可用 SQLx。
-- 本阶段不要实现完整数据资产、订单、支付、链上业务，只实现异步基础设施和 stub handler。
+本次目标是完整实现 Phase 3.2：数据资产湖仓底座 + 文件上传存储 + 数据摄取标准化 + Iceberg 注册 + ClickHouse 查询分析 + 数据质量画像 + 审核流。
 
-总体目标：
-实现 Transactional Outbox + Outbox Relay + NATS JetStream + Worker Runtime + 幂等消费 + DLQ + 可观测能力。
+核心目标：
+卖家可以创建数据资产和版本，上传 csv/json/yaml/excel/parquet 等结构化数据文件；平台保留原始文件到 MinIO；通过异步摄取 worker 自动识别格式、推断 schema、转换为 Apache Arrow RecordBatch、统一写入 Parquet；将 Parquet 注册为 Apache Iceberg 表；ClickHouse 通过 Iceberg REST Catalog 查询 Iceberg 表并生成数据画像；卖家可提交审核；管理员可审核通过或驳回；审核通过后公开市场 API 可展示资产摘要、schema 摘要和质量摘要。
 
-核心架构：
-1. API 或业务服务在同一个 PostgreSQL transaction 内写业务数据和 outbox_events。
-2. Outbox Relay 从 outbox_events 中领取 pending 事件，发布到 NATS JetStream。
-3. NATS JetStream 使用 HERMES_EVENTS stream 存储正常事件。
-4. Worker 使用 durable pull consumer 消费事件。
-5. Worker 在 event_handler_runs 中记录消费状态，保证同一个 event_id + handler_name 只成功执行一次。
-6. 失败事件进入 dead_letter_events，并可发布到 HERMES_DLQ stream。
-7. CLI 支持初始化 JetStream、查看 outbox、查看 DLQ、重放 DLQ。
+请严格按以下要求实施。
 
-请严格按照当前仓库已有代码风格、crate 拆分、配置系统、错误处理、日志系统、数据库迁移方式实现；不要破坏已有认证模块；不要重构无关代码；所有新增代码必须能 cargo fmt、cargo clippy、cargo test 通过。
+一、基础设施与 docker-compose
 
-需要新增或调整的模块建议如下，最终以仓库现有结构为准：
-- crates/domain-events
-- crates/app-outbox
-- crates/infra-outbox-pg
-- crates/infra-nats
-- crates/app-worker
-- crates/worker-main
-- crates/migration
+0. 必须完整阅读 docs/design/data-base.md 文档，此文档是本阶段实现目标的技术设计和实施方案。
+1. 修改或扩展现有 docker-compose.yml，保留已有 PostgreSQL、Redis、MinIO、NATS、Anvil 服务。
+2. 新增 ClickHouse 服务：
+   - 暴露本机 HTTP 端口 18123，对应容器 8123。
+   - 暴露本机 native 端口 19100，对应容器 9000。
+   - 使用 volume 持久化 /var/lib/clickhouse。
+3. 新增 Lakekeeper 作为 Iceberg REST Catalog：
+   - 使用 quay.io/lakekeeper/catalog 镜像。
+   - 增加 migrate 服务执行 migration。
+   - 增加 lakekeeper serve 服务。
+   - 增加 bootstrap 服务调用 /management/v1/bootstrap。
+   - 增加 warehouse 初始化服务，warehouse 名称为 hermes。
+   - warehouse 使用 MinIO bucket hermes-lakehouse，key-prefix 为 warehouse。
+   - Lakekeeper 元数据库可以使用独立数据库 hermes_lakekeeper；如果现有 PostgreSQL 初始化脚本不支持多库，则新增 init SQL。
+4. 增强 MinIO 初始化：
+   - 创建 hermes-raw、hermes-lakehouse、hermes-staging、hermes-export buckets。
+5. 增加 ClickHouse 初始化 SQL：
+   - SET allow_experimental_database_iceberg = 1;
+   - CREATE DATABASE IF NOT EXISTS hermes_lakehouse ENGINE = DataLakeCatalog(...)
+   - 连接 Lakekeeper REST Catalog 和 MinIO。
+6. 所有新增端口、账号、bucket、warehouse、endpoint 必须写入 .env.example 和 config/*.toml。
+7. 新增健康检查：
+   - API server health/readiness 中增加 MinIO、ClickHouse、Lakekeeper 可达性检测。
 
-如果当前 workspace 已有类似 crate，请优先复用和扩展，不要重复造同名能力。
+二、Rust workspace 模块设计
 
-一、数据库迁移
+根据现有 workspace 风格新增或扩展 crate。不要破坏既有分层。
 
-新增枚举和表：
+建议新增/扩展：
+- crates/domain-assets：数据资产领域模型、状态机、领域事件。
+- crates/app-assets：资产应用服务、上传服务、审核服务、画像查询服务。
+- crates/infra-storage：MinIO/S3 object store 封装、presigned URL、HEAD object、checksum。
+- crates/infra-ingestion：格式识别、CSV/JSON/YAML/Excel/Parquet reader、Arrow schema 推断、RecordBatch stream。
+- crates/infra-lakehouse：Parquet writer、Iceberg catalog/writer 封装、ClickHouse query gateway。
+- crates/worker：接入摄取任务和画像任务 handler。
 
-1. outbox_event_status:
-- pending
-- publishing
-- published
-- publish_failed
-- discarded
+如果项目已有类似 crate，请优先复用和扩展，不要重复创建概念相同的模块。
 
-2. outbox_events:
-字段：
-- id UUID PRIMARY KEY
-- event_type TEXT NOT NULL
-- event_version INT NOT NULL DEFAULT 1
-- subject TEXT NOT NULL
-- aggregate_type TEXT NULL
-- aggregate_id UUID NULL
-- actor_user_id UUID NULL
-- correlation_id TEXT NULL
-- causation_id UUID NULL
-- payload JSONB NOT NULL
-- metadata JSONB NOT NULL DEFAULT '{}'::jsonb
-- status outbox_event_status NOT NULL DEFAULT 'pending'
-- attempts INT NOT NULL DEFAULT 0
-- max_attempts INT NOT NULL DEFAULT 10
-- next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- locked_by TEXT NULL
-- locked_at TIMESTAMPTZ NULL
-- published_at TIMESTAMPTZ NULL
-- last_error TEXT NULL
-- occurred_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+三、依赖要求
 
-索引：
-- idx_outbox_events_pending on (status, next_attempt_at, created_at) where status in ('pending', 'publish_failed')
-- idx_outbox_events_aggregate on (aggregate_type, aggregate_id, occurred_at)
-- idx_outbox_events_correlation on (correlation_id)
-- idx_outbox_events_published_at on (published_at)
+在 workspace 统一依赖中加入：
+- arrow、arrow-array、arrow-schema、arrow-csv、arrow-json
+- parquet
+- object_store with aws feature
+- iceberg 或当前官方 Apache Iceberg Rust crate
+- calamine with chrono feature
+- yaml_serde
+- mime_guess
+- infer
+- serde_json
+- csv
+- sha2
+- blake3
+- clickhouse
+- 需要的 async/stream/error 依赖，例如 tokio、futures、thiserror、anyhow、tracing
 
-3. event_handler_status:
-- processing
-- succeeded
-- failed
-- dead_lettered
-- skipped
+注意：
+- YAML 不要使用已停止维护的 serde_yaml，使用 yaml_serde 或兼容 package rename。
+- 所有外部依赖版本必须能通过 cargo check。
+- 如果 iceberg Rust writer API 不满足需求，不要硬编码业务逻辑到具体实现；必须通过 IcebergRegistrar trait 隔离，并在 TODO 中说明可替换为 PyIceberg/Spark/Java sidecar committer。
 
-4. event_handler_runs:
-字段：
-- id UUID PRIMARY KEY DEFAULT gen_random_uuid()
-- event_id UUID NOT NULL
-- handler_name TEXT NOT NULL
-- event_type TEXT NOT NULL
-- subject TEXT NOT NULL
-- status event_handler_status NOT NULL DEFAULT 'processing'
-- attempts INT NOT NULL DEFAULT 0
-- max_attempts INT NOT NULL DEFAULT 5
-- first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- started_at TIMESTAMPTZ NULL
-- finished_at TIMESTAMPTZ NULL
-- last_error TEXT NULL
-- result JSONB NOT NULL DEFAULT '{}'::jsonb
-- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-唯一约束：
-- UNIQUE(event_id, handler_name)
-索引：
-- idx_event_handler_runs_status on (status, updated_at)
-- idx_event_handler_runs_event on (event_id)
+四、数据库迁移设计
 
-5. dead_letter_source:
-- consumer_max_deliver
-- handler_permanent_failure
-- handler_panic
-- invalid_payload
-- manual
+新增 SeaORM/SQLx migration，具体方式遵循当前项目规范。
 
-6. dead_letter_status:
-- open
-- replaying
-- replayed
-- ignored
-- resolved
+必须包含以下表或等价设计：
 
-7. dead_letter_events:
-字段：
-- id UUID PRIMARY KEY DEFAULT gen_random_uuid()
-- original_event_id UUID NULL
-- original_subject TEXT NOT NULL
-- original_event_type TEXT NULL
-- original_stream TEXT NULL
-- original_consumer TEXT NULL
-- original_stream_seq BIGINT NULL
-- source dead_letter_source NOT NULL
-- status dead_letter_status NOT NULL DEFAULT 'open'
-- payload JSONB NOT NULL
-- metadata JSONB NOT NULL DEFAULT '{}'::jsonb
-- error_message TEXT NULL
-- error_kind TEXT NULL
-- deliveries INT NULL
-- replay_count INT NOT NULL DEFAULT 0
-- last_replayed_at TIMESTAMPTZ NULL
-- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-- updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+1. data_assets
+字段至少包含：
+id、owner_user_id、title、slug、description、category、tags、visibility、status、current_version_id、created_at、updated_at、deleted_at。
 
-索引：
-- idx_dead_letter_events_status on (status, created_at)
-- idx_dead_letter_events_original_event on (original_event_id)
-- idx_dead_letter_events_consumer on (original_consumer, created_at)
+2. data_asset_versions
+字段至少包含：
+id、asset_id、version_no、version_label、status、schema_fingerprint、content_fingerprint、raw_total_bytes、parquet_total_bytes、row_count、table_count、created_by、created_at、updated_at。
 
-二、事件 Envelope
+3. data_asset_files
+字段至少包含：
+id、asset_id、version_id、owner_user_id、original_filename、safe_filename、file_ext、declared_mime、detected_mime、detected_format、file_role、size_bytes、sha256、blake3、minio_bucket、minio_object_key、minio_etag、upload_status、ingestion_status、created_at、uploaded_at、completed_at。
 
-实现统一 EventEnvelope：
+4. data_asset_tables
+字段至少包含：
+id、asset_id、version_id、source_file_id、table_name、display_name、source_path、source_sheet_name、table_kind、row_count、column_count、schema_json、schema_fingerprint、status、created_at、updated_at。
 
-字段：
-- event_id: Uuid
-- event_type: String
-- event_version: i32
-- subject: String
-- occurred_at: DateTime
-- producer: String
-- tenant_id: Option<Uuid>
-- actor_user_id: Option<Uuid>
-- correlation_id: Option<String>
-- causation_id: Option<Uuid>
-- aggregate_type: Option<String>
-- aggregate_id: Option<Uuid>
-- payload: serde_json::Value
-- metadata: serde_json::Value
+5. data_asset_table_columns
+字段至少包含：
+id、table_id、ordinal、original_name、canonical_name、arrow_type、nullable、semantic_type、description、sample_values、null_count、distinct_estimate、min_value、max_value、quality_score、created_at。
+
+6. iceberg_table_refs
+字段至少包含：
+id、asset_id、version_id、table_id、catalog_name、warehouse_name、namespace、table_name、table_identifier、table_location、current_snapshot_id、schema_id、partition_spec_id、clickhouse_database、clickhouse_table_expr、status、created_at、updated_at。
+
+7. data_ingestion_jobs
+字段至少包含：
+id、asset_id、version_id、source_file_id、job_type、status、attempt_count、idempotency_key、input_format、parser_options、schema_strategy、schema_json、output_summary、error_code、error_message、started_at、finished_at、created_at、updated_at。
+
+8. data_quality_profiles
+字段至少包含：
+id、asset_id、version_id、table_id、row_count、column_count、file_count、parquet_size_bytes、raw_size_bytes、completeness_score、uniqueness_score、validity_score、consistency_score、overall_score、profiling_engine、profile_json、generated_at、created_at。
+
+9. data_quality_column_profiles
+字段至少包含：
+id、profile_id、table_id、column_name、arrow_type、null_count、null_ratio、distinct_estimate、duplicate_ratio、min_value、max_value、avg_value、stddev_value、top_values、pattern_summary、pii_signal、created_at。
+
+10. data_asset_review_records
+字段至少包含：
+id、asset_id、version_id、reviewer_user_id、review_status、review_comment、rejection_reason、submitted_at、reviewed_at、created_at。
+
+根据现有审计表设计，必要时补充 asset_audit_events 或复用已有审计日志。
+
+五、状态机要求
+
+数据资产状态：
+draft、uploading、ingest_pending、ingesting、profile_ready、submitted_for_review、approved、rejected、suspended、archived、failed。
+
+文件上传状态：
+pending、uploaded、completed、failed。
+
+文件摄取状态：
+not_started、queued、running、standardized、registered、profiled、failed。
+
+审核状态：
+submitted、reviewing、approved、rejected。
+
+所有状态流转必须通过领域服务或应用服务校验，不能在 route 层随意修改。
+
+六、MinIO 存储路径规范
+
+原始文件路径：
+hermes-raw/tenant={seller_id}/asset={asset_id}/version={version_id}/file={file_id}/original/{safe_original_filename}
+
+staging 路径：
+hermes-staging/ingestion_job={job_id}/...
+
+Iceberg warehouse：
+hermes-lakehouse/warehouse/...
 
 要求：
-- serde serialize/deserialize
-- 单元测试覆盖 JSON roundtrip
-- event_type 和 subject 不允许为空
-- event_version >= 1
+- 原始文件必须保留。
+- PostgreSQL 必须保存 raw object 的 bucket/key/etag/size/checksum。
+- 标准化 Parquet 必须由 Iceberg 注册后才算 queryable。
+- 不允许 public API 暴露 MinIO 内部 key。
+- 上传完成时必须 HEAD object 校验对象存在。
 
-三、Outbox Writer
+七、上传 API
 
-实现 OutboxWriter trait：
+实现 Seller API：
+POST /seller/assets
+GET /seller/assets
+GET /seller/assets/{asset_id}
+PATCH /seller/assets/{asset_id}
 
-- append_in_tx(tx, NewOutboxEvent) -> Result<Uuid>
-- 必须支持在业务数据库 transaction 内写 outbox_events
-- transaction rollback 时 outbox event 必须回滚
-- transaction commit 时 outbox event 必须落库
+POST /seller/assets/{asset_id}/versions
+GET /seller/assets/{asset_id}/versions
+GET /seller/assets/{asset_id}/versions/{version_id}
 
-NewOutboxEvent 包含：
-- event_type
-- event_version
-- subject
-- aggregate_type
-- aggregate_id
-- actor_user_id
-- correlation_id
-- causation_id
-- payload
-- metadata
+POST /seller/assets/{asset_id}/versions/{version_id}/files/upload-url
+POST /seller/assets/{asset_id}/versions/{version_id}/files/{file_id}/complete
+GET /seller/assets/{asset_id}/versions/{version_id}/files
 
-四、Outbox Relay
+GET /seller/assets/{asset_id}/versions/{version_id}/ingestion-jobs
+GET /seller/assets/{asset_id}/versions/{version_id}/tables
+GET /seller/assets/{asset_id}/versions/{version_id}/tables/{table_id}
+GET /seller/assets/{asset_id}/versions/{version_id}/quality-profile
 
-实现 relay runtime：
+POST /seller/assets/{asset_id}/versions/{version_id}/submit-review
 
-1. 支持配置：
-- batch_size
-- poll_interval_ms
-- worker_id
-- max_attempts
-- nats_url
-- stream_name
-- environment
+要求：
+- 全部 Seller API 必须登录。
+- 必须接入已完成的 AuthZ：卖家只能操作 own 资产。
+- upload-url 返回 pre-signed PUT URL。
+- complete 接口写 outbox 事件 DataAssetFileUploaded。
+- 不能让大文件穿过 API server。
 
-2. 领取 pending events 使用 SQL：
-WITH picked AS (
-    SELECT id
-    FROM outbox_events
-    WHERE status IN ('pending', 'publish_failed')
-      AND next_attempt_at <= now()
-      AND attempts < max_attempts
-    ORDER BY created_at ASC
-    LIMIT $1
-    FOR UPDATE SKIP LOCKED
-)
-UPDATE outbox_events o
-SET
-    status = 'publishing',
-    locked_by = $2,
-    locked_at = now(),
-    attempts = attempts + 1,
-    updated_at = now()
-FROM picked
-WHERE o.id = picked.id
-RETURNING o.*;
+八、摄取 worker
 
-3. 发布到 NATS JetStream：
-- subject 使用 outbox_events.subject
-- payload 使用 EventEnvelope JSON
-- header Nats-Msg-Id = outbox_events.id
-- 等待 publish ack
+实现 DataAssetFileUploaded handler：
+1. 幂等创建 data_ingestion_jobs。
+2. 识别文件格式。
+3. 根据格式选择 reader。
+4. 推断 schema。
+5. 转换 Arrow RecordBatch。
+6. 写 Parquet。
+7. 注册 Iceberg 表。
+8. 使用 ClickHouse 验证 SELECT count()。
+9. 生成表级和列级质量画像。
+10. 更新数据库状态。
+11. 成功写 DataAssetProfileGenerated 事件。
+12. 失败写 DataAssetIngestionFailed 事件，并保留 error_code/error_message。
 
-4. 发布成功：
-- status = published
-- published_at = now()
-- last_error = null
-- updated_at = now()
+支持格式：
+- CSV：支持 header、delimiter、quote、escape、encoding 配置；默认自动推断。
+- JSON：支持 JSON array、NDJSON、单对象。
+- YAML：只支持 list-of-map 或 map-of-list，复杂结构转 string/json 或标记 unsupported。
+- Excel：每个 sheet 转一张 logical table，默认跳过空 sheet。
+- Parquet：校验后可直接注册，必要时重写为平台规范 parquet。
 
-5. 发布失败：
-- status = publish_failed
-- last_error = error string
-- next_attempt_at = now() + backoff
-- updated_at = now()
+九、Schema 推断要求
 
-6. 超过 max_attempts：
-- status = discarded
-- 写 dead_letter_events source = manual 或 handler_panic 中更合适的类型
-- 不再自动发布
+实现两阶段推断：
+sample inference + full validation。
 
-五、NATS JetStream Admin
+类型提升规则：
+Null + T -> Nullable<T>
+Int64 + Float64 -> Float64
+Int64 + Decimal -> Decimal128
+Date + Timestamp -> Timestamp
+Boolean + String -> Utf8
+复杂嵌套或混合类型 -> Utf8 JSON
+无法稳定推断 -> Utf8
 
-实现 infra-nats admin：
+字段规范化：
+- 保存 original_name 和 canonical_name。
+- canonical_name 使用 snake_case。
+- 去除非法字符。
+- 处理空字段和重复字段。
+- 避免保留字冲突。
+- 生成 schema_fingerprint。
 
-1. 创建 stream HERMES_EVENTS：
-- subjects: hermes.{env}.>
-- storage: file
-- retention: limits
-- duplicate_window: 10m
-- max_age: 开发可 7d
-- replicas: 开发 1
+十、Iceberg 设计
 
-2. 创建 stream HERMES_DLQ：
-- subjects: hermes.{env}.dlq.>
-- storage: file
-- retention: limits
-- max_age: 开发 30d
-- replicas: 开发 1
+默认采用：
+一个 data_asset_version 下的每张 logical table 对应一个 Iceberg table。
 
-3. 创建 durable pull consumers：
-- email-worker: hermes.{env}.email.>, max_deliver 5, ack_wait 60s
-- audit-worker: hermes.{env}.audit.>, max_deliver 5, ack_wait 30s
-- chain-worker: hermes.{env}.chain.>, max_deliver 8, ack_wait 120s
-- quality-worker: hermes.{env}.quality.>, max_deliver 5, ack_wait 300s
-- file-worker: hermes.{env}.file.>, max_deliver 5, ack_wait 300s
+命名：
+namespace = seller_{owner_user_id}
+table_name = asset_{asset_id}_v{version_no}_{logical_table_name}
 
-4. CLI 支持：
-cargo run -p cli-main -- nats init
+要求：
+- Iceberg 操作封装在 IcebergRegistrar trait。
+- 保存 iceberg_table_refs。
+- 保存 current_snapshot_id。
+- 保存 clickhouse_table_expr。
+- 如果 Rust Iceberg writer 暂时不可用，必须保留 trait 并提供明确 TODO，不要破坏业务流程。
 
-六、Worker Runtime
+十一、ClickHouse 查询画像
 
-实现 EventHandler trait：
+实现 QueryEngine trait，默认 ClickHouseQueryEngine。
 
-#[async_trait::async_trait]
-pub trait EventHandler: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn interested_subjects(&self) -> &'static [&'static str];
+需要支持：
+- table_exists
+- count_rows
+- describe_table
+- profile_table
+- profile_columns
+- preview_rows，内部使用，public 不直接开放完整数据
 
-    async fn handle(
-        &self,
-        ctx: HandlerContext,
-        event: EventEnvelope,
-    ) -> Result<HandlerResult, HandlerError>;
-}
+画像指标：
+表级：
+row_count、column_count、file_count、raw_size_bytes、parquet_size_bytes、compression_ratio、overall_score。
 
-HandlerResult：
-- Succeeded(serde_json::Value)
-- Skipped(String)
+列级：
+null_count、null_ratio、distinct_estimate、min、max、avg、stddev、top_values、pattern_summary、pii_signal。
 
-HandlerError：
-- Transient(String)
-- Permanent(String)
-- InvalidPayload(String)
+评分：
+overall_score = completeness * 0.35 + uniqueness * 0.20 + validity * 0.25 + consistency * 0.20。
 
-实现 HandlerRegistry：
-- register(handler)
-- find_by_event_type 或 find_by_subject
-- 不允许重复 handler name
+十二、审核流
 
-Worker 消费逻辑：
-1. 从 durable pull consumer 拉取消息。
-2. 解析 EventEnvelope。
-3. 根据 subject/event_type 找 handler。
-4. 在 event_handler_runs 中做幂等。
-5. 如果 event_id + handler_name 已 succeeded，直接 ack。
-6. 如果未处理，执行 handler。
-7. 成功：
-   - event_handler_runs.status = succeeded
-   - ack
-8. transient failure：
-   - event_handler_runs.status = failed
-   - 记录 last_error
-   - nack 或不 ack，等待重投
-9. permanent failure / invalid payload：
-   - 写 dead_letter_events
-   - event_handler_runs.status = dead_lettered
-   - ack 或 term，避免无限重试
-10. handler panic 必须捕获，不允许 worker 整体崩溃。
+实现 Admin API：
+GET /admin/assets/review-queue
+GET /admin/assets/{asset_id}/versions/{version_id}/review
+POST /admin/assets/{asset_id}/versions/{version_id}/approve
+POST /admin/assets/{asset_id}/versions/{version_id}/reject
+POST /admin/assets/{asset_id}/suspend
 
-七、Stub Handlers
+要求：
+- 管理员可以查看资产元数据、schema、质量画像、摄取摘要、敏感字段提示。
+- 管理员默认不能下载原始文件。
+- approve 后资产版本状态变 approved，public API 可见。
+- reject 必须填写 rejection_reason。
+- 审核操作必须写审计日志和 outbox 事件。
 
-实现以下 stub handler，用于验证基础设施：
-- EmailSendRequestedHandler
-  subject: hermes.{env}.email.send.v1
-  行为：只记录日志，不发真实邮件
-- AuditAppendRequestedHandler
-  subject: hermes.{env}.audit.append.v1
-  行为：只记录日志或写入简单审计 stub
-- ChainAnchorRequestedHandler
-  subject: hermes.{env}.chain.anchor.requested.v1
-  行为：只记录日志，不真实上链
-- QualityProfileRequestedHandler
-  subject: hermes.{env}.quality.profile.requested.v1
-  行为：只记录日志，不真实检测
-- FileScanRequestedHandler
-  subject: hermes.{env}.file.scan.requested.v1
-  行为：只记录日志，不真实扫描
+十三、公开 API
 
-所有 stub handler 必须明确 TODO 注释，说明后续接入真实业务模块。
+实现：
+GET /public/assets
+GET /public/assets/{slug}
+GET /public/assets/{slug}/quality-summary
+GET /public/assets/{slug}/schema-summary
 
-八、DLQ Watcher
+要求：
+- 只返回 approved 资产。
+- 不返回 MinIO key。
+- 不返回 ClickHouse 内部表名。
+- 不返回完整样本数据。
+- 仅展示摘要信息、质量评分、字段统计、版本信息。
 
-实现 dlq watcher：
-1. 监听 JetStream advisory：
-   $JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.{stream}.{consumer}
-2. 解析 advisory payload，获取：
-   - stream
-   - consumer
-   - stream_seq
-   - deliveries
-3. 根据 stream_seq 从原 stream 获取原始消息。
-4. 写入 dead_letter_events：
-   - source = consumer_max_deliver
-   - original_stream
-   - original_consumer
-   - original_stream_seq
-   - deliveries
-   - payload
-   - metadata
-5. 发布到 HERMES_DLQ：
-   subject = hermes.{env}.dlq.{consumer}
-6. 避免重复 DLQ 记录，可以通过 original_stream + original_consumer + original_stream_seq 做应用层去重，必要时增加唯一索引。
+十四、测试要求
 
-九、CLI
+必须新增测试：
+1. migration 测试。
+2. asset CRUD 权限测试。
+3. upload-url / complete 测试。
+4. CSV 摄取 E2E。
+5. JSON/JSONL 摄取 E2E。
+6. Excel 摄取 E2E。
+7. YAML 摄取 E2E。
+8. Parquet 摄取 E2E。
+9. Iceberg 注册测试。
+10. ClickHouse count/profile 测试。
+11. 质量画像生成测试。
+12. 审核通过/驳回测试。
+13. public API 只展示 approved 资产测试。
+14. 幂等测试：重复 DataAssetFileUploaded 不得重复注册表或重复生成画像。
+15. 失败测试：坏 CSV、坏 JSON、unsupported 文件必须进入 failed，并写 DLQ 或失败事件。
 
-扩展 cli-main 或已有 CLI：
-- nats init
-- outbox list --status pending
-- outbox show <event_id>
-- outbox replay <event_id>
-- dlq list --status open
-- dlq show <dlq_id>
-- dlq replay <dlq_id>
-- dlq ignore <dlq_id> --reason "... "
+十五、验收标准
 
-十、配置
-
-新增配置文件或环境变量：
-- NATS_URL
-- NATS_ENVIRONMENT=dev
-- OUTBOX_RELAY_ENABLED=true
-- OUTBOX_RELAY_BATCH_SIZE=50
-- OUTBOX_RELAY_POLL_INTERVAL_MS=1000
-- WORKER_ENABLED=true
-- WORKER_CONSUMER=email-worker
-- WORKER_CONCURRENCY=4
-- DLQ_WATCHER_ENABLED=true
-- WORKER_HEALTH_ADDR=0.0.0.0:18081
-
-十一、可观测
-
-所有日志必须使用 tracing，并包含：
-- event_id
-- event_type
-- subject
-- handler_name
-- correlation_id
-- attempts
-- stream
-- consumer
-- stream_seq
-- duration_ms
-- error_kind
-
-暴露 metrics：
-- outbox_pending_total
-- outbox_publish_success_total
-- outbox_publish_failed_total
-- outbox_publish_duration_ms
-- worker_message_received_total
-- worker_message_succeeded_total
-- worker_message_failed_total
-- worker_message_dead_lettered_total
-- worker_handler_duration_ms
-- dlq_open_total
-- dlq_replay_total
-
-worker-main 暴露：
-- GET /healthz
-- GET /readyz
-- GET /metrics
-
-readyz 至少检查：
-- PostgreSQL 连接
-- NATS 连接
-- HERMES_EVENTS stream 存在
-- HERMES_DLQ stream 存在
-- 必要 consumer 存在
-
-十二、测试要求
-
-必须实现单元测试和集成测试，至少覆盖：
-1. EventEnvelope JSON roundtrip。
-2. OutboxWriter 在 transaction commit 后写入事件。
-3. OutboxWriter 在 transaction rollback 后不写入事件。
-4. relay 能把 pending event 发布到 NATS 并标记 published。
-5. relay 在 NATS 不可用时标记 publish_failed 并设置 next_attempt_at。
-6. 多 relay 并发使用 FOR UPDATE SKIP LOCKED 不重复领取同一事件。
-7. worker 消费成功后写 event_handler_runs.succeeded 并 ack。
-8. 同一个 event_id + handler_name 重复投递时不重复执行 handler。
-9. transient failure 会触发 retry。
-10. permanent failure 会写 dead_letter_events。
-11. 超过 max_deliver 后 dlq watcher 能写 dead_letter_events。
-12. dlq replay 能重新发布事件。
-
-十三、文档
-
-新增 docs/asynchronous-infrastructure.md，内容包括：
-- 架构图，允许用 Mermaid
-- outbox 模式说明
-- NATS stream / consumer 说明
-- 数据库表说明
-- 事件命名规范
-- handler 开发规范
-- DLQ 处理流程
-- 本地启动步骤
-- 常见故障排查
-
-十四、Go Worker 预留
-
-可以新增 workers/go/README.md，说明未来 Go worker 必须遵守：
-- 使用同一 EventEnvelope JSON schema
-- 使用同一 NATS subject
-- 使用 event_handler_runs 做幂等
-- 成功 ack
-- 临时失败 nack
-- 永久失败写 dead_letter_events 并 ack/term
-
-不要在本阶段强制实现 Go worker，除非当前仓库已有明确需要。
-
-十五、最终验收
-
-完成后必须确保：
-- cargo fmt --all 通过
-- cargo clippy --workspace --all-targets -- -D warnings 通过
-- cargo test --workspace 通过
-- docker-compose 本地 PostgreSQL + NATS JetStream 环境下，至少能完成：
-  1. 写 outbox event
-  2. relay 发布到 NATS
-  3. worker 消费
-  4. event_handler_runs 记录 succeeded
-  5. 故意失败进入 DLQ
-  6. DLQ replay 成功
-
-请在实现过程中保持小步提交，优先保证编译和测试，不要一次性大规模改动认证模块或其他业务模块。
-第一轮只实现 Rust 版本 worker，不引入 Go；Go 只预留目录和协议说明。
+最终必须满足：
+- docker compose up 能启动所有必要服务。
+- cargo fmt 通过。
+- cargo clippy 通过，不能有关键 warning。
+- cargo test 通过。
+- API server 能启动。
+- 卖家能创建资产、版本、上传文件。
+- 上传 CSV/JSON/YAML/Excel/Parquet 后，worker 能完成摄取。
+- MinIO 中保留原始文件。
+- 标准化 Parquet 写入 lakehouse bucket。
+- Iceberg 表被注册。
+- ClickHouse 可以查询 Iceberg 表 count。
+- PostgreSQL 保存文件、schema、Iceberg ref、质量画像、审核记录。
+- 管理员可以审核。
+- 审核通过后 public API 可查询资产摘要。
+- 所有关键状态流转有审计日志。
+- 所有异步事件幂等。
+- README 或 docs 中补充 Phase 3.2 使用说明、架构说明、docker-compose 服务说明、调试命令、常见问题。

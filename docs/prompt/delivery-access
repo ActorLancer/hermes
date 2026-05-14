@@ -1,0 +1,516 @@
+# Agent 开发任务：Phase 8 Delivery / Access
+
+你正在开发数据交易平台 ActorLancer/hermes：
+
+- GitHub：`https://github.com/ActorLancer/hermes`
+- 分支：`dev`
+- 技术栈：Rust workspace + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + Iceberg + ClickHouse + SeaORM/SQLx + outbox_events + worker
+- 当前已完成：基础设施、认证、安全加固、日志、异步 outbox/worker/NATS/DLQ、轻量 AuthZ、数据资产湖仓底座、文件上传存储、数据摄取标准化、Iceberg 注册、ClickHouse 查询分析、数据质量画像、Review/Notification、Listing/Sales Plan、Order/Alipay Sandbox Payment、License / Access Grant
+- 当前目标：实现 Phase 8：Delivery / Access
+
+## 一、阶段目标
+
+实现真实数据交付和调用闭环（必须完整阅读 docs/design/delivery-access.md 文档，这是此阶段执行的设计方案和实施计划文档）：
+
+1. 文件下载交付
+   - Download Token
+   - Delivery Broker
+   - MinIO Pre-signed URL
+   - Broker Streaming
+   - 下载次数扣减
+   - 下载日志
+   - usage_events
+   - audit_logs
+
+2. Hosted API 交付
+   - 卖家上传数据后由平台托管
+   - 平台基于 ClickHouse 查询模板提供 API
+   - 买家通过 API Key 调用
+   - 调用次数扣减
+   - API 调用日志
+   - usage_events
+
+3. Proxy API 交付
+   - 平台代理转发到卖家 Provider API
+   - 平台统一鉴权、授权、扣减、审计
+   - Provider credential 加密存储
+   - 危险 header 过滤
+   - 响应大小、超时限制
+
+本阶段必须形成：
+
+买家支付成功 → License / Access Grant 已生成 → 买家可下载文件 / 调用 API → 系统扣减额度 → 写日志 → 写 usage → 可审计。
+
+## 二、禁止事项
+
+- 不要推翻已有 License / Access Grant 设计
+- 不要重复创建已经存在的表
+- 不要把 MinIO object key 直接暴露给买家
+- 不要返回长期 presigned URL
+- 不要把 API key/token/provider credential 明文入库
+- 不要在日志中打印 secret
+- 不要让买家传 SQL
+- 不要让买家传 upstream URL
+- 不要让买家覆盖 provider Authorization / Host / X-Forwarded-For
+- 不要让 APISIX 成为核心功能强依赖
+- 不要在本阶段强行接完整 OpenMeter/Lago
+
+## 三、数据库迁移
+
+如果已有这些表，复用并扩展：
+
+- licenses
+- access_grants
+- access_grant_scopes
+- access_grant_quotas
+- download_entitlements
+- api_entitlements
+- api_access_keys
+- api_provider_connections
+- api_endpoint_specs
+- usage_events
+
+新增或补齐：
+
+- delivery_download_sessions
+- delivery_download_ranges
+- delivery_download_access_logs
+- api_gateway_requests
+- api_hosted_query_templates
+- api_proxy_policies
+- api_call_access_logs
+- quota_reservations
+- quota_reconcile_jobs
+- gateway_route_bindings
+- metering_export_jobs
+
+要求：
+
+- uuid 主键
+- created_at / updated_at
+- status CHECK
+- 必要 FK
+- 必要索引
+- 必要 unique constraint
+- token_hash unique
+- request_id unique
+- idempotency_key unique
+- 不存明文 token/API key/credential
+
+## 四、Redis 设计
+
+实现以下 key：
+
+- `hermes:{env}:delivery:download_token:{token_hash}`
+- `hermes:{env}:delivery:download_token_used:{token_hash}`
+- `hermes:{env}:delivery:download_session_lease:{session_id}`
+- `hermes:{env}:gateway:api_key_prefix:{prefix}`
+- `hermes:{env}:gateway:endpoint:{endpoint_key}`
+- `hermes:{env}:quota:api_call:{grant_id}:{endpoint_id}`
+- `hermes:{env}:quota:download:{grant_id}:{entitlement_id}`
+- `hermes:{env}:rl:api:{grant_id}:{endpoint_id}:m:{yyyymmddhhmm}`
+- `hermes:{env}:rl:api:{grant_id}:{endpoint_id}:h:{yyyymmddhh}`
+
+必须实现：
+
+- token cache TTL
+- SETNX 防重放
+- session lease 防并发下载
+- quota Lua 原子扣减
+- rate limit
+- Redis 不可用时 PostgreSQL fallback
+- revoke/suspend 时删除相关缓存
+
+## 五、文件下载实现
+
+实现接口：
+
+- `POST /v1/access/grants/{grant_id}/downloads/{entitlement_id}/tokens`
+- `GET /v1/delivery/downloads/{download_token}`
+- `GET /v1/me/download-logs`
+
+创建 token 流程：
+
+1. 校验 buyer JWT
+2. 校验 buyer 拥有 grant
+3. 校验 license active
+4. 校验 grant active
+5. 校验 entitlement active
+6. 校验 download quota
+7. 生成 download token
+8. 只存 token_hash
+9. 创建 delivery_download_sessions
+10. 写 audit
+11. 写 outbox `download.token.issued.v1`
+12. 返回明文 token，仅返回一次
+
+下载流程：
+
+1. hash token
+2. Redis 查 token
+3. Redis SETNX 防重放
+4. PostgreSQL SELECT FOR UPDATE 锁定 session
+5. 校验 token 未过期、未 revoked、未 completed
+6. 校验 grant/license 状态
+7. 校验 IP / Range / quota
+8. 创建 quota_reservation
+9. 内部生成短 TTL MinIO presigned URL 或直接 S3 GetObject stream
+10. Broker streaming 返回文件
+11. 成功则 confirm quota
+12. 失败则按策略 release quota
+13. 更新 session 状态
+14. 写 delivery_download_access_logs
+15. 写 usage_events
+16. 写 outbox
+
+默认使用 Broker Streaming，不要直接把 presigned URL 返回给买家。
+
+## 六、Hosted API 实现
+
+实现统一入口：
+
+- `GET /v1/gateway/apis/{endpoint_key}`
+- `POST /v1/gateway/apis/{endpoint_key}`
+
+Hosted API 要求：
+
+1. 使用 API key 鉴权
+2. API key 只存 prefix + hash
+3. endpoint 必须 active
+4. grant/license 必须 active
+5. api_entitlement 必须 active
+6. quota 可用
+7. 参数必须 JSON Schema 校验
+8. 买家不能传 SQL
+9. 只能使用 api_hosted_query_templates 中 active 模板
+10. 渲染安全 SQL 模板
+11. 查询 ClickHouse
+12. 强制 max_rows/max_response_bytes/max_execution_time
+13. request_id 作为 ClickHouse query_id
+14. 成功写 api_call_access_logs
+15. 成功写 usage_events
+16. 失败也写 access log
+
+## 七、Proxy API 实现
+
+Proxy API 要求：
+
+1. provider base_url 来自 api_provider_connections
+2. upstream_path 来自 api_proxy_policies
+3. 买家不能传 upstream URL
+4. request schema 必须校验
+5. response size 必须限制
+6. timeout 必须限制
+7. blocked headers 必须过滤：
+   - host
+   - authorization
+   - proxy-authorization
+   - x-forwarded-for
+   - x-real-ip
+   - x-hermes-internal
+8. provider credential 必须加密存储
+9. provider Authorization 由系统注入
+10. 买家 Authorization 不得转发给 provider
+11. 失败也写 api_call_access_logs
+12. charge_policy 决定是否扣费
+
+## 八、Quota 设计
+
+实现 quota_reservations：
+
+- reserve
+- confirm
+- release
+- expire
+
+API 调用：
+
+- 请求 accepted 时 reserve 1
+- 成功时 confirm
+- 失败时根据 charge_policy confirm 或 release
+
+下载：
+
+- download accepted 时 reserve 1
+- completed 时 confirm
+- failed/expired 时 release
+
+并发要求：
+
+- Redis Lua 先扣减
+- PostgreSQL reservation 落库
+- PostgreSQL 是事实源
+- 定时 reconcile Redis 与 PostgreSQL
+
+## 九、usage_events
+
+下载成功写：
+
+- event_type: `download.completed`
+- usage_unit: `download_count`
+- usage_value: 1
+
+API 成功写：
+
+- event_type: `api.call.completed`
+- usage_unit: `api_call`
+- usage_value: 1
+
+额外记录：
+
+- rows_returned
+- bytes_returned
+- latency_ms
+- provider_mode
+- endpoint_id
+- grant_id
+- buyer_id
+- seller_id
+- asset_id
+
+实现 metering exporter trait：
+
+- NoopMeteringExporter
+- OpenMeterExporter 占位实现，可配置关闭
+
+## 十、outbox 事件
+
+新增事件：
+
+- download.token.issued.v1
+- download.session.accepted.v1
+- download.started.v1
+- download.completed.v1
+- download.failed.v1
+- download.denied.v1
+- api.request.accepted.v1
+- api.request.denied.v1
+- api.call.started.v1
+- api.call.completed.v1
+- api.call.failed.v1
+- quota.reserved.v1
+- quota.confirmed.v1
+- quota.released.v1
+- quota.exhausted.v1
+- usage.recorded.v1
+- metering.export.requested.v1
+- gateway.route.sync_requested.v1
+- gateway.route.synced.v1
+- gateway.route.sync_failed.v1
+
+必须保证：
+
+- 业务写入和 outbox 写入在同一事务
+- worker 幂等
+- 重复事件不重复扣费
+- 失败事件进入 DLQ
+
+## 十一、docker-compose 变化
+
+在当前 docker-compose 中新增可选 profile：`gateway`
+
+新增服务：
+
+- etcd
+- apisix
+
+新增文件：
+
+- `infra/docker/apisix/config.yaml`
+
+APISIX 只作为可选入口，不得影响核心测试。
+
+启动：
+
+```bash
+docker compose --profile gateway up -d etcd apisix
+````
+
+OpenMeter/Lago 本阶段不加入默认 compose，只做 exporter 抽象。
+
+## 十二、配置文件
+
+新增：
+
+* `backend/config/80-delivery.toml`
+* `backend/config/81-gateway.toml`
+* `backend/config/82-metering.toml`
+
+必须支持：
+
+* token TTL
+* presign TTL
+* broker streaming 开关
+* API timeout
+* max_rows
+* max_response_bytes
+* quota reconcile interval
+* APISIX admin 地址和 key
+* metering provider 开关
+
+## 十三、测试要求
+
+### 单元测试
+
+* DownloadSession 状态机
+* token 过期
+* token 防重放
+* IP 绑定
+* Range 校验
+* quota reserve/confirm/release
+* API key parse/hash/verify
+* hosted query template 参数校验
+* proxy header sanitizer
+* provider credential injector
+
+### Repository 测试
+
+* create download session
+* duplicate idempotency_key
+* token_hash unique
+* SELECT FOR UPDATE 锁
+* create api_gateway_request
+* duplicate request_id 不重复扣费
+* quota reservation 状态流转
+* usage_events 唯一 event_id
+
+### Redis 测试
+
+* token cache TTL
+* replay guard SETNX
+* session lease SETNX
+* quota Lua 原子扣减
+* quota 不足不扣减
+* rate limit
+* endpoint cache invalidation
+* Redis down fallback PostgreSQL
+
+### Download E2E
+
+* 已购买创建 token 成功
+* 未购买创建 token 失败
+* 非 owner 下载失败
+* token 过期失败
+* token 二次使用失败
+* grant revoked 失败
+* license revoked 失败
+* 超过下载次数失败
+* IP 不匹配失败
+* Range 下载成功
+* 禁止 Range 时失败
+* 下载成功写 log/usage
+* 下载失败写 log 且不错误扣费
+
+### Hosted API E2E
+
+* API key 调用成功
+* API key 错误失败
+* API key revoked 失败
+* grant revoked 失败
+* endpoint suspended 失败
+* 参数 schema 错误失败
+* SQL 注入参数不生效
+* max_rows 生效
+* max_response_bytes 生效
+* ClickHouse timeout 记录失败
+* quota 不足失败
+* 重复 request_id 不重复扣费
+* 成功写 api_call_access_logs 和 usage_events
+
+### Proxy API E2E
+
+* Proxy GET 成功
+* Proxy POST 成功
+* provider timeout
+* provider 5xx
+* 响应体过大失败
+* 危险 header 被过滤
+* 买家 Authorization 不转发
+* provider credential 正确注入
+* charge_policy=on_success 时 5xx 不扣费
+* charge_policy=on_request_accepted 时请求接收即扣费
+* 成功/失败都写日志
+
+### 并发测试
+
+* 并发 100 次 API 调用，quota=50，只能成功 50 次
+* 并发 10 次同一个 download_token，只能 1 次成功
+* 并发同 Idempotency-Key 创建 token，只生成 1 条 session
+* Redis 不可用时 PostgreSQL fallback 不超扣
+* PostgreSQL 乐观锁冲突可重试
+
+### 安全测试
+
+* token 明文不入库
+* API key 明文不入库
+* provider credential 不明文入库
+* 日志不打印 secret
+* MinIO object key 不返回给买家
+* admin 不能直接下载真实数据
+* seller 不能查看 buyer API key
+* buyer 不能传 upstream URL
+* buyer 不能传 SQL
+
+## 十四、验收标准
+
+完成后必须通过：
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+并满足：
+
+1. 空库 migration 成功
+2. 默认 docker compose 正常启动
+3. gateway profile 可选启动
+4. 买家购买后的 grant 可用于下载
+5. 下载 token 可过期、可防重放
+6. 下载成功写 access log 和 usage_events
+7. API key 可创建、可撤销、可鉴权
+8. Hosted API 可通过 ClickHouse 查询模板返回数据
+9. Proxy API 可安全转发到 Provider API
+10. quota 并发扣减不超扣
+11. usage_events 可完整记录下载/API 用量
+12. audit logs 覆盖关键状态变更
+13. 所有敏感信息不明文落库、不进入日志
+14. E2E 能跑通：
+    卖家发布资产 → 审核 → 创建销售方案 → 买家下单支付 → License/Grant → 下载文件 → 调用 API → 扣减额度 → 审计查询
+
+## 十五、实现完成后输出
+
+实现完成后请输出：
+
+1. 修改文件清单
+2. 新增 migration 清单
+3. 新增配置文件说明
+4. 新增 API 列表
+5. Redis key 说明
+6. outbox 事件说明
+7. 测试运行结果
+8. 已知限制
+9. Phase 9 Chain / Anchor / Contract Automation 前置建议
+
+Phase 8 的实现重点不是“能下载文件”这么简单，而是形成：
+
+```text
+授权校验
+→ 访问控制
+→ 用量扣减
+→ 日志审计
+→ 可追责
+→ 可扩展计费
+````
+
+优先级建议：
+
+```text
+第一优先级：Download Broker
+第二优先级：Hosted API
+第三优先级：Proxy API
+第四优先级：quota reconcile + usage_events
+第五优先级：APISIX 可选接入
+第六优先级：完整 E2E 验收
+```

@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub mail: MailConfig,
     pub captcha: CaptchaConfig,
     pub authz: AuthzConfig,
+    pub lakehouse: LakehouseConfig,
     pub nats: NatsConfig,
     pub outbox_relay: OutboxRelayConfig,
     pub worker: WorkerConfig,
@@ -248,6 +249,42 @@ impl AppConfig {
             .set_default("authz.audit_deny_enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("authz.audit_admin_action_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "lakehouse.lakekeeper_catalog_url",
+                "http://localhost:18181/catalog",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "lakehouse.lakekeeper_management_url",
+                "http://localhost:18181/management",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.warehouse_name", "hermes")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.catalog_name", "lakekeeper")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.clickhouse_url", "http://localhost:18123")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.clickhouse_user", "default")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.clickhouse_password", "")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.clickhouse_database", "hermes_lakehouse")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.clickhouse_http_host_port", 18123)
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.clickhouse_native_host_port", 19100)
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.raw_bucket", "hermes-raw")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.lakehouse_bucket", "hermes-lakehouse")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.staging_bucket", "hermes-staging")
+            .map_err(ConfigError::Build)?
+            .set_default("lakehouse.export_bucket", "hermes-export")
             .map_err(ConfigError::Build)?
             .set_default("nats.url", "nats://localhost:14222")
             .map_err(ConfigError::Build)?
@@ -665,6 +702,61 @@ impl AppConfig {
             "AUTHZ_AUDIT_ADMIN_ACTION_ENABLED",
             "authz.audit_admin_action_enabled",
         )?;
+        builder = override_if_set(builder, "LAKEHOUSE_ENABLED", "lakehouse.enabled")?;
+        builder = override_if_set(
+            builder,
+            "LAKEKEEPER_CATALOG_URL",
+            "lakehouse.lakekeeper_catalog_url",
+        )?;
+        builder = override_if_set(
+            builder,
+            "LAKEKEEPER_MANAGEMENT_URL",
+            "lakehouse.lakekeeper_management_url",
+        )?;
+        builder = override_if_set(
+            builder,
+            "LAKEHOUSE_WAREHOUSE_NAME",
+            "lakehouse.warehouse_name",
+        )?;
+        builder = override_if_set(builder, "LAKEHOUSE_CATALOG_NAME", "lakehouse.catalog_name")?;
+        builder = override_if_set(builder, "CLICKHOUSE_URL", "lakehouse.clickhouse_url")?;
+        builder = override_if_set(builder, "CLICKHOUSE_USER", "lakehouse.clickhouse_user")?;
+        builder = override_if_set(
+            builder,
+            "CLICKHOUSE_PASSWORD",
+            "lakehouse.clickhouse_password",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CLICKHOUSE_DATABASE",
+            "lakehouse.clickhouse_database",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CLICKHOUSE_HTTP_HOST_PORT",
+            "lakehouse.clickhouse_http_host_port",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CLICKHOUSE_NATIVE_HOST_PORT",
+            "lakehouse.clickhouse_native_host_port",
+        )?;
+        builder = override_if_set(builder, "LAKEHOUSE_RAW_BUCKET", "lakehouse.raw_bucket")?;
+        builder = override_if_set(
+            builder,
+            "LAKEHOUSE_LAKEHOUSE_BUCKET",
+            "lakehouse.lakehouse_bucket",
+        )?;
+        builder = override_if_set(
+            builder,
+            "LAKEHOUSE_STAGING_BUCKET",
+            "lakehouse.staging_bucket",
+        )?;
+        builder = override_if_set(
+            builder,
+            "LAKEHOUSE_EXPORT_BUCKET",
+            "lakehouse.export_bucket",
+        )?;
 
         builder = override_if_set(builder, "NATS_HOST_PORT", "nats.host_port")?;
         builder = override_if_set(builder, "NATS_MONITOR_HOST_PORT", "nats.monitor_host_port")?;
@@ -881,6 +973,8 @@ impl AppConfig {
         self.mail.username = expand(&self.mail.username);
         self.mail.password = SecretString::from(expand(self.mail.password.expose_secret()));
         self.mail.from_email = expand(&self.mail.from_email);
+        self.lakehouse.clickhouse_password =
+            SecretString::from(expand(self.lakehouse.clickhouse_password.expose_secret()));
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -1021,6 +1115,38 @@ impl AppConfig {
             "authz.decision_cache_ttl_seconds",
             self.authz.decision_cache_ttl_seconds,
         )?;
+
+        require_non_empty(
+            "lakehouse.lakekeeper_catalog_url",
+            &self.lakehouse.lakekeeper_catalog_url,
+        )?;
+        require_non_empty(
+            "lakehouse.lakekeeper_management_url",
+            &self.lakehouse.lakekeeper_management_url,
+        )?;
+        require_non_empty("lakehouse.warehouse_name", &self.lakehouse.warehouse_name)?;
+        require_non_empty("lakehouse.catalog_name", &self.lakehouse.catalog_name)?;
+        require_non_empty("lakehouse.clickhouse_url", &self.lakehouse.clickhouse_url)?;
+        require_non_empty("lakehouse.clickhouse_user", &self.lakehouse.clickhouse_user)?;
+        require_non_empty(
+            "lakehouse.clickhouse_database",
+            &self.lakehouse.clickhouse_database,
+        )?;
+        require_port(
+            "lakehouse.clickhouse_http_host_port",
+            self.lakehouse.clickhouse_http_host_port,
+        )?;
+        require_port(
+            "lakehouse.clickhouse_native_host_port",
+            self.lakehouse.clickhouse_native_host_port,
+        )?;
+        require_non_empty("lakehouse.raw_bucket", &self.lakehouse.raw_bucket)?;
+        require_non_empty(
+            "lakehouse.lakehouse_bucket",
+            &self.lakehouse.lakehouse_bucket,
+        )?;
+        require_non_empty("lakehouse.staging_bucket", &self.lakehouse.staging_bucket)?;
+        require_non_empty("lakehouse.export_bucket", &self.lakehouse.export_bucket)?;
 
         require_non_empty("nats.url", &self.nats.url)?;
         require_port("nats.host_port", self.nats.host_port)?;

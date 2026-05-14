@@ -1,0 +1,31 @@
+[package]
+name = "infra-ingestion"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-assets = { path = "../app-assets" }
+anyhow.workspace = true
+arrow.workspace = true
+arrow-array.workspace = true
+arrow-csv.workspace = true
+arrow-json.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+calamine.workspace = true
+csv.workspace = true
+bytes.workspace = true
+futures.workspace = true
+infer.workspace = true
+mime_guess.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+uuid.workspace = true
+serde_yaml.workspace = true
+hex.workspace = true

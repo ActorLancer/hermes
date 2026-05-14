@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
+use app_assets::AssetService;
 use app_auth::Mailer;
 use app_authz::{DefaultAuthorizationService, StubAssetResourceResolver};
 use axum::serve;
@@ -17,6 +19,7 @@ use infra_db::{check_database_health, connect_database, run_migrations};
 use infra_mail::SmtpMailer;
 use infra_persistence::SqlxAuthRepositories;
 use infra_redis::{cleanup::cleanup_mode_name, connect_redis};
+use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tokio::signal;
@@ -189,7 +192,19 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         audit_admin_action_enabled: config.authz.audit_admin_action_enabled,
     };
 
-    let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service);
+    let storage = S3ObjectStorage::from_config(&config)
+        .await
+        .context("failed to initialize storage adapter")?;
+    let asset_service = AssetService {
+        repo: Arc::new(repos.clone()),
+        storage: Arc::new(storage),
+        publisher: Arc::new(repos.clone()),
+        raw_bucket: config.lakehouse.raw_bucket.clone(),
+        staging_bucket: config.lakehouse.staging_bucket.clone(),
+    };
+
+    let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service)
+        .with_asset_service(asset_service);
 
     let app = build_router(state.clone());
     let addr: SocketAddr = config

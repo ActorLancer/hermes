@@ -3,6 +3,12 @@ use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use app_assets::{
+    AppAssetError, AppAssetResult, AssetEventPublisher, AssetFileSummary, AssetRepository,
+    AssetSummary, AssetVersionSummary, CompleteAssetFileInput, FileUploadedEventInput,
+    IngestionJobSummary, NewAssetFileInput, NewAssetInput, NewAssetVersionInput,
+    PublicAssetSummary, QualityProfileSummary, ReviewRecordSummary, TableSummary,
+};
 use app_auth::{
     AppAuthError, AppAuthResult, AuthAuditLogItem, AuthAuditRepository, AuthRequestContext,
     AuthWorkflowTxRepository, ChangePasswordTxInput, CreateEmailCodeInput, CredentialRepository,
@@ -15,11 +21,22 @@ use domain_user::UserRole;
 #[derive(Clone)]
 pub struct SqlxAuthRepositories {
     pool: PgPool,
+    nats_environment: String,
 }
 
 impl SqlxAuthRepositories {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        let nats_environment =
+            std::env::var("NATS_ENVIRONMENT").unwrap_or_else(|_| "dev".to_string());
+        Self {
+            pool,
+            nats_environment,
+        }
+    }
+
+    pub fn with_nats_environment(mut self, nats_environment: impl Into<String>) -> Self {
+        self.nats_environment = nats_environment.into();
+        self
     }
 
     fn role_from_str(value: &str) -> AppAuthResult<UserRole> {
@@ -1131,6 +1148,1284 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
         .map_err(|_| AppAuthError::Internal)?;
 
         tx.commit().await.map_err(|_| AppAuthError::Internal)
+    }
+}
+
+fn map_asset_error(err: sqlx::Error) -> AppAssetError {
+    let msg = err.to_string();
+    if msg.contains("data_assets_slug_key") {
+        AppAssetError::Conflict("slug already exists".to_string())
+    } else if msg.contains("duplicate key value") {
+        AppAssetError::Conflict("duplicate key".to_string())
+    } else {
+        AppAssetError::Internal
+    }
+}
+
+fn row_to_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<AssetSummary> {
+    Ok(AssetSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        owner_user_id: row
+            .try_get("owner_user_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        title: row.try_get("title").map_err(|_| AppAssetError::Internal)?,
+        slug: row.try_get("slug").map_err(|_| AppAssetError::Internal)?,
+        description: row
+            .try_get("description")
+            .map_err(|_| AppAssetError::Internal)?,
+        category: row
+            .try_get("category")
+            .map_err(|_| AppAssetError::Internal)?,
+        tags: row.try_get("tags").map_err(|_| AppAssetError::Internal)?,
+        visibility: row
+            .try_get("visibility")
+            .map_err(|_| AppAssetError::Internal)?,
+        status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
+        current_version_id: row
+            .try_get("current_version_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_version_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<AssetVersionSummary> {
+    Ok(AssetVersionSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        asset_id: row
+            .try_get("asset_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        version_no: row
+            .try_get("version_no")
+            .map_err(|_| AppAssetError::Internal)?,
+        version_label: row
+            .try_get("version_label")
+            .map_err(|_| AppAssetError::Internal)?,
+        status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
+        schema_fingerprint: row
+            .try_get("schema_fingerprint")
+            .map_err(|_| AppAssetError::Internal)?,
+        content_fingerprint: row
+            .try_get("content_fingerprint")
+            .map_err(|_| AppAssetError::Internal)?,
+        raw_total_bytes: row
+            .try_get("raw_total_bytes")
+            .map_err(|_| AppAssetError::Internal)?,
+        parquet_total_bytes: row
+            .try_get("parquet_total_bytes")
+            .map_err(|_| AppAssetError::Internal)?,
+        row_count: row
+            .try_get("row_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        table_count: row
+            .try_get("table_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_by: row
+            .try_get("created_by")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_file_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<AssetFileSummary> {
+    Ok(AssetFileSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        asset_id: row
+            .try_get("asset_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        version_id: row
+            .try_get("version_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        owner_user_id: row
+            .try_get("owner_user_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        original_filename: row
+            .try_get("original_filename")
+            .map_err(|_| AppAssetError::Internal)?,
+        safe_filename: row
+            .try_get("safe_filename")
+            .map_err(|_| AppAssetError::Internal)?,
+        file_ext: row
+            .try_get("file_ext")
+            .map_err(|_| AppAssetError::Internal)?,
+        declared_mime: row
+            .try_get("declared_mime")
+            .map_err(|_| AppAssetError::Internal)?,
+        detected_mime: row
+            .try_get("detected_mime")
+            .map_err(|_| AppAssetError::Internal)?,
+        detected_format: row
+            .try_get("detected_format")
+            .map_err(|_| AppAssetError::Internal)?,
+        file_role: row
+            .try_get("file_role")
+            .map_err(|_| AppAssetError::Internal)?,
+        size_bytes: row
+            .try_get("size_bytes")
+            .map_err(|_| AppAssetError::Internal)?,
+        sha256: row.try_get("sha256").map_err(|_| AppAssetError::Internal)?,
+        blake3: row.try_get("blake3").map_err(|_| AppAssetError::Internal)?,
+        minio_bucket: row
+            .try_get("minio_bucket")
+            .map_err(|_| AppAssetError::Internal)?,
+        minio_object_key: row
+            .try_get("minio_object_key")
+            .map_err(|_| AppAssetError::Internal)?,
+        minio_etag: row
+            .try_get("minio_etag")
+            .map_err(|_| AppAssetError::Internal)?,
+        upload_status: row
+            .try_get("upload_status")
+            .map_err(|_| AppAssetError::Internal)?,
+        ingestion_status: row
+            .try_get("ingestion_status")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        uploaded_at: row
+            .try_get("uploaded_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        completed_at: row
+            .try_get("completed_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_table_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<TableSummary> {
+    Ok(TableSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        table_name: row
+            .try_get("table_name")
+            .map_err(|_| AppAssetError::Internal)?,
+        display_name: row
+            .try_get("display_name")
+            .map_err(|_| AppAssetError::Internal)?,
+        row_count: row
+            .try_get("row_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        column_count: row
+            .try_get("column_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        schema_json: row
+            .try_get("schema_json")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_profile_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<QualityProfileSummary> {
+    Ok(QualityProfileSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        table_id: row
+            .try_get("table_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        row_count: row
+            .try_get("row_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        column_count: row
+            .try_get("column_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        file_count: row
+            .try_get("file_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        parquet_size_bytes: row
+            .try_get("parquet_size_bytes")
+            .map_err(|_| AppAssetError::Internal)?,
+        raw_size_bytes: row
+            .try_get("raw_size_bytes")
+            .map_err(|_| AppAssetError::Internal)?,
+        completeness_score: row
+            .try_get("completeness_score")
+            .map_err(|_| AppAssetError::Internal)?,
+        uniqueness_score: row
+            .try_get("uniqueness_score")
+            .map_err(|_| AppAssetError::Internal)?,
+        validity_score: row
+            .try_get("validity_score")
+            .map_err(|_| AppAssetError::Internal)?,
+        consistency_score: row
+            .try_get("consistency_score")
+            .map_err(|_| AppAssetError::Internal)?,
+        overall_score: row
+            .try_get("overall_score")
+            .map_err(|_| AppAssetError::Internal)?,
+        profile_json: row
+            .try_get("profile_json")
+            .map_err(|_| AppAssetError::Internal)?,
+        generated_at: row
+            .try_get("generated_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_job_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<IngestionJobSummary> {
+    Ok(IngestionJobSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        asset_id: row
+            .try_get("asset_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        version_id: row
+            .try_get("version_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        source_file_id: row
+            .try_get("source_file_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        job_type: row
+            .try_get("job_type")
+            .map_err(|_| AppAssetError::Internal)?,
+        status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
+        attempt_count: row
+            .try_get("attempt_count")
+            .map_err(|_| AppAssetError::Internal)?,
+        idempotency_key: row
+            .try_get("idempotency_key")
+            .map_err(|_| AppAssetError::Internal)?,
+        input_format: row
+            .try_get("input_format")
+            .map_err(|_| AppAssetError::Internal)?,
+        output_summary: row
+            .try_get("output_summary")
+            .map_err(|_| AppAssetError::Internal)?,
+        error_code: row
+            .try_get("error_code")
+            .map_err(|_| AppAssetError::Internal)?,
+        error_message: row
+            .try_get("error_message")
+            .map_err(|_| AppAssetError::Internal)?,
+        started_at: row
+            .try_get("started_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        finished_at: row
+            .try_get("finished_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_review_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewRecordSummary> {
+    Ok(ReviewRecordSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        asset_id: row
+            .try_get("asset_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        version_id: row
+            .try_get("version_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        reviewer_user_id: row
+            .try_get("reviewer_user_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_status: row
+            .try_get("review_status")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_comment: row
+            .try_get("review_comment")
+            .map_err(|_| AppAssetError::Internal)?,
+        rejection_reason: row
+            .try_get("rejection_reason")
+            .map_err(|_| AppAssetError::Internal)?,
+        submitted_at: row
+            .try_get("submitted_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        reviewed_at: row
+            .try_get("reviewed_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_public_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<PublicAssetSummary> {
+    Ok(PublicAssetSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        slug: row.try_get("slug").map_err(|_| AppAssetError::Internal)?,
+        title: row.try_get("title").map_err(|_| AppAssetError::Internal)?,
+        description: row
+            .try_get("description")
+            .map_err(|_| AppAssetError::Internal)?,
+        category: row
+            .try_get("category")
+            .map_err(|_| AppAssetError::Internal)?,
+        tags: row.try_get("tags").map_err(|_| AppAssetError::Internal)?,
+        version_no: row
+            .try_get("version_no")
+            .map_err(|_| AppAssetError::Internal)?,
+        approved_at: row
+            .try_get("approved_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        quality_overall_score: row
+            .try_get("quality_overall_score")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+#[async_trait]
+impl AssetRepository for SqlxAuthRepositories {
+    async fn create_asset(&self, input: NewAssetInput) -> AppAssetResult<AssetSummary> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO data_assets (
+                id, owner_user_id, title, slug, description, category, tags, visibility, status, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'private', 'draft', NOW(), NOW())
+            RETURNING *
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(input.owner_user_id)
+        .bind(input.title)
+        .bind(input.slug)
+        .bind(input.description)
+        .bind(input.category)
+        .bind(sqlx::types::Json(input.tags))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row_to_asset_summary(&row)
+    }
+
+    async fn list_assets_by_owner(&self, owner_user_id: Uuid) -> AppAssetResult<Vec<AssetSummary>> {
+        let rows = sqlx::query(
+            "SELECT * FROM data_assets WHERE owner_user_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC",
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_asset_summary).collect()
+    }
+
+    async fn get_asset_by_owner(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Option<AssetSummary>> {
+        let row = sqlx::query(
+            "SELECT * FROM data_assets WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_asset_summary).transpose()
+    }
+
+    async fn get_asset_by_slug_public(
+        &self,
+        slug: &str,
+    ) -> AppAssetResult<Option<PublicAssetSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                a.id, a.slug, a.title, a.description, a.category, a.tags,
+                v.version_no,
+                r.reviewed_at AS approved_at,
+                qp.overall_score AS quality_overall_score
+            FROM data_assets a
+            LEFT JOIN data_asset_versions v ON v.id = a.current_version_id
+            LEFT JOIN data_asset_review_records r ON r.asset_id = a.id AND r.version_id = v.id
+            LEFT JOIN data_quality_profiles qp ON qp.asset_id = a.id AND qp.version_id = v.id
+            WHERE a.slug = $1
+              AND a.status = 'approved'
+              AND a.visibility = 'public'
+            LIMIT 1
+            "#,
+        )
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_public_asset_summary).transpose()
+    }
+
+    async fn update_asset(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        title: Option<String>,
+        description: Option<String>,
+        category: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> AppAssetResult<Option<AssetSummary>> {
+        let row = sqlx::query(
+            r#"
+            UPDATE data_assets
+            SET
+                title = COALESCE($3, title),
+                description = COALESCE($4, description),
+                category = COALESCE($5, category),
+                tags = COALESCE($6, tags),
+                updated_at = NOW()
+            WHERE id = $1 AND owner_user_id = $2 AND deleted_at IS NULL
+            RETURNING *
+            "#,
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .bind(title)
+        .bind(description)
+        .bind(category)
+        .bind(tags.map(sqlx::types::Json))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_asset_summary).transpose()
+    }
+
+    async fn create_version(
+        &self,
+        input: NewAssetVersionInput,
+    ) -> AppAssetResult<AssetVersionSummary> {
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+        let version_no: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version_no), 0) + 1 FROM data_asset_versions WHERE asset_id = $1",
+        )
+        .bind(input.asset_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO data_asset_versions (
+                id, asset_id, version_no, version_label, status, created_by, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, 'draft', $5, NOW(), NOW())
+            RETURNING *
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(input.asset_id)
+        .bind(version_no)
+        .bind(input.version_label)
+        .bind(input.created_by)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        sqlx::query(
+            "UPDATE data_assets SET current_version_id = $2, status='uploading', updated_at=NOW() WHERE id = $1",
+        )
+        .bind(input.asset_id)
+        .bind(row.try_get::<Uuid, _>("id").map_err(|_| AppAssetError::Internal)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        tx.commit().await.map_err(map_asset_error)?;
+        row_to_version_summary(&row)
+    }
+
+    async fn list_versions(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Vec<AssetVersionSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT v.*
+            FROM data_asset_versions v
+            JOIN data_assets a ON a.id = v.asset_id
+            WHERE v.asset_id = $1 AND a.owner_user_id = $2 AND a.deleted_at IS NULL
+            ORDER BY v.version_no DESC
+            "#,
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_version_summary).collect()
+    }
+
+    async fn get_version(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Option<AssetVersionSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT v.*
+            FROM data_asset_versions v
+            JOIN data_assets a ON a.id = v.asset_id
+            WHERE v.id = $1 AND v.asset_id = $2 AND a.owner_user_id = $3 AND a.deleted_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(version_id)
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_version_summary).transpose()
+    }
+
+    async fn create_file_for_upload(
+        &self,
+        input: NewAssetFileInput,
+    ) -> AppAssetResult<AssetFileSummary> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO data_asset_files (
+                id, asset_id, version_id, owner_user_id,
+                original_filename, safe_filename, file_ext, declared_mime, file_role,
+                minio_bucket, minio_object_key, upload_status, ingestion_status, created_at
+            ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8, $9,
+                $10, $11, 'pending', 'not_started', NOW()
+            )
+            RETURNING *
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(input.asset_id)
+        .bind(input.version_id)
+        .bind(input.owner_user_id)
+        .bind(input.original_filename)
+        .bind(input.safe_filename)
+        .bind(input.file_ext)
+        .bind(input.declared_mime)
+        .bind(input.file_role)
+        .bind(input.minio_bucket)
+        .bind(input.minio_object_key)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row_to_file_summary(&row)
+    }
+
+    async fn get_file_by_owner(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        file_id: Uuid,
+    ) -> AppAssetResult<Option<AssetFileSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT f.*
+            FROM data_asset_files f
+            JOIN data_assets a ON a.id = f.asset_id
+            WHERE f.id=$1 AND f.asset_id=$2 AND f.version_id=$3
+              AND a.owner_user_id=$4 AND a.deleted_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(file_id)
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_file_summary).transpose()
+    }
+
+    async fn complete_file(
+        &self,
+        owner_user_id: Uuid,
+        input: CompleteAssetFileInput,
+    ) -> AppAssetResult<Option<AssetFileSummary>> {
+        let row = sqlx::query(
+            r#"
+            UPDATE data_asset_files f
+            SET
+                minio_etag = COALESCE($2, f.minio_etag),
+                size_bytes = $3,
+                sha256 = $4,
+                blake3 = $5,
+                detected_mime = COALESCE($6, f.detected_mime),
+                detected_format = COALESCE($7, f.detected_format),
+                upload_status = 'completed',
+                uploaded_at = COALESCE(f.uploaded_at, NOW()),
+                completed_at = NOW()
+            FROM data_assets a
+            WHERE f.id = $1
+              AND a.id = f.asset_id
+              AND a.owner_user_id = $8
+            RETURNING f.*
+            "#,
+        )
+        .bind(input.file_id)
+        .bind(input.etag)
+        .bind(input.size_bytes)
+        .bind(input.sha256)
+        .bind(input.blake3)
+        .bind(input.detected_mime)
+        .bind(input.detected_format)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_file_summary).transpose()
+    }
+
+    async fn list_files(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Vec<AssetFileSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT f.*
+            FROM data_asset_files f
+            JOIN data_assets a ON a.id = f.asset_id
+            WHERE f.asset_id=$1 AND f.version_id=$2
+              AND a.owner_user_id=$3 AND a.deleted_at IS NULL
+            ORDER BY f.created_at DESC
+            "#,
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_file_summary).collect()
+    }
+
+    async fn list_ingestion_jobs(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Vec<IngestionJobSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT j.*
+            FROM data_ingestion_jobs j
+            JOIN data_assets a ON a.id = j.asset_id
+            WHERE j.asset_id=$1 AND j.version_id=$2
+              AND a.owner_user_id=$3 AND a.deleted_at IS NULL
+            ORDER BY j.created_at DESC
+            "#,
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_job_summary).collect()
+    }
+
+    async fn list_tables(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Vec<TableSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.*
+            FROM data_asset_tables t
+            JOIN data_assets a ON a.id = t.asset_id
+            WHERE t.asset_id=$1 AND t.version_id=$2
+              AND a.owner_user_id=$3 AND a.deleted_at IS NULL
+            ORDER BY t.table_name ASC
+            "#,
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_table_summary).collect()
+    }
+
+    async fn get_table(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        table_id: Uuid,
+    ) -> AppAssetResult<Option<TableSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT t.*
+            FROM data_asset_tables t
+            JOIN data_assets a ON a.id = t.asset_id
+            WHERE t.id=$1 AND t.asset_id=$2 AND t.version_id=$3
+              AND a.owner_user_id=$4 AND a.deleted_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(table_id)
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_table_summary).transpose()
+    }
+
+    async fn get_quality_profile(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Option<QualityProfileSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT qp.*
+            FROM data_quality_profiles qp
+            JOIN data_assets a ON a.id = qp.asset_id
+            WHERE qp.asset_id=$1 AND qp.version_id=$2
+              AND a.owner_user_id=$3 AND a.deleted_at IS NULL
+            ORDER BY qp.generated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_profile_summary).transpose()
+    }
+
+    async fn submit_review(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<ReviewRecordSummary> {
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM data_assets WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL)",
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+        if !owned {
+            return Err(AppAssetError::Forbidden);
+        }
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO data_asset_review_records (
+                id, asset_id, version_id, reviewer_user_id, review_status,
+                submitted_at, created_at
+            ) VALUES (
+                $1, $2, $3, $4, 'submitted', NOW(), NOW()
+            )
+            ON CONFLICT (asset_id, version_id)
+            DO UPDATE SET
+                review_status='submitted',
+                submitted_at=NOW(),
+                reviewed_at=NULL,
+                rejection_reason=NULL,
+                review_comment=NULL
+            RETURNING *
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(owner_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        sqlx::query(
+            "UPDATE data_assets SET status='submitted_for_review', updated_at=NOW() WHERE id=$1",
+        )
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        sqlx::query(
+            "UPDATE data_asset_versions SET status='submitted_for_review', updated_at=NOW() WHERE id=$1 AND asset_id=$2",
+        )
+        .bind(version_id)
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        tx.commit().await.map_err(map_asset_error)?;
+        row_to_review_summary(&row)
+    }
+
+    async fn list_review_queue(&self) -> AppAssetResult<Vec<ReviewRecordSummary>> {
+        let rows = sqlx::query(
+            "SELECT * FROM data_asset_review_records WHERE review_status='submitted' ORDER BY submitted_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_review_summary).collect()
+    }
+
+    async fn get_review_record(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let row = sqlx::query(
+            "SELECT * FROM data_asset_review_records WHERE asset_id=$1 AND version_id=$2 LIMIT 1",
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_review_summary).transpose()
+    }
+
+    async fn approve_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        comment: Option<String>,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+        let row = sqlx::query(
+            r#"
+            UPDATE data_asset_review_records
+            SET reviewer_user_id=$1, review_status='approved', review_comment=$2,
+                rejection_reason=NULL, reviewed_at=NOW()
+            WHERE asset_id=$3 AND version_id=$4
+            RETURNING *
+            "#,
+        )
+        .bind(reviewer_user_id)
+        .bind(comment)
+        .bind(asset_id)
+        .bind(version_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        if row.is_some() {
+            sqlx::query("UPDATE data_assets SET status='approved', visibility='public', updated_at=NOW() WHERE id=$1")
+                .bind(asset_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_asset_error)?;
+            sqlx::query("UPDATE data_asset_versions SET status='approved', updated_at=NOW() WHERE id=$1 AND asset_id=$2")
+                .bind(version_id)
+                .bind(asset_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_asset_error)?;
+        }
+
+        tx.commit().await.map_err(map_asset_error)?;
+        row.as_ref().map(row_to_review_summary).transpose()
+    }
+
+    async fn reject_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        comment: Option<String>,
+        rejection_reason: String,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+        let row = sqlx::query(
+            r#"
+            UPDATE data_asset_review_records
+            SET reviewer_user_id=$1, review_status='rejected', review_comment=$2,
+                rejection_reason=$3, reviewed_at=NOW()
+            WHERE asset_id=$4 AND version_id=$5
+            RETURNING *
+            "#,
+        )
+        .bind(reviewer_user_id)
+        .bind(comment)
+        .bind(rejection_reason)
+        .bind(asset_id)
+        .bind(version_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        if row.is_some() {
+            sqlx::query("UPDATE data_assets SET status='rejected', updated_at=NOW() WHERE id=$1")
+                .bind(asset_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_asset_error)?;
+            sqlx::query("UPDATE data_asset_versions SET status='rejected', updated_at=NOW() WHERE id=$1 AND asset_id=$2")
+                .bind(version_id)
+                .bind(asset_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_asset_error)?;
+        }
+
+        tx.commit().await.map_err(map_asset_error)?;
+        row.as_ref().map(row_to_review_summary).transpose()
+    }
+
+    async fn suspend_asset(
+        &self,
+        _reviewer_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Option<AssetSummary>> {
+        let row = sqlx::query(
+            "UPDATE data_assets SET status='suspended', updated_at=NOW() WHERE id=$1 RETURNING *",
+        )
+        .bind(asset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_asset_summary).transpose()
+    }
+
+    async fn list_public_assets(&self) -> AppAssetResult<Vec<PublicAssetSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                a.id, a.slug, a.title, a.description, a.category, a.tags,
+                v.version_no,
+                r.reviewed_at AS approved_at,
+                qp.overall_score AS quality_overall_score
+            FROM data_assets a
+            LEFT JOIN data_asset_versions v ON v.id = a.current_version_id
+            LEFT JOIN data_asset_review_records r ON r.asset_id = a.id AND r.version_id = v.id
+            LEFT JOIN data_quality_profiles qp ON qp.asset_id = a.id AND qp.version_id = v.id
+            WHERE a.status = 'approved'
+              AND a.visibility = 'public'
+            ORDER BY a.created_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_public_asset_summary).collect()
+    }
+
+    async fn get_public_quality_summary(
+        &self,
+        slug: &str,
+    ) -> AppAssetResult<Option<QualityProfileSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT qp.*
+            FROM data_quality_profiles qp
+            JOIN data_assets a ON a.id = qp.asset_id
+            JOIN data_asset_versions v ON v.id = a.current_version_id
+            WHERE a.slug = $1 AND a.status='approved' AND a.visibility='public' AND qp.version_id=v.id
+            ORDER BY qp.generated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_profile_summary).transpose()
+    }
+
+    async fn get_public_schema_summary(
+        &self,
+        slug: &str,
+    ) -> AppAssetResult<Option<Vec<TableSummary>>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.*
+            FROM data_asset_tables t
+            JOIN data_assets a ON a.id = t.asset_id
+            WHERE a.slug = $1 AND a.status='approved' AND a.visibility='public'
+              AND t.version_id = a.current_version_id
+            ORDER BY t.table_name ASC
+            "#,
+        )
+        .bind(slug)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(row_to_table_summary(row)?);
+        }
+        Ok(Some(out))
+    }
+}
+
+#[async_trait]
+impl AssetEventPublisher for SqlxAuthRepositories {
+    async fn publish_file_uploaded(&self, input: FileUploadedEventInput) -> AppAssetResult<()> {
+        let event_id = Uuid::now_v7();
+        let subject = format!("hermes.{}.file.uploaded.v1", self.nats_environment);
+        let payload = serde_json::json!({
+            "file_id": input.file_id,
+            "asset_id": input.asset_id,
+            "version_id": input.version_id,
+            "owner_user_id": input.owner_user_id,
+            "minio_bucket": input.minio_bucket,
+            "minio_object_key": input.minio_object_key,
+            "minio_etag": input.minio_etag,
+            "sha256": input.sha256,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+            )
+            VALUES (
+                $1, 'DataAssetFileUploaded', 1, $2, 'data_asset', $3, $4,
+                $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(event_id)
+        .bind(subject)
+        .bind(input.asset_id)
+        .bind(input.owner_user_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        Ok(())
+    }
+
+    async fn publish_review_submitted(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        owner_user_id: Uuid,
+    ) -> AppAssetResult<()> {
+        self.publish_simple_asset_event(
+            "DataAssetReviewSubmitted",
+            "asset.review.submitted.v1",
+            asset_id,
+            version_id,
+            owner_user_id,
+        )
+        .await
+    }
+
+    async fn publish_review_approved(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        reviewer_user_id: Uuid,
+    ) -> AppAssetResult<()> {
+        self.publish_simple_asset_event(
+            "DataAssetReviewApproved",
+            "asset.review.approved.v1",
+            asset_id,
+            version_id,
+            reviewer_user_id,
+        )
+        .await
+    }
+
+    async fn publish_review_rejected(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        reviewer_user_id: Uuid,
+    ) -> AppAssetResult<()> {
+        self.publish_simple_asset_event(
+            "DataAssetReviewRejected",
+            "asset.review.rejected.v1",
+            asset_id,
+            version_id,
+            reviewer_user_id,
+        )
+        .await
+    }
+
+    async fn publish_file_upload_completed(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        file_id: Uuid,
+    ) -> AppAssetResult<()> {
+        self.publish_simple_asset_event(
+            "DataAssetFileUploadCompleted",
+            "asset.file.upload_completed.v1",
+            asset_id,
+            version_id,
+            file_id,
+        )
+        .await
+    }
+
+    async fn publish_ingestion_started(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        file_id: Uuid,
+    ) -> AppAssetResult<()> {
+        self.publish_simple_asset_event(
+            "DataAssetIngestionStarted",
+            "asset.ingestion.started.v1",
+            asset_id,
+            version_id,
+            file_id,
+        )
+        .await
+    }
+
+    async fn publish_ingestion_failed(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        file_id: Uuid,
+        error_code: &str,
+        error_message: &str,
+    ) -> AppAssetResult<()> {
+        let event_id = Uuid::now_v7();
+        let subject = format!("hermes.{}.asset.ingestion.failed.v1", self.nats_environment);
+        let payload = serde_json::json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "file_id": file_id,
+            "error_code": error_code,
+            "error_message": error_message,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+            )
+            VALUES (
+                $1, 'DataAssetIngestionFailed', 1, $2, 'data_asset_file', $3, '00000000-0000-0000-0000-000000000000',
+                $4, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(event_id)
+        .bind(subject)
+        .bind(file_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        Ok(())
+    }
+
+    async fn publish_file_standardized(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        table_id: Uuid,
+        schema_fingerprint: &str,
+    ) -> AppAssetResult<()> {
+        let event_id = Uuid::now_v7();
+        let subject = format!(
+            "hermes.{}.asset.file.standardized.v1",
+            self.nats_environment
+        );
+        let payload = serde_json::json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "table_id": table_id,
+            "schema_fingerprint": schema_fingerprint,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+            )
+            VALUES (
+                $1, 'DataAssetFileStandardized', 1, $2, 'data_asset_table', $3, '00000000-0000-0000-0000-000000000000',
+                $4, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(event_id)
+        .bind(subject)
+        .bind(table_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        Ok(())
+    }
+
+    async fn publish_iceberg_table_registered(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+        table_id: Uuid,
+    ) -> AppAssetResult<()> {
+        self.publish_simple_asset_event(
+            "DataAssetIcebergTableRegistered",
+            "asset.iceberg.table_registered.v1",
+            asset_id,
+            version_id,
+            table_id,
+        )
+        .await
+    }
+}
+
+impl SqlxAuthRepositories {
+    async fn publish_simple_asset_event(
+        &self,
+        event_type: &str,
+        suffix: &str,
+        asset_id: Uuid,
+        version_id: Uuid,
+        actor_user_id: Uuid,
+    ) -> AppAssetResult<()> {
+        let event_id = Uuid::now_v7();
+        let subject = format!("hermes.{}.{}", self.nats_environment, suffix);
+        let payload = serde_json::json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "actor_user_id": actor_user_id,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, 1, $3, 'data_asset', $4, $5,
+                $6, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(event_id)
+        .bind(event_type)
+        .bind(subject)
+        .bind(asset_id)
+        .bind(actor_user_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        Ok(())
     }
 }
 

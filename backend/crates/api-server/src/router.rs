@@ -10,6 +10,7 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::{
     openapi::merged_openapi,
     routes::{
+        assets::{admin_assets_router, public_assets_router, seller_assets_router},
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
         health::{live, ready},
@@ -57,6 +58,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .nest("/api/v1/auth", auth_router(state.clone()))
+        .nest("/api/v1/seller", seller_assets_router(state.clone()))
+        .nest("/api/v1/admin", admin_assets_router(state.clone()))
+        .nest("/api/v1/public", public_assets_router(state.clone()))
         .nest("/api/v1/me", me_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .nest("/api/v1/admin", admin_authz_router(state.clone()))

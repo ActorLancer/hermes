@@ -114,26 +114,154 @@ services:
         container_name: dtp-minio-init
         depends_on:
             minio:
-                condition: service_started
+                condition: service_healthy
         entrypoint: >
             /bin/sh -c "
             until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin}; do
               echo 'Waiting for MinIO...';
               sleep 2;
             done;
-            mc mb -p local/${S3_BUCKET_DATA_ASSETS:-data-assets} || true;
-            mc mb -p local/${S3_BUCKET_SAMPLES:-data-samples} || true;
-            mc mb -p local/${S3_BUCKET_QUALITY_REPORTS:-quality-reports} || true;
-            mc mb -p local/${S3_BUCKET_EXPORTS:-exports} || true;
-            mc anonymous set none local/${S3_BUCKET_DATA_ASSETS:-data-assets} || true;
-            mc anonymous set none local/${S3_BUCKET_SAMPLES:-data-samples} || true;
-            mc anonymous set none local/${S3_BUCKET_QUALITY_REPORTS:-quality-reports} || true;
-            mc anonymous set none local/${S3_BUCKET_EXPORTS:-exports} || true;
+            mc mb -p local/${S3_BUCKET_RAW:-hermes-raw} || true;
+            mc mb -p local/${S3_BUCKET_LAKEHOUSE:-hermes-lakehouse} || true;
+            mc mb -p local/${S3_BUCKET_STAGING:-hermes-staging} || true;
+            mc mb -p local/${S3_BUCKET_EXPORT:-hermes-export} || true;
+            mc anonymous set none local/${S3_BUCKET_RAW:-hermes-raw} || true;
+            mc anonymous set none local/${S3_BUCKET_LAKEHOUSE:-hermes-lakehouse} || true;
+            mc anonymous set none local/${S3_BUCKET_STAGING:-hermes-staging} || true;
+            mc anonymous set none local/${S3_BUCKET_EXPORT:-hermes-export} || true;
             echo 'MinIO buckets initialized.';
             "
         networks:
             - dtp-net
         restart: "no"
+
+    lakekeeper-migrate:
+        image: quay.io/lakekeeper/catalog:latest-main
+        container_name: dtp-lakekeeper-migrate
+        restart: "no"
+        command: ["migrate"]
+        environment:
+            LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_PG_ENCRYPTION_KEY:-dev-only-change-me-change-me-32bytes}
+            LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${LAKEKEEPER_POSTGRES_DB:-hermes_lakekeeper}
+            LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${LAKEKEEPER_POSTGRES_DB:-hermes_lakekeeper}
+            RUST_LOG: info
+        depends_on:
+            postgres:
+                condition: service_healthy
+        networks:
+            - dtp-net
+
+    lakekeeper:
+        image: quay.io/lakekeeper/catalog:latest
+        container_name: dtp-lakekeeper
+        restart: unless-stopped
+        command: ["serve"]
+        ports:
+            - "${LAKEKEEPER_HOST_PORT:-18181}:8181"
+        environment:
+            LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_PG_ENCRYPTION_KEY:-dev-only-change-me-change-me-32bytes}
+            LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${LAKEKEEPER_POSTGRES_DB:-hermes_lakekeeper}
+            LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${LAKEKEEPER_POSTGRES_DB:-hermes_lakekeeper}
+            RUST_LOG: info
+        healthcheck:
+            test:
+                [
+                    "CMD",
+                    "/home/nonroot/lakekeeper",
+                    "healthcheck",
+                ]
+            interval: 5s
+            timeout: 10s
+            retries: 20
+            start_period: 20s
+        depends_on:
+            lakekeeper-migrate:
+                condition: service_completed_successfully
+            postgres:
+                condition: service_healthy
+            minio:
+                condition: service_healthy
+        networks:
+            - dtp-net
+
+    lakekeeper-bootstrap:
+        image: curlimages/curl:latest
+        container_name: dtp-lakekeeper-bootstrap
+        restart: "no"
+        depends_on:
+            lakekeeper:
+                condition: service_healthy
+        command:
+            [
+                "-X", "POST",
+                "http://lakekeeper:8181/management/v1/bootstrap",
+                "-H", "Content-Type: application/json",
+                "--data", "{\"accept-terms-of-use\": true}",
+                "--retry", "20",
+                "--retry-delay", "2",
+                "--retry-connrefused",
+                "-f"
+            ]
+        networks:
+            - dtp-net
+
+    lakekeeper-warehouse:
+        image: curlimages/curl:latest
+        container_name: dtp-lakekeeper-warehouse
+        restart: "no"
+        depends_on:
+            lakekeeper-bootstrap:
+                condition: service_completed_successfully
+        command:
+            [
+                "-X", "POST",
+                "http://lakekeeper:8181/management/v1/warehouse",
+                "-H", "Content-Type: application/json",
+                "--data",
+                "{\"warehouse-name\":\"${LAKEHOUSE_WAREHOUSE_NAME:-hermes}\",\"project-id\":\"b07c1d3e-5f6a-4b8c-9e2d-0a1f3c5d7b9e\",\"storage-profile\":{\"type\":\"s3\",\"bucket\":\"${S3_BUCKET_LAKEHOUSE:-hermes-lakehouse}\",\"key-prefix\":\"warehouse\",\"endpoint\":\"http://minio:9000\",\"region\":\"${S3_REGION:-us-east-1}\",\"path-style-access\":true,\"flavor\":\"minio\"},\"storage-credential\":{\"type\":\"s3\",\"credential-type\":\"access-key\",\"aws-access-key-id\":\"${MINIO_ROOT_USER:-minioadmin}\",\"aws-secret-access-key\":\"${MINIO_ROOT_PASSWORD:-minioadmin}\"}}",
+                "--retry", "20",
+                "--retry-delay", "2",
+                "--retry-connrefused",
+                "-f"
+            ]
+        networks:
+            - dtp-net
+
+    clickhouse:
+        image: clickhouse/clickhouse-server:25.5.6
+        container_name: dtp-clickhouse
+        restart: unless-stopped
+        user: "0:0"
+        environment:
+            CLICKHOUSE_DB: default
+            CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+            CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
+            CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+            CLICKHOUSE_DO_NOT_CHOWN: 1
+        ports:
+            - "${CLICKHOUSE_HTTP_HOST_PORT:-18123}:8123"
+            - "${CLICKHOUSE_NATIVE_HOST_PORT:-19100}:9000"
+        volumes:
+            - clickhouse_data:/var/lib/clickhouse
+            - ./infra/clickhouse/init:/docker-entrypoint-initdb.d:ro
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "wget --spider -q http://127.0.0.1:8123/ping",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        depends_on:
+            minio:
+                condition: service_healthy
+            lakekeeper:
+                condition: service_healthy
+            lakekeeper-warehouse:
+                condition: service_completed_successfully
+        networks:
+            - dtp-net
 
     mailpit:
         image: axllent/mailpit:latest
@@ -184,3 +312,5 @@ volumes:
         name: dtp-minio-data
     anvil_data:
         name: dtp-anvil-data
+    clickhouse_data:
+        name: dtp-clickhouse-data
