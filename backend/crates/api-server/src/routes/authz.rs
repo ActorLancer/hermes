@@ -102,6 +102,7 @@ async fn require_permission(
     state: &AppState,
     user: &app_auth::CurrentUser,
     permission: &str,
+    request_id: Option<String>,
 ) -> Result<(), ApiError> {
     state
         .authz_service
@@ -113,6 +114,7 @@ async fn require_permission(
                 id: None,
             },
             context: None,
+            request_id,
         })
         .await
         .map_err(map_authz_error)
@@ -162,7 +164,7 @@ pub async fn list_roles(
     State(state): State<AppState>,
     AdminUser(user): AdminUser,
 ) -> Result<Json<Vec<RoleResponse>>, ApiError> {
-    require_permission(&state, &user, "authz:permission_read").await?;
+    require_permission(&state, &user, "authz:permission_read", None).await?;
     let rows = state
         .authz_service
         .list_roles()
@@ -193,7 +195,7 @@ pub async fn list_permissions(
     State(state): State<AppState>,
     AdminUser(user): AdminUser,
 ) -> Result<Json<Vec<PermissionResponse>>, ApiError> {
-    require_permission(&state, &user, "authz:permission_read").await?;
+    require_permission(&state, &user, "authz:permission_read", None).await?;
     let rows = state
         .authz_service
         .list_permissions()
@@ -226,7 +228,7 @@ pub async fn get_user_roles(
     AdminUser(user): AdminUser,
     Path(user_id): Path<Uuid>,
 ) -> Result<Json<UserRolesResponse>, ApiError> {
-    require_permission(&state, &user, "authz:permission_read").await?;
+    require_permission(&state, &user, "authz:permission_read", None).await?;
     let roles = state
         .authz_service
         .list_user_roles(user_id)
@@ -255,7 +257,7 @@ pub async fn assign_user_role(
     Path(user_id): Path<Uuid>,
     Json(req): Json<AssignRoleRequest>,
 ) -> Result<Json<UserRolesResponse>, ApiError> {
-    require_permission(&state, &user, "authz:role_assign").await?;
+    require_permission(&state, &user, "authz:role_assign", None).await?;
 
     let role_code = req
         .role_code
@@ -297,7 +299,7 @@ pub async fn revoke_user_role(
     AdminUser(user): AdminUser,
     Path((user_id, role_code)): Path<(Uuid, String)>,
 ) -> Result<Json<UserRolesResponse>, ApiError> {
-    require_permission(&state, &user, "authz:role_revoke").await?;
+    require_permission(&state, &user, "authz:role_revoke", None).await?;
 
     let role = role_code
         .parse::<RoleCode>()

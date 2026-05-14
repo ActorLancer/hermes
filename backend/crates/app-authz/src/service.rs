@@ -71,6 +71,8 @@ pub struct DefaultAuthorizationService {
     pub cache_user_permissions_ttl_seconds: u64,
     pub cache_resource_grants_ttl_seconds: u64,
     pub cache_policy_version_ttl_seconds: u64,
+    pub decision_cache_enabled: bool,
+    pub decision_cache_ttl_seconds: u64,
     pub audit_deny_enabled: bool,
     pub audit_admin_action_enabled: bool,
 }
@@ -151,13 +153,12 @@ impl DefaultAuthorizationService {
         }
 
         let version = self.repo.get_policy_version().await?;
-        if let Some(cache) = &self.cache {
-            if let Err(err) = cache
+        if let Some(cache) = &self.cache
+            && let Err(err) = cache
                 .set_policy_version(version, self.cache_policy_version_ttl_seconds)
                 .await
-            {
-                warn!(error = %err, "authz cache set policy version failed");
-            }
+        {
+            warn!(error = %err, "authz cache set policy version failed");
         }
         Ok(version)
     }
@@ -174,13 +175,12 @@ impl DefaultAuthorizationService {
         }
 
         let roles = self.repo.load_user_roles(user_id).await?;
-        if let Some(cache) = &self.cache {
-            if let Err(err) = cache
+        if let Some(cache) = &self.cache
+            && let Err(err) = cache
                 .set_user_roles(user_id, version, &roles, self.cache_user_roles_ttl_seconds)
                 .await
-            {
-                warn!(error = %err, user_id = %user_id, "authz cache set roles failed");
-            }
+        {
+            warn!(error = %err, user_id = %user_id, "authz cache set roles failed");
         }
         Ok(roles)
     }
@@ -201,8 +201,8 @@ impl DefaultAuthorizationService {
         }
 
         let permissions = self.repo.load_user_permissions(user_id).await?;
-        if let Some(cache) = &self.cache {
-            if let Err(err) = cache
+        if let Some(cache) = &self.cache
+            && let Err(err) = cache
                 .set_user_permissions(
                     user_id,
                     version,
@@ -210,9 +210,8 @@ impl DefaultAuthorizationService {
                     self.cache_user_permissions_ttl_seconds,
                 )
                 .await
-            {
-                warn!(error = %err, user_id = %user_id, "authz cache set permissions failed");
-            }
+        {
+            warn!(error = %err, user_id = %user_id, "authz cache set permissions failed");
         }
         Ok(permissions)
     }
@@ -281,7 +280,7 @@ impl DefaultAuthorizationService {
             action: req.action.clone(),
             resource_kind: Some(req.resource.kind.as_str().to_string()),
             resource_id: req.resource.id,
-            request_id: None,
+            request_id: req.request_id.clone(),
             correlation_id: None,
             metadata: json!({}),
         };
@@ -302,6 +301,7 @@ impl AuthorizationService for DefaultAuthorizationService {
         let Some(actor) = req.actor.clone() else {
             return Err(AuthzError::Unauthorized);
         };
+
         if !actor.is_active {
             let decision = AuthzDecision::deny("actor_inactive", None);
             self.maybe_log(&actor, &req, &decision).await;
@@ -635,6 +635,13 @@ mod tests {
         async fn invalidate_user(&self, _user_id: Uuid) -> Result<(), AuthzError> {
             Ok(())
         }
+        async fn invalidate_resource_grants(
+            &self,
+            _kind: ResourceKind,
+            _id: Uuid,
+        ) -> Result<(), AuthzError> {
+            Ok(())
+        }
         async fn invalidate_all_policy(&self) -> Result<(), AuthzError> {
             Ok(())
         }
@@ -663,6 +670,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: true,
             audit_admin_action_enabled: true,
         }
@@ -696,6 +705,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -720,6 +730,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -758,6 +769,7 @@ mod tests {
                     sensitivity: ResourceSensitivity::RawData,
                     metadata: Value::Null,
                 }),
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -796,6 +808,7 @@ mod tests {
                     sensitivity: ResourceSensitivity::PrivateMetadata,
                     metadata: Value::Null,
                 }),
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -833,6 +846,7 @@ mod tests {
                     sensitivity: ResourceSensitivity::PrivateMetadata,
                     metadata: Value::Null,
                 }),
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -871,6 +885,7 @@ mod tests {
                     sensitivity: ResourceSensitivity::PrivateMetadata,
                     metadata: Value::Null,
                 }),
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -895,6 +910,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -1013,6 +1029,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: true,
             audit_admin_action_enabled: true,
         };
@@ -1033,6 +1051,7 @@ mod tests {
                     sensitivity: ResourceSensitivity::PublicMetadata,
                     metadata: Value::Null,
                 }),
+                request_id: None,
             })
             .await
             .expect("can should not error");
@@ -1061,6 +1080,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: true,
             audit_admin_action_enabled: true,
         };
@@ -1079,6 +1100,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect("can should succeed");
@@ -1099,6 +1121,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: false,
             audit_admin_action_enabled: false,
         };
@@ -1117,6 +1141,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect_err("require should error on missing permission");
@@ -1145,6 +1170,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: false,
             audit_admin_action_enabled: false,
         };
@@ -1158,6 +1185,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect_err("no actor should be an error");
@@ -1174,6 +1202,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: false,
             audit_admin_action_enabled: false,
         };
@@ -1192,6 +1222,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect_err("blank action should error");
@@ -1212,6 +1243,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: 300,
             cache_resource_grants_ttl_seconds: 120,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
             audit_deny_enabled: false,
             audit_admin_action_enabled: false,
         };
@@ -1230,6 +1263,7 @@ mod tests {
                     id: None,
                 },
                 context: None,
+                request_id: None,
             })
             .await
             .expect("can should succeed (deny decision, not error)");

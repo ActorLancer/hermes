@@ -62,15 +62,6 @@ impl RedisAuthzCache {
         )
     }
 
-    pub async fn invalidate_resource_grants(
-        &self,
-        kind: ResourceKind,
-        id: Uuid,
-    ) -> Result<(), AuthzError> {
-        self.scan_and_delete(&self.resource_grants_prefix(kind, id))
-            .await
-    }
-
     async fn scan_and_delete(&self, raw_pattern: &str) -> Result<(), AuthzError> {
         let pattern = self.redis.prefixed_key(raw_pattern);
         let mut conn = self
@@ -281,6 +272,15 @@ impl AuthzCache for RedisAuthzCache {
             warn!(error = %err, user_id = %user_id, "invalidate user permissions failed");
         }
         Ok(())
+    }
+
+    async fn invalidate_resource_grants(
+        &self,
+        kind: ResourceKind,
+        id: Uuid,
+    ) -> Result<(), AuthzError> {
+        self.scan_and_delete(&self.resource_grants_prefix(kind, id))
+            .await
     }
 
     async fn invalidate_all_policy(&self) -> Result<(), AuthzError> {

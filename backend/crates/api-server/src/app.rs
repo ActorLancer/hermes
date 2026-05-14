@@ -2,14 +2,14 @@ use std::net::SocketAddr;
 
 use anyhow::Context;
 use app_auth::Mailer;
-use app_authz::{DefaultAuthorizationService, StubAssetResourceResolver};
+use app_authz::DefaultAuthorizationService;
 use axum::serve;
 use infra_auth::{
     Argon2PasswordHasher, HmacRefreshTokenGenerator, HmacVerificationCodeGenerator, JwtTokenIssuer,
     JwtTokenIssuerConfig, NoopAccessTokenBlacklist, RedisAccessTokenBlacklist, RedisRateLimiter,
     SimpleRoleGuard,
 };
-use infra_authz_pg::PgAuthzRepository;
+use infra_authz_pg::{DatabaseResourceResolver, PgAuthzRepository};
 use infra_authz_redis::RedisAuthzCache;
 use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
 use infra_config::{AppConfig, CaptchaConfig};
@@ -198,11 +198,13 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let authz_service = DefaultAuthorizationService {
         repo: std::sync::Arc::new(authz_repo),
         cache: authz_cache,
-        resolver: std::sync::Arc::new(StubAssetResourceResolver),
+        resolver: std::sync::Arc::new(DatabaseResourceResolver::new(sqlx_pool.clone())),
         cache_user_roles_ttl_seconds: config.authz.cache_user_roles_ttl_seconds,
         cache_user_permissions_ttl_seconds: config.authz.cache_user_permissions_ttl_seconds,
         cache_resource_grants_ttl_seconds: config.authz.cache_resource_grants_ttl_seconds,
         cache_policy_version_ttl_seconds: 300,
+        decision_cache_enabled: config.authz.decision_cache_enabled,
+        decision_cache_ttl_seconds: config.authz.decision_cache_ttl_seconds,
         audit_deny_enabled: config.authz.audit_deny_enabled,
         audit_admin_action_enabled: config.authz.audit_admin_action_enabled,
     };

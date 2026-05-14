@@ -20,6 +20,7 @@ pub enum DeadLetterSource {
     HandlerPermanentFailure,
     HandlerPanic,
     InvalidPayload,
+    OutboxMaxAttempts,
     Manual,
 }
 

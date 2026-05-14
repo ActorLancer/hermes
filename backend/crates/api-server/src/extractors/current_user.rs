@@ -72,6 +72,8 @@ where
             session_id: claims.sid,
             jti: claims.jti,
             exp: claims.exp,
+            status: claims.status,
+            email_verified: claims.email_verified,
         }))
     }
 }

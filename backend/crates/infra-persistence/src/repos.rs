@@ -44,6 +44,7 @@ impl SqlxAuthRepositories {
                     .map_err(|_| AppAuthError::Internal)?,
             )?,
             status: row.try_get("status").map_err(|_| AppAuthError::Internal)?,
+            email_verified_at: row.try_get("email_verified_at").ok(),
         })
     }
 }
@@ -78,7 +79,7 @@ impl UserRepository for SqlxAuthRepositories {
                 email_verified_at, created_at, updated_at
             )
             VALUES ($1, $2, $3, $4, $5, 'active', $6, NOW(), NOW())
-            RETURNING id, username, email, email_normalized, display_name, role, status
+            RETURNING id, username, email, email_normalized, display_name, role, status, email_verified_at
             "#,
         )
         .bind(new_user.username)
@@ -106,7 +107,7 @@ impl UserRepository for SqlxAuthRepositories {
     async fn find_by_account(&self, account: &str) -> AppAuthResult<Option<UserAuthRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, username, email, email_normalized, display_name, role, status
+            SELECT id, username, email, email_normalized, display_name, role, status, email_verified_at
             FROM users
             WHERE username = $1 OR email_normalized = LOWER($1)
             LIMIT 1
@@ -123,7 +124,7 @@ impl UserRepository for SqlxAuthRepositories {
     async fn find_by_id(&self, user_id: Uuid) -> AppAuthResult<Option<UserAuthRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, username, email, email_normalized, display_name, role, status
+            SELECT id, username, email, email_normalized, display_name, role, status, email_verified_at
             FROM users
             WHERE id = $1
             LIMIT 1
@@ -582,7 +583,7 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
                 email_verified_at, created_at, updated_at
             )
             VALUES ($1, $2, $3, $4, $5, 'active', $6, NOW(), NOW())
-            RETURNING id, username, email, email_normalized, display_name, role, status
+            RETURNING id, username, email, email_normalized, display_name, role, status, email_verified_at
             "#,
         )
         .bind(input.new_user.username)

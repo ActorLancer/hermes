@@ -33,4 +33,5 @@ pub struct AuthzRequest {
     pub action: String,
     pub resource: ResourceRef,
     pub context: Option<ResourceContext>,
+    pub request_id: Option<String>,
 }

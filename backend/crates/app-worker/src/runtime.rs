@@ -279,7 +279,10 @@ async fn ensure_handler_run_started(
         ON CONFLICT (event_id, handler_name)
         DO UPDATE SET
             last_seen_at = now(),
-            attempts = event_handler_runs.attempts + 1,
+            attempts = CASE WHEN event_handler_runs.status IN ('processing', 'failed')
+                        THEN event_handler_runs.attempts + 1
+                        ELSE event_handler_runs.attempts
+                        END,
             updated_at = now()
         RETURNING status::text, attempts
         "#,

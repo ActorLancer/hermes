@@ -160,6 +160,8 @@ pub struct CurrentUser {
     pub session_id: Uuid,
     pub jti: Uuid,
     pub exp: i64,
+    pub status: String,
+    pub email_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +172,8 @@ pub struct AccessTokenClaims {
     pub sid: Uuid,
     pub jti: Uuid,
     pub exp: i64,
+    pub status: String,
+    pub email_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +195,7 @@ pub struct UserAuthRecord {
     pub display_name: String,
     pub role: UserRole,
     pub status: String,
+    pub email_verified_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

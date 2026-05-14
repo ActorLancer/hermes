@@ -29,6 +29,8 @@ struct Claims {
     aud: String,
     iat: i64,
     exp: i64,
+    status: String,
+    email_verified: bool,
 }
 
 impl JwtTokenIssuer {
@@ -46,6 +48,8 @@ impl TokenIssuer for JwtTokenIssuer {
         role: &str,
         session_id: Uuid,
         jti: Uuid,
+        status: &str,
+        email_verified: bool,
     ) -> AppAuthResult<(String, i64)> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let exp = now + self.config.access_token_ttl_seconds as i64;
@@ -59,6 +63,8 @@ impl TokenIssuer for JwtTokenIssuer {
             aud: self.config.audience.clone(),
             iat: now,
             exp,
+            status: status.to_string(),
+            email_verified,
         };
 
         let token = encode(
@@ -103,6 +109,8 @@ impl TokenIssuer for JwtTokenIssuer {
             sid: Uuid::parse_str(&data.claims.sid).map_err(|_| AppAuthError::InvalidCredentials)?,
             jti: Uuid::parse_str(&data.claims.jti).map_err(|_| AppAuthError::InvalidCredentials)?,
             exp: data.claims.exp,
+            status: data.claims.status,
+            email_verified: data.claims.email_verified,
         })
     }
 }
@@ -127,7 +135,7 @@ mod tests {
         let sid = Uuid::now_v7();
         let jti = Uuid::now_v7();
         let (token, _) = issuer
-            .issue_access_token(uid, "alice", "buyer", sid, jti)
+            .issue_access_token(uid, "alice", "buyer", sid, jti, "active", true)
             .await
             .expect("issue");
         let claims = issuer.verify_access_token(&token).await.expect("verify");

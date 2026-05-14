@@ -215,7 +215,9 @@ impl PgOutboxRepository {
         .bind(event.id)
         .bind(&event.subject)
         .bind(&event.event_type)
-        .bind(dead_letter_source_as_db(DeadLetterSource::Manual))
+        .bind(dead_letter_source_as_db(
+            DeadLetterSource::OutboxMaxAttempts,
+        ))
         .bind(&event.payload)
         .bind(&event.metadata)
         .bind(err)
@@ -579,6 +581,7 @@ fn dead_letter_source_as_db(source: DeadLetterSource) -> &'static str {
         DeadLetterSource::HandlerPanic => "handler_panic",
         DeadLetterSource::InvalidPayload => "invalid_payload",
         DeadLetterSource::Manual => "manual",
+        DeadLetterSource::OutboxMaxAttempts => "outbox_max_attempts",
     }
 }
 

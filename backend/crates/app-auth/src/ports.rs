@@ -124,6 +124,8 @@ pub trait TokenIssuer: Send + Sync {
         role: &str,
         session_id: Uuid,
         jti: Uuid,
+        status: &str,
+        email_verified: bool,
     ) -> AppAuthResult<(String, i64)>;
 
     async fn verify_access_token(&self, token: &str) -> AppAuthResult<AccessTokenClaims>;

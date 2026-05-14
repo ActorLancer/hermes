@@ -4,9 +4,9 @@ target
 Cargo.lock
 
 node_modules/
-.next
-/dist
-/build
+.next/
+dist/
+build/
 
 .env
 
@@ -19,3 +19,4 @@ skills-lock.json
 
 backend/logs/
 backend/openapi/
+tmp/

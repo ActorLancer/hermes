@@ -1,0 +1,146 @@
+use app_authz::ResourceResolver;
+use async_trait::async_trait;
+use domain_authz::{AuthzError, ResourceContext, ResourceKind, ResourceRef, ResourceSensitivity};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+pub struct DatabaseResourceResolver {
+    pool: PgPool,
+}
+
+impl DatabaseResourceResolver {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl ResourceResolver for DatabaseResourceResolver {
+    async fn resolve(&self, resource: &ResourceRef) -> Result<ResourceContext, AuthzError> {
+        let resource_id = resource.id.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+
+        match resource.kind {
+            ResourceKind::Asset => self.resolve_asset(resource_id).await,
+            ResourceKind::AssetFile => self.resolve_asset_file(resource_id).await,
+            ResourceKind::QualityProfile => self.resolve_quality_profile(resource_id).await,
+            ResourceKind::Admin
+            | ResourceKind::ReviewTask
+            | ResourceKind::Authz
+            | ResourceKind::Audit => self.resolve_generic(resource.kind, resource_id).await,
+        }
+    }
+}
+
+impl DatabaseResourceResolver {
+    async fn resolve_asset(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            "SELECT owner_user_id, status, visibility FROM data_assets WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+
+        let owner_user_id: Uuid = row.get("owner_user_id");
+        let status: String = row.get("status");
+        let visibility: String = row.get("visibility");
+
+        let sensitivity = match visibility.as_str() {
+            "public" => ResourceSensitivity::PublicMetadata,
+            _ => ResourceSensitivity::PrivateMetadata,
+        };
+
+        Ok(ResourceContext {
+            kind: ResourceKind::Asset,
+            id: Some(id),
+            owner_user_id: Some(owner_user_id),
+            status: Some(status),
+            sensitivity,
+            metadata: serde_json::json!({"visibility": visibility}),
+        })
+    }
+
+    async fn resolve_asset_file(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT daf.owner_user_id, daf.upload_status, da.visibility
+            FROM data_asset_files daf
+            JOIN data_assets da ON da.id = daf.asset_id
+            WHERE daf.id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+
+        let owner_user_id: Uuid = row.get("owner_user_id");
+        let upload_status: String = row.get("upload_status");
+        let visibility: String = row.get("visibility");
+
+        let sensitivity = if upload_status == "completed" {
+            ResourceSensitivity::RawData
+        } else {
+            ResourceSensitivity::PrivateMetadata
+        };
+
+        Ok(ResourceContext {
+            kind: ResourceKind::AssetFile,
+            id: Some(id),
+            owner_user_id: Some(owner_user_id),
+            status: Some(upload_status),
+            sensitivity,
+            metadata: serde_json::json!({"visibility": visibility}),
+        })
+    }
+
+    async fn resolve_quality_profile(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT da.owner_user_id, da.status, da.visibility
+            FROM data_quality_profiles dqp
+            JOIN data_assets da ON da.id = dqp.asset_id
+            WHERE dqp.id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+
+        let owner_user_id: Uuid = row.get("owner_user_id");
+        let status: String = row.get("status");
+        let visibility: String = row.get("visibility");
+
+        let sensitivity = match visibility.as_str() {
+            "public" => ResourceSensitivity::PublicMetadata,
+            _ => ResourceSensitivity::PrivateMetadata,
+        };
+
+        Ok(ResourceContext {
+            kind: ResourceKind::QualityProfile,
+            id: Some(id),
+            owner_user_id: Some(owner_user_id),
+            status: Some(status),
+            sensitivity,
+            metadata: serde_json::json!({"visibility": visibility}),
+        })
+    }
+
+    /// Fallback resolver for resource kinds that don't have dedicated tables yet.
+    /// Returns ResourceNotFoundOrHidden — the caller should pass explicit context
+    /// for these resource kinds until their DB tables are implemented.
+    async fn resolve_generic(
+        &self,
+        _kind: ResourceKind,
+        _id: Uuid,
+    ) -> Result<ResourceContext, AuthzError> {
+        Err(AuthzError::ResourceNotFoundOrHidden)
+    }
+}
