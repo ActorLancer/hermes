@@ -152,45 +152,63 @@ Run a single test (from `backend/`):
 ```bash
 cargo test -p app-auth service::tests::register_full_flow
 cargo test -p api-server router::tests::health_live_returns_200
-cargo test -p infra-outbox-pg         # Run all outbox repository tests
+cargo test -p infra-outbox-pg                 # Run all outbox repository tests
 ```
 
-### CLI Commands
-
-The CLI binary is `hermes-backend` (run via `cargo run -p cli -- <subcommand>` from `backend/`):
+The CLI binary is `hermes-backend` (run via `cargo run -- <subcommand>` from `backend/`):
 
 ```bash
-# API server
-cargo run -p cli -- serve                          # Start API server
-cargo run -p cli -- serve --with-workers           # Start API server with embedded async workers
+# ── API Server ──────────────────────────────────────────
+cargo run -- serve                          # Start API server
+cargo run -- serve --host 0.0.0.0           # Override bind host
+cargo run -- serve --port 9090              # Override bind port
+cargo run -- serve --with-workers           # Start API server with embedded async workers
+cargo run -- serve --help                   # Show all serve options
 
-# Database
-cargo run -p cli -- db migrate up                  # Run pending migrations
-cargo run -p cli -- db status                      # Show migration status
-cargo run -p cli -- db seed                        # Seed bootstrap admin
+# ── Database ────────────────────────────────────────────
+cargo run -- db migrate up                  # Apply pending migrations
+cargo run -- db migrate down                # Rollback last migration
+cargo run -- db migrate status              # Check migration status
+cargo run -- db migrate fresh               # Drop all tables + reapply all migrations
+cargo run -- db migrate refresh             # Rollback all + reapply all migrations
+cargo run -- db migrate reset               # Rollback all migrations
+cargo run -- db migrate -v up               # Run with verbose debug output
+cargo run -- db status                      # Shortcut for `db migrate status`
+# Bootstrap admin is seeded automatically during `db migrate up` via migration
+# m20260512_000003_seed_bootstrap_admin. Credentials come from config/env.
 
-# OpenAPI
-cargo run -p cli -- openapi export                 # Dump OpenAPI JSON to stdout
+# ── OpenAPI ─────────────────────────────────────────────
+cargo run -- openapi export                         # Dump OpenAPI JSON to openapi/ dir
+cargo run -- openapi export --format yaml           # Export as YAML
+cargo run -- openapi export --output-dir /tmp/api   # Custom output directory
 
-# NATS / JetStream
-cargo run -p cli -- nats init                      # Create streams and consumers
+# ── NATS / JetStream ────────────────────────────────────
+cargo run -- nats init                      # Idempotently create streams + consumers
+                                            # Requires NATS running (docker compose up -d)
 
-# Outbox operations
-cargo run -p cli -- outbox list --status pending   # List outbox events
-cargo run -p cli -- outbox show <event-id>         # Show event details
-cargo run -p cli -- outbox replay <event-id>       # Replay an outbox event
+# ── Outbox Operations ───────────────────────────────────
+cargo run -- outbox list --status pending   # List pending outbox events
+cargo run -- outbox list --status publish-failed  # List failed events
+cargo run -- outbox list --limit 50         # Limit results (default: 100)
+cargo run -- outbox show <event-uuid>       # Show full event details
+cargo run -- outbox replay <event-uuid>     # Re-publish an outbox event to NATS
 
-# Dead-letter queue
-cargo run -p cli -- dlq list --status open         # List DLQ entries
-cargo run -p cli -- dlq show <dlq-id>              # Show DLQ entry details
-cargo run -p cli -- dlq replay <dlq-id>            # Replay a DLQ event
-cargo run -p cli -- dlq ignore <dlq-id> --reason "..."  # Ignore a DLQ entry
+# ── Dead Letter Queue ───────────────────────────────────
+cargo run -- dlq list --status open         # List open DLQ entries
+cargo run -- dlq list --status replayed     # Filter by status
+cargo run -- dlq list --limit 50            # Limit results (default: 100)
+cargo run -- dlq show <dlq-uuid>            # Show DLQ entry details
+cargo run -- dlq replay <dlq-uuid>          # Replay a DLQ event (re‑publish to NATS)
+cargo run -- dlq replay <dlq-uuid> --subject hermes.dev.custom.v1  # Override subject
+cargo run -- dlq ignore <dlq-uuid> --reason "legacy payload format"  # Ignore a DLQ entry
 
-# Worker runtime (standalone)
-cargo run -p cli -- worker --role all              # Run all worker loops
-cargo run -p cli -- worker --role relay            # Run only the outbox relay
-cargo run -p cli -- worker --role consumer --consumer email-worker  # Run a specific consumer
-cargo run -p cli -- worker --role dlq              # Run only the DLQ watcher
+# ── Worker Runtime (standalone) ─────────────────────────
+cargo run -- worker --role all              # Run relay + consumer + DLQ watcher
+cargo run -- worker --role relay            # Run only outbox relay
+cargo run -- worker --role consumer         # Run only consumer (uses default consumer name)
+cargo run -- worker --role consumer --consumer email-worker  # Run specific consumer
+cargo run -- worker --role dlq              # Run only DLQ advisory watcher
+cargo run -- worker --help                  # Show all worker options
 ```
 
 ### Integration Test Scripts

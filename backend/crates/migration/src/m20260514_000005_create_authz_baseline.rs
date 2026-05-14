@@ -10,6 +10,18 @@ impl MigrationTrait for Migration {
 
         db.execute_unprepared(
             r#"
+<<<<<<< HEAD
+=======
+            DO $$ BEGIN CREATE TYPE authz_decision AS ENUM ('allow','deny','not_applicable');
+            EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+            DO $$ BEGIN CREATE TYPE resource_grant_status AS ENUM ('active','suspended','expired','revoked');
+            EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+            DO $$ BEGIN CREATE TYPE resource_principal_kind AS ENUM ('user','role');
+            EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
             CREATE TABLE IF NOT EXISTS roles (
                 code TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -20,6 +32,7 @@ impl MigrationTrait for Migration {
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
 
+<<<<<<< HEAD
             INSERT INTO roles (code, name, description, is_system, is_assignable)
             VALUES
                 ('buyer', 'Buyer', 'Marketplace buyer', true, true),
@@ -33,11 +46,16 @@ impl MigrationTrait for Migration {
 
             CREATE TABLE IF NOT EXISTS permissions (
                 code TEXT PRIMARY KEY,
+=======
+            CREATE TABLE IF NOT EXISTS permissions (
+                code TEXT NOT NULL,
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
                 resource_kind TEXT NOT NULL,
                 action TEXT NOT NULL,
                 description TEXT,
                 is_system BOOLEAN NOT NULL DEFAULT true,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+<<<<<<< HEAD
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 CONSTRAINT uq_permissions_resource_action UNIQUE (resource_kind, action)
             );
@@ -108,6 +126,20 @@ impl MigrationTrait for Migration {
             CREATE TABLE IF NOT EXISTS user_role_assignments (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+=======
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+
+            CREATE TABLE IF NOT EXISTS role_permissions (
+                role_code TEXT NOT NULL REFERENCES roles(code),
+                permission_code TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+
+            CREATE TABLE IF NOT EXISTS user_role_assignments (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id),
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
                 role_code TEXT NOT NULL REFERENCES roles(code),
                 assigned_by UUID,
                 assigned_reason TEXT,
@@ -119,6 +151,7 @@ impl MigrationTrait for Migration {
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
 
+<<<<<<< HEAD
             CREATE UNIQUE INDEX IF NOT EXISTS uq_user_active_role
               ON user_role_assignments (user_id)
               WHERE revoked_at IS NULL;
@@ -151,6 +184,8 @@ impl MigrationTrait for Migration {
             EXCEPTION WHEN duplicate_object THEN NULL;
             END $$;
 
+=======
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
             CREATE TABLE IF NOT EXISTS resource_grants (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 resource_kind TEXT NOT NULL,
@@ -160,7 +195,11 @@ impl MigrationTrait for Migration {
                 principal_role_code TEXT REFERENCES roles(code),
                 relation TEXT NOT NULL,
                 actions TEXT[] NOT NULL DEFAULT '{}',
+<<<<<<< HEAD
                 conditions JSONB NOT NULL DEFAULT '{}'::jsonb,
+=======
+                conditions JSONB NOT NULL DEFAULT '{}',
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
                 status resource_grant_status NOT NULL DEFAULT 'active',
                 source TEXT NOT NULL DEFAULT 'manual',
                 granted_by UUID,
@@ -170,6 +209,7 @@ impl MigrationTrait for Migration {
                 revoked_by UUID,
                 revoked_reason TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+<<<<<<< HEAD
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 CONSTRAINT ck_resource_grants_principal CHECK (
                     (principal_kind = 'user' AND principal_user_id IS NOT NULL AND principal_role_code IS NULL)
@@ -197,6 +237,11 @@ impl MigrationTrait for Migration {
             EXCEPTION WHEN duplicate_object THEN NULL;
             END $$;
 
+=======
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
             CREATE TABLE IF NOT EXISTS authz_decision_logs (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 decision authz_decision NOT NULL,
@@ -211,6 +256,7 @@ impl MigrationTrait for Migration {
                 correlation_id TEXT,
                 ip_address INET,
                 user_agent TEXT,
+<<<<<<< HEAD
                 metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
@@ -237,10 +283,27 @@ impl MigrationTrait for Migration {
         )
         .await
         .map(|_| ())
+=======
+                metadata JSONB NOT NULL DEFAULT '{}',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+
+            CREATE TABLE IF NOT EXISTS authz_policy_versions (
+                key TEXT NOT NULL,
+                version BIGINT NOT NULL DEFAULT 1,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            "#,
+        )
+        .await?;
+
+        Ok(())
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
+<<<<<<< HEAD
         db.execute_unprepared(
             r#"
             DROP TABLE IF EXISTS authz_policy_versions;
@@ -257,5 +320,25 @@ impl MigrationTrait for Migration {
         )
         .await
         .map(|_| ())
+=======
+
+        db.execute_unprepared(
+            r#"
+            DROP TABLE IF EXISTS authz_decision_logs CASCADE;
+            DROP TABLE IF EXISTS authz_policy_versions CASCADE;
+            DROP TABLE IF EXISTS resource_grants CASCADE;
+            DROP TABLE IF EXISTS user_role_assignments CASCADE;
+            DROP TABLE IF EXISTS role_permissions CASCADE;
+            DROP TABLE IF EXISTS permissions CASCADE;
+            DROP TABLE IF EXISTS roles CASCADE;
+            DROP TYPE IF EXISTS resource_principal_kind;
+            DROP TYPE IF EXISTS resource_grant_status;
+            DROP TYPE IF EXISTS authz_decision;
+            "#,
+        )
+        .await?;
+
+        Ok(())
+>>>>>>> b8d5956 (Fix cli issues and add cli helper doc.)
     }
 }
