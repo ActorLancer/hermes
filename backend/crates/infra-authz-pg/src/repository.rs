@@ -33,6 +33,7 @@ impl PgAuthzRepository {
 
     fn parse_resource_kind(value: &str) -> Result<ResourceKind, AuthzError> {
         match value {
+            "admin" => Ok(ResourceKind::Admin),
             "asset" => Ok(ResourceKind::Asset),
             "asset_file" => Ok(ResourceKind::AssetFile),
             "quality_profile" => Ok(ResourceKind::QualityProfile),
@@ -367,12 +368,12 @@ impl AuthzRepository for PgAuthzRepository {
         .await
         .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
 
-        let replacement_role = if role_code == RoleCode::Buyer {
-            // keep buyer if trying to revoke buyer in single-role mode.
-            "buyer"
-        } else {
-            "buyer"
-        };
+        // Single-role model: every active user must have a role. When a
+        // role is revoked, the user falls back to the buyer role. To fully
+        // disable a user, set users.status = 'disabled' instead of revoking
+        // all roles. This prevents users from ending up in an unauthenticated
+        // state while still having an active account.
+        let replacement_role = "buyer";
 
         sqlx::query("UPDATE users SET role = $2, updated_at = now() WHERE id = $1")
             .bind(user_id)

@@ -187,6 +187,8 @@ mod tests {
             cache_user_permissions_ttl_seconds: app_config.authz.cache_user_permissions_ttl_seconds,
             cache_resource_grants_ttl_seconds: app_config.authz.cache_resource_grants_ttl_seconds,
             cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: app_config.authz.decision_cache_enabled,
+            decision_cache_ttl_seconds: app_config.authz.decision_cache_ttl_seconds,
             audit_deny_enabled: app_config.authz.audit_deny_enabled,
             audit_admin_action_enabled: app_config.authz.audit_admin_action_enabled,
         };
@@ -315,7 +317,7 @@ mod tests {
         let (token, _) = state
             .auth_service
             .token_issuer
-            .issue_access_token(user_id, "someone", "buyer", session_id, jti)
+            .issue_access_token(user_id, "someone", "buyer", session_id, jti, "active", true)
             .await
             .expect("issue token");
         state
@@ -349,7 +351,15 @@ mod tests {
         let (token, _) = state
             .auth_service
             .token_issuer
-            .issue_access_token(user_id, "buyer_user", "buyer", session_id, jti)
+            .issue_access_token(
+                user_id,
+                "buyer_user",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
             .await
             .expect("issue token");
 
@@ -377,7 +387,15 @@ mod tests {
         let (token, _) = state
             .auth_service
             .token_issuer
-            .issue_access_token(user_id, "buyer_user", "buyer", session_id, jti)
+            .issue_access_token(
+                user_id,
+                "buyer_user",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
             .await
             .expect("issue token");
 
@@ -421,7 +439,15 @@ mod tests {
         let (token, _) = state
             .auth_service
             .token_issuer
-            .issue_access_token(admin_id, "admin_user", "admin", session_id, jti)
+            .issue_access_token(
+                admin_id,
+                "admin_user",
+                "admin",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
             .await
             .expect("issue token");
 
@@ -470,7 +496,15 @@ mod tests {
         let (token, _) = state
             .auth_service
             .token_issuer
-            .issue_access_token(user_id, "buyer_test", "buyer", session_id, jti)
+            .issue_access_token(
+                user_id,
+                "buyer_test",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
             .await
             .expect("issue token");
 
@@ -498,7 +532,15 @@ mod tests {
         let (token, _) = state
             .auth_service
             .token_issuer
-            .issue_access_token(user_id, "buyer_test", "buyer", session_id, jti)
+            .issue_access_token(
+                user_id,
+                "buyer_test",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
             .await
             .expect("issue token");
 

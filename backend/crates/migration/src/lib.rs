@@ -6,6 +6,8 @@ mod m20260512_000003_seed_bootstrap_admin;
 mod m20260513_000004_create_async_infra;
 mod m20260514_000005_create_authz_baseline;
 mod m20260514_000006_create_data_asset_lakehouse;
+mod m20260515_000007_add_outbox_max_attempts_enum;
+mod m20260515_000008_add_data_asset_indexes;
 
 pub struct Migrator;
 
@@ -19,6 +21,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260513_000004_create_async_infra::Migration),
             Box::new(m20260514_000005_create_authz_baseline::Migration),
             Box::new(m20260514_000006_create_data_asset_lakehouse::Migration),
+            Box::new(m20260515_000007_add_outbox_max_attempts_enum::Migration),
+            Box::new(m20260515_000008_add_data_asset_indexes::Migration),
         ]
     }
 }

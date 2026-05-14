@@ -5,22 +5,22 @@ use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_authz::ResourceKind;
 use domain_events::EventEnvelope;
-use infra_authz_redis::RedisAuthzCache;
 use tracing::warn;
 use uuid::Uuid;
 
 pub struct AuthzCacheInvalidationHandler {
-    cache: Arc<RedisAuthzCache>,
+    cache: Arc<dyn AuthzCache>,
 }
 
 impl AuthzCacheInvalidationHandler {
-    pub fn new(cache: Arc<RedisAuthzCache>) -> Self {
+    pub fn new(cache: Arc<dyn AuthzCache>) -> Self {
         Self { cache }
     }
 }
 
 fn parse_resource_kind(value: &str) -> Option<ResourceKind> {
     match value {
+        "admin" => Some(ResourceKind::Admin),
         "asset" => Some(ResourceKind::Asset),
         "asset_file" => Some(ResourceKind::AssetFile),
         "quality_profile" => Some(ResourceKind::QualityProfile),
@@ -63,27 +63,38 @@ impl EventHandler for AuthzCacheInvalidationHandler {
             .and_then(|v| Uuid::parse_str(v).ok());
         let policy_version = event.payload.get("policy_version").and_then(|v| v.as_i64());
 
-        if let Some(user_id) = target_user_id {
-            if let Err(err) = self.cache.invalidate_user(user_id).await {
-                warn!(error = %err, user_id = %user_id, "authz cache invalidate user failed");
-            }
+        let mut cache_failed = false;
+
+        if let Some(user_id) = target_user_id
+            && let Err(err) = self.cache.invalidate_user(user_id).await
+        {
+            warn!(error = %err, user_id = %user_id, "authz cache invalidate user failed");
+            cache_failed = true;
         }
 
-        if let (Some(kind), Some(id)) = (resource_kind, resource_id) {
-            if let Err(err) = self.cache.invalidate_resource_grants(kind, id).await {
-                warn!(
-                    error = %err,
-                    resource_kind = %kind.as_str(),
-                    resource_id = %id,
-                    "authz cache resource grants invalidation failed"
-                );
-            }
+        if let (Some(kind), Some(id)) = (resource_kind, resource_id)
+            && let Err(err) = self.cache.invalidate_resource_grants(kind, id).await
+        {
+            warn!(
+                error = %err,
+                resource_kind = %kind.as_str(),
+                resource_id = %id,
+                "authz cache resource grants invalidation failed"
+            );
+            cache_failed = true;
         }
 
-        if let Some(version) = policy_version {
-            if let Err(err) = self.cache.set_policy_version(version, 300).await {
-                warn!(error = %err, policy_version = version, "authz cache set policy version failed");
-            }
+        if let Some(version) = policy_version
+            && let Err(err) = self.cache.set_policy_version(version, 300).await
+        {
+            warn!(error = %err, policy_version = version, "authz cache set policy version failed");
+            cache_failed = true;
+        }
+
+        if cache_failed {
+            return Err(HandlerError::Transient(
+                "authz cache invalidation partially failed, retrying".to_string(),
+            ));
         }
 
         Ok(HandlerResult::Succeeded(

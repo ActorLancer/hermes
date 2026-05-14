@@ -536,6 +536,8 @@ impl AuthService {
                     &user.role.to_string(),
                     session_id,
                     jti,
+                    &user.status,
+                    user.email_verified_at.is_some(),
                 )
                 .await?;
 
@@ -638,6 +640,8 @@ impl AuthService {
                     &user.role.to_string(),
                     stored.session_id,
                     jti,
+                    &user.status,
+                    user.email_verified_at.is_some(),
                 )
                 .await?;
 
@@ -1234,6 +1238,7 @@ mod tests {
                 display_name: new_user.display_name,
                 role: new_user.role,
                 status: "active".to_string(),
+                email_verified_at: Some(new_user.email_verified_at),
             };
             guard.usernames.insert(new_user.username, id);
             guard.emails.insert(new_user.email_normalized, id);
@@ -1702,17 +1707,20 @@ mod tests {
             role: &str,
             session_id: Uuid,
             jti: Uuid,
+            status: &str,
+            email_verified: bool,
         ) -> AppAuthResult<(String, i64)> {
             let exp = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
+            let ev = if email_verified { "1" } else { "0" };
             Ok((
-                format!("{user_id}|{username}|{role}|{session_id}|{jti}|{exp}"),
+                format!("{user_id}|{username}|{role}|{status}|{ev}|{session_id}|{jti}|{exp}"),
                 exp,
             ))
         }
 
         async fn verify_access_token(&self, token: &str) -> AppAuthResult<AccessTokenClaims> {
             let parts: Vec<_> = token.split('|').collect();
-            if parts.len() != 6 {
+            if parts.len() != 8 {
                 return Err(AppAuthError::InvalidCredentials);
             }
             Ok(AccessTokenClaims {
@@ -1721,9 +1729,11 @@ mod tests {
                 role: parts[2]
                     .parse()
                     .map_err(|_| AppAuthError::InvalidCredentials)?,
-                sid: Uuid::parse_str(parts[3]).map_err(|_| AppAuthError::InvalidCredentials)?,
-                jti: Uuid::parse_str(parts[4]).map_err(|_| AppAuthError::InvalidCredentials)?,
-                exp: parts[5]
+                status: parts[3].to_string(),
+                email_verified: parts[4] == "1",
+                sid: Uuid::parse_str(parts[5]).map_err(|_| AppAuthError::InvalidCredentials)?,
+                jti: Uuid::parse_str(parts[6]).map_err(|_| AppAuthError::InvalidCredentials)?,
+                exp: parts[7]
                     .parse::<i64>()
                     .map_err(|_| AppAuthError::InvalidCredentials)?,
             })
@@ -1941,6 +1951,8 @@ mod tests {
             session_id: claims.sid,
             jti: claims.jti,
             exp: claims.exp,
+            status: claims.status,
+            email_verified: claims.email_verified,
         };
         service
             .logout(
@@ -2022,6 +2034,8 @@ mod tests {
             session_id: Uuid::now_v7(),
             jti: Uuid::now_v7(),
             exp: time::OffsetDateTime::now_utc().unix_timestamp() + 900,
+            status: "active".to_string(),
+            email_verified: true,
         };
         service
             .send_change_password_email_code(&current, ctx())
@@ -2051,6 +2065,8 @@ mod tests {
             session_id: Uuid::now_v7(),
             jti: Uuid::now_v7(),
             exp: time::OffsetDateTime::now_utc().unix_timestamp() + 600,
+            status: "active".to_string(),
+            email_verified: true,
         };
         let err = service.admin_auth_audit_logs(&buyer).await;
         assert!(matches!(err, Err(AppAuthError::PermissionDenied)));
@@ -2135,6 +2151,8 @@ mod tests {
             session_id: Uuid::now_v7(),
             jti: Uuid::now_v7(),
             exp: time::OffsetDateTime::now_utc().unix_timestamp() + 900,
+            status: "active".to_string(),
+            email_verified: true,
         };
 
         service

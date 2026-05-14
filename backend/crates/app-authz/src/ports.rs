@@ -158,6 +158,11 @@ pub trait AuthzCache: Send + Sync {
     async fn set_policy_version(&self, version: i64, ttl_seconds: u64) -> Result<(), AuthzError>;
 
     async fn invalidate_user(&self, user_id: Uuid) -> Result<(), AuthzError>;
+    async fn invalidate_resource_grants(
+        &self,
+        resource_kind: ResourceKind,
+        resource_id: Uuid,
+    ) -> Result<(), AuthzError>;
     async fn invalidate_all_policy(&self) -> Result<(), AuthzError>;
 }
 
