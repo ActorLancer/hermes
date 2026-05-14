@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: auth module complete, authorization framework and async event system in progress.
+Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: pure backend business loop — auth module is implemented, async messaging infrastructure (outbox + NATS JetStream + worker runtime) is scaffolded, rest is scaffolding.
 
 Core principle: business data stays off-chain; authorization rules, transaction state, quotas, settlement, and audit proofs go on-chain.
 
@@ -15,7 +15,7 @@ Core principle: business data stays off-chain; authorization rules, transaction 
 | Backend API | Rust, Axum, Tokio |
 | Database | PostgreSQL — SQLx for queries + SeaORM for migrations and transactional writes |
 | Cache / Rate limiting | Redis |
-| Async messaging | NATS JetStream via PostgreSQL Outbox pattern (implemented) |
+| Async messaging | NATS JetStream via PostgreSQL Outbox |
 | Object storage | MinIO / S3-compatible (not yet implemented) |
 | Blockchain | EVM, Solidity, Foundry, Anvil (not yet implemented) |
 | Frontend | Next.js, TypeScript, Tailwind, shadcn/ui (not yet implemented) |
@@ -26,8 +26,8 @@ Core principle: business data stays off-chain; authorization rules, transaction 
 hermes/
 ├── backend/                  # Rust workspace root
 │   ├── Cargo.toml            # Workspace manifest with all dependency versions
-│   ├── config/               # Layered TOML config files (00- through 77-)
-│   ├── crates/               # 24 crates (see below)
+│   ├── config/               # Layered TOML config files (00- through 76-)
+│   ├── crates/               # 20 crates (see below)
 │   ├── templates/mail/       # Handlebars email templates
 │   └── tests/scripts/        # Bash integration test scripts
 ├── contracts/                # Solidity (Foundry), scaffold only
@@ -38,30 +38,33 @@ hermes/
 └── scripts/                  # check-dev-stack.sh
 ```
 
-## Backend Crates
+## Rust Backend Crates
 
-### Domain layer (pure types, no infra deps)
+### Domain & Application Layer
+
+```
+api-server (HTTP: routes, middleware, OpenAPI, extractors, state assembly)
+  ├─> app-auth (auth use cases, 18 port traits in ports.rs, AuthService)
+  ├─> app-outbox (outbox event model + OutboxWriter trait)
+  └─> app-worker (relay, consumer, DLQ orchestration; HandlerRegistry)
+        ├─> domain-user (User, Username, EmailAddress, UserRole, UserStatus)
+        ├─> domain-events (EventEnvelope — canonical wire format)
+        └─> domain-kernel (TypedUuid, Timestamp, DomainError, pagination)
+              <── infra-* (concrete implementations, injected via Arc<dyn Trait>)
+```
+
+**All crates:**
 
 | Crate | Purpose |
 |-------|---------|
-| `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers |
+| `api-server` | Axum HTTP server: routes (`/api/v1/auth`, `/health`), OpenAPI docs via utoipa, Swagger UI, `CurrentUser` extractor, `AppState` assembly |
+| `app-auth` | **Central auth crate**. Defines ALL port traits (18 traits in `ports.rs`), `AuthService` struct, request/response models, error types. No infrastructure dependencies. |
+| `app-outbox` | Outbox event model: `OutboxEvent`, `NewOutboxEvent`, `OutboxEventStatus`, `OutboxWriter` trait (sqlx tx), `OutboxSeaOrmWriter` trait (SeaORM tx) |
+| `app-worker` | Worker orchestration: `run_relay_loop_once` (outbox→NATS), `run_consumer_loop_once` (NATS→handlers), `run_dlq_watcher_once` (advisory→DLQ). `EventHandler` trait, `HandlerRegistry` with NATS-style subject matching, `WorkerMetrics` (atomic counters for Prometheus) |
 | `domain-user` | `User`, `Username`, `EmailAddress`, `UserRole` (buyer/seller/admin), `UserStatus` |
-| `domain-events` | `EventEnvelope` — canonical CloudEvents-style event envelope (event_id, event_type, subject, actor, aggregate, payload, metadata, causation_id) for all NATS messages |
-| `domain-authz` | `AuthzRequest`/`AuthzDecision`, `PermissionCode` (resource:action), `RoleCode`, `Actor`, `ResourceRef`/`ResourceContext` (with sensitivity levels), `AuthzError` — pure authorization types |
-
-### Application layer (business logic + port traits)
-
-| Crate | Purpose |
-|-------|---------|
-| `app-auth` | Auth service: registration, two-step login, token refresh/rotation, logout, password flows, 18 port traits (UserRepository, PasswordHasher, TokenIssuer, Mailer, etc.), `AuthService` with `Arc<dyn Trait>` DI |
-| `app-authz` | Authorization service: `DefaultAuthorizationService` implementing RBAC checks, resource-ownership verification, resource grants, state-based guards, sensitivity restrictions, email-verification gates, decision audit logging. Defines `AuthzRepository`, `AuthzCache`, `ResourceResolver` ports |
-| `app-outbox` | Outbox port: `OutboxWriter`/`OutboxSeaOrmWriter` traits, `OutboxEvent` model, status lifecycle (Pending→Publishing→Published/PublishFailed/Discarded), dead-letter models |
-| `app-worker` | Worker framework: `EventHandler` trait with NATS subject matching (`*`/`>` wildcards), `HandlerRegistry`, relay/consumer/DLQ loop orchestration, handler-run tracking, stub handlers for email/audit/chain/quality/file events |
-
-### Infrastructure layer (concrete implementations)
-
-| Crate | Purpose |
-|-------|---------|
+| `domain-events` | `EventEnvelope` struct — canonical JSON wire format for all events. Fields: event_id, event_type, subject, payload, metadata, correlation_id, causation_id, etc. |
+| `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers, hash traits |
+| `infra-persistence` | SeaORM entities (5 tables) + single `SqlxAuthRepositories` struct implementing ALL auth port traits via SQLx |
 | `infra-auth` | `JwtTokenIssuer`, `Argon2PasswordHasher`, `HmacRefreshTokenGenerator`, `HmacVerificationCodeGenerator`, `RedisRateLimiter`, `RedisAccessTokenBlacklist`, `SimpleRoleGuard` |
 | `infra-authz-pg` | PostgreSQL `AuthzRepository` — role assignment/revocation (last-admin-guard, self-assign protection), resource grants, decision logging, policy version management, transactional outbox emission |
 | `infra-authz-redis` | Redis `AuthzCache` — version-keyed cache for user roles, permissions, resource grants, with `SCAN`+`DEL` pattern invalidation |
@@ -71,57 +74,41 @@ hermes/
 | `infra-outbox-pg` | PostgreSQL outbox: `SELECT FOR UPDATE SKIP LOCKED` claim semantics, publish/fail/discard lifecycle, dead-letter insertion, exponential backoff retry |
 | `infra-persistence` | SeaORM entities (5 auth tables) + single `SqlxAuthRepositories` implementing ALL auth port traits via SQLx |
 | `infra-db` | PostgreSQL connection pool (SQLx), health check, migration runner |
-| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops, cleanup |
-| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models, env var overrides, validation |
+| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops |
+| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models (Database, Redis, Auth, Mail, Captcha, Nats, OutboxRelay, Worker, DlqWatcher), env var overrides |
 | `infra-observability` | Tracing init, JSON stdout logging, request-id/trace-id, HTTP trace layer, panic hook |
+| `infra-nats` | NATS JetStream client: `NatsRuntime` (connect+publish), `JetStreamAdmin` (idempotent stream/consumer create-or-update, existence checks, consumer lag) |
+| `infra-outbox-pg` | PostgreSQL impl of outbox traits: `PgOutboxRepository` with claim-pending-batch (`FOR UPDATE SKIP LOCKED`), mark-published, dead-letter, DLQ replay. Exponential backoff schedule. |
+| `cli` | Binary `hermes-backend` with subcommands: `serve`, `db` (migrate/status), `openapi` (export), `nats` (init), `outbox` (list/show/replay), `dlq` (list/show/replay/ignore), `worker` (run with --role) |
+| `migration` | SeaORM migrations: extensions, auth tables (5), async infra tables (3: outbox_events, event_handler_runs, dead_letter_events), bootstrap admin seed |
+| `worker-main` | Worker binary + library. `run_embedded()` wires DB+NATS, creates streams/consumers, registers handlers, starts health server (`/healthz`, `/readyz`, `/metrics`), runs relay/consumer/DLQ loops. Usable standalone or embedded in api-server via `serve --with-workers` |
 
-### Binaries
+### Key architectural patterns
 
-| Crate | Purpose |
-|-------|---------|
-| `cli` | `serve` (start API server, optionally with embedded workers), `db migrate/status`, `nats init`, `outbox list/show/replay`, `dlq list/show/replay/ignore`, `worker --role`, `openapi export` |
-| `api-server` | Axum HTTP server: auth routes, authz routes, health, OpenAPI docs via utoipa, Swagger UI, `CurrentUser`/`AdminUser` extractors, CORS |
-| `worker-main` | Standalone worker binary: connects DB/Redis/NATS, initializes JetStream streams/consumers, registers handlers, runs relay + consumer + DLQ watcher loops concurrently, with health/metrics endpoints |
+**Hexagonal / ports-and-adapters** — Application crates (`app-auth`, `app-outbox`, `app-worker`) define traits. Infrastructure crates (`infra-*`) implement them. Wiring happens in `cli serve` and test setups via `Arc<dyn Trait>`.
 
-### Architecture diagram
+**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields. Each field is a trait from `app-auth::ports`. See `api-server/src/router.rs` tests for the wiring pattern.
 
-```
-api-server ──→ app-auth ──→ domain-user, domain-kernel
-    │                       (18 port traits injected as Arc<dyn Trait>)
-    │              ←── infra-auth, infra-captcha, infra-mail, infra-persistence
-    │
-    ├──→ app-authz ──→ domain-authz, domain-user
-    │     (AuthzRepository, AuthzCache, ResourceResolver ports)
-    │          ←── infra-authz-pg, infra-authz-redis
-    │
-    └──→ (state assembly in app.rs wires all infra-* impls together)
+**Async messaging (Outbox + NATS JetStream)** — Producers write events to `outbox_events` table in the same DB transaction as their business operation via `OutboxWriter::append_in_tx`. Three independent loops then process them:
 
-worker-main ──→ app-worker ──→ app-outbox, domain-events
-                    │               ←── infra-nats, infra-outbox-pg
-                    │
-                    └──→ app-authz ──→ domain-authz
-                         (AuthzCacheInvalidationHandler consumes authz events)
-                              ←── infra-authz-redis (cache invalidation)
-```
+1. **Outbox Relay** — polls `outbox_events` for pending rows, publishes to NATS JetStream (with `Nats-Msg-Id` for idempotency via dedup window), marks published or dead-letters after max attempts with exponential backoff.
 
-### Key patterns
+2. **Consumer Runtime** — pulls from JetStream durable consumers, deserializes `EventEnvelope`, dispatches to matching `EventHandler` impls via subject pattern matching (`*` and `>` wildcards). Handlers return `HandlerResult::Succeeded` / `Skipped` or `HandlerError::Transient` / `Permanent` / `InvalidPayload`. Transient errors trigger NATS redelivery; permanent errors trigger dead-lettering.
 
-**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields. Every port (PasswordHasher, TokenIssuer, Mailer, etc.) is injected as a trait object. Tests use mock implementations (in-memory hash maps); production wiring happens in `app.rs` and `worker-main`.
+3. **DLQ Watcher** — subscribes to `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.*.*` advisory subjects, stores the original event in `dead_letter_events`, republishes to a DLQ subject for later inspection/replay.
 
-**Outbox pattern** — Business mutations write events to `outbox_events` in the same DB transaction. A relay process claims rows with `SELECT FOR UPDATE SKIP LOCKED`, publishes to NATS JetStream with `Nats-Msg-Id` idempotency, then marks them published. Failed publishes retry with exponential backoff (10s→30m) then dead-letter.
+Stub handlers exist for: email-send, audit-append, chain-anchor, quality-profile, file-scan. They log success — real business logic is not yet implemented.
 
-**Event-driven workers** — NATS JetStream delivers events to typed handlers registered in `HandlerRegistry` with subject pattern matching (`hermes.{env}.authz.role.assigned.v1`). Handlers track execution in `event_handler_runs` for idempotency. Panics and transient errors cause Nak/retry; permanent failures go to `dead_letter_events`.
+**Config layering** — TOML files in `backend/config/` are loaded in numeric order, then overridden by env vars. `AppConfig` in `infra-config` owns typed sub-structs. Key config files:
+- `00-app.toml` — app name, env, server bind
+- `10-database.toml` — PostgreSQL connection
+- `20-redis.toml` — Redis connection
+- `30-nats.toml` — NATS connection URL
+- `31-async.toml` — outbox relay, worker, DLQ watcher settings
+- `70-auth.toml` — JWT secrets, token TTLs, rate limits
+- `75-mail.toml`, `76-captcha.toml` — mail & CAPTCHA settings
 
-**Authorization (RBAC + resource grants)** — Multi-layered policy decision:
-1. Role check (buyer/seller/admin → permissions via `role_permissions` join)
-2. Resource ownership verification (`*_own` actions)
-3. Resource grants (explicit grants scoped to user or role)
-4. State guards (e.g., published assets can't be updated)
-5. Sensitivity restrictions (admin can't access raw data)
-6. Pre-checks (inactive users blocked; unverified email blocks sensitive actions)
-7. All deny decisions and admin actions logged to `authz_decision_logs`
-
-**Version-keyed cache invalidation** — `authz_policy_versions` table is bumped on every mutation. Cache keys embed the version (`user_roles:{user_id}:v{version}`), so stale cache is never served. Mutations emit outbox events to `hermes.{env}.authz.>` which the `AuthzCacheInvalidationHandler` consumes to proactively invalidate Redis cache entries.
+**Single repository struct** — `infra_persistence::SqlxAuthRepositories` implements ALL auth port traits (~12 traits) on one struct backed by a single SQLx pool. Clone is cheap (pool clone).
 
 **Config layering** — TOML files in `backend/config/` loaded in numeric order, overridden by env vars (`APP__` prefix, `__` separator). `AppConfig` in `infra-config` owns typed sub-structs. Secret fields (`jwt_secret`, `hmac_secret`, SMTP `password`) use `secrecy::SecretString` — call `.expose_secret()` to access.
 
@@ -165,34 +152,67 @@ Run a single test (from `backend/`):
 ```bash
 cargo test -p app-auth service::tests::register_full_flow
 cargo test -p api-server router::tests::health_live_returns_200
+cargo test -p infra-outbox-pg         # Run all outbox repository tests
 ```
 
 ### CLI Commands
 
+The CLI binary is `hermes-backend` (run via `cargo run -p cli -- <subcommand>` from `backend/`):
+
 ```bash
-cargo run -p cli -- serve                          # Start API server (auto-migrate)
-cargo run -p cli -- serve --with-workers           # Start API + embedded workers
-cargo run -p cli -- db migrate                     # Run pending migrations
+# API server
+cargo run -p cli -- serve                          # Start API server
+cargo run -p cli -- serve --with-workers           # Start API server with embedded async workers
+
+# Database
+cargo run -p cli -- db migrate up                  # Run pending migrations
 cargo run -p cli -- db status                      # Show migration status
-cargo run -p cli -- nats init                      # Initialize JetStream streams/consumers
-cargo run -p cli -- worker --role all              # Start standalone worker
-cargo run -p cli -- outbox list                    # List outbox events
-cargo run -p cli -- dlq list                       # List dead letter events
-cargo run -p cli -- openapi export                 # Dump OpenAPI JSON to files
+cargo run -p cli -- db seed                        # Seed bootstrap admin
+
+# OpenAPI
+cargo run -p cli -- openapi export                 # Dump OpenAPI JSON to stdout
+
+# NATS / JetStream
+cargo run -p cli -- nats init                      # Create streams and consumers
+
+# Outbox operations
+cargo run -p cli -- outbox list --status pending   # List outbox events
+cargo run -p cli -- outbox show <event-id>         # Show event details
+cargo run -p cli -- outbox replay <event-id>       # Replay an outbox event
+
+# Dead-letter queue
+cargo run -p cli -- dlq list --status open         # List DLQ entries
+cargo run -p cli -- dlq show <dlq-id>              # Show DLQ entry details
+cargo run -p cli -- dlq replay <dlq-id>            # Replay a DLQ event
+cargo run -p cli -- dlq ignore <dlq-id> --reason "..."  # Ignore a DLQ entry
+
+# Worker runtime (standalone)
+cargo run -p cli -- worker --role all              # Run all worker loops
+cargo run -p cli -- worker --role relay            # Run only the outbox relay
+cargo run -p cli -- worker --role consumer --consumer email-worker  # Run a specific consumer
+cargo run -p cli -- worker --role dlq              # Run only the DLQ watcher
 ```
 
 ### Integration Test Scripts
 
-Bash scripts in `backend/tests/scripts/` exercise the full auth flow against a running server:
+Bash scripts in `backend/tests/scripts/` exercise flows against a running server:
 
-- `auth_full_test.sh` — full happy-path flow (CAPTCHA → register → login → refresh → logout)
+**Auth:**
+- `auth_full_test.sh` — happy-path (CAPTCHA → register → login → refresh → logout)
 - `auth_negative_smoke.sh` — error cases for each endpoint
 - `auth_negative_full_chain.sh` — interactive script using a real email inbox
+
+**Async infrastructure:**
+- `async_infra_full_chain.sh` — E2E: inserts outbox events, verifies relay → consumer → DLQ flow
+- `async_infra_extended_checks.sh` — verifies NATS stream/consumer state and event persistence
+- `async_infra_resilience_checks.sh` — simulates failures, verifies retries, DLQ capture, and replay
+
+**Config:**
 - `audit_app_config_consumption.sh` — checks that every config key is consumed at runtime
 
 ### Email Templates
 
-Handlebars templates in `backend/templates/mail/`. Naming convention: `{purpose}_{lang}.hbs` (e.g., `register_code.html.hbs`, `register_code.subject.hbs`). The `MemoryMailer` in tests stores rendered emails; production uses SMTP via `lettre` + `SmtpMailer`.
+Handlebars templates in `backend/templates/mail/`. Naming: `{purpose}_{lang}.hbs` (e.g., `register_zh.hbs`). `MemoryMailer` in tests stores rendered emails; production will use SMTP via `lettre`.
 
 ## Rust Edition & Tooling
 

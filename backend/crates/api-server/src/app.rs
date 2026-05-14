@@ -34,8 +34,19 @@ pub(crate) fn effective_captcha_config(config: &AppConfig) -> CaptchaConfig {
 }
 
 fn inject_bootstrap_admin_env(config: &AppConfig) {
-    // Migration seed reads bootstrap admin from environment; inject values loaded by AppConfig.
-    // SAFETY: called during startup before request-serving tasks are spawned.
+    // The migration crate reads bootstrap admin credentials from environment variables
+    // because SeaORM migrations don't support direct parameter injection. We bridge the
+    // gap by setting env vars from AppConfig during startup, before the migration runs.
+    //
+    // SAFETY: set_var is unsafe in Rust 2024 because concurrent access to environment
+    // variables can cause data races. This is safe because:
+    // 1. Called during startup, before any request-serving tasks are spawned.
+    // 2. No other code reads or writes these env vars after startup.
+    // 3. The values originate from trusted config (TOML files + env vars).
+    //
+    // NOTE: This still leaks the admin password into the process environment, visible
+    // via /proc/<PID>/environ. A future refactor should pass these values directly to
+    // the migration runner instead.
     unsafe {
         std::env::set_var(
             "APP__AUTH__BOOTSTRAP_ADMIN_USERNAME",

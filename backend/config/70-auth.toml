@@ -27,15 +27,15 @@ password_argon2_parallelism = 1 # 密码哈希并行度
 # 刷新令牌字节数
 refresh_token_bytes = 32 # 刷新令牌字节数
 # HMAC 密钥和 JWT 密钥
-hmac_secret = "${APP__AUTH__HMAC_SECRET}" # HMAC 密钥
-jwt_secret = "${APP__AUTH__JWT_SECRET}" # JWT 密钥
+hmac_secret = "LunaTrade2026_SecureKey_A1x9" # HMAC 密钥
+jwt_secret = "LunaTrade2026_SecureKey_A1x9" # JWT 密钥
 access_token_blacklist_enabled = true # 访问令牌黑名单启用
 
 # 引导管理员用户名、邮箱、显示名和密码
-bootstrap_admin_username = "${APP__AUTH__BOOTSTRAP_ADMIN_USERNAME}" # 引导管理员用户名
-bootstrap_admin_email = "${APP__AUTH__BOOTSTRAP_ADMIN_EMAIL}" # 引导管理员邮箱
-bootstrap_admin_display_name = "${APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME}" # 引导管理员显示名
-bootstrap_admin_password = "${APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD}" # 引导管理员密码
+bootstrap_admin_username = "luna" # 引导管理员用户名
+bootstrap_admin_email = "2756865549@qq.com" # 引导管理员邮箱
+bootstrap_admin_display_name = "luna Admin" # 引导管理员显示名
+bootstrap_admin_password = "56865549Rx" # 引导管理员密码
 
 # 登录速率限制
 [auth.rate_limit]

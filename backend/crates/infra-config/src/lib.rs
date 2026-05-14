@@ -159,31 +159,19 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("auth.refresh_token_bytes", 32)
             .map_err(ConfigError::Build)?
-            .set_default("auth.hmac_secret", "${APP__AUTH__HMAC_SECRET}")
+            .set_default("auth.hmac_secret", "LunaTrade2026_SecureKey_A1x9")
             .map_err(ConfigError::Build)?
-            .set_default("auth.jwt_secret", "${APP__AUTH__JWT_SECRET}")
+            .set_default("auth.jwt_secret", "LunaTrade2026_SecureKey_A1x9")
             .map_err(ConfigError::Build)?
             .set_default("auth.access_token_blacklist_enabled", true)
             .map_err(ConfigError::Build)?
-            .set_default(
-                "auth.bootstrap_admin_username",
-                "${APP__AUTH__BOOTSTRAP_ADMIN_USERNAME}",
-            )
+            .set_default("auth.bootstrap_admin_username", "luna")
             .map_err(ConfigError::Build)?
-            .set_default(
-                "auth.bootstrap_admin_email",
-                "${APP__AUTH__BOOTSTRAP_ADMIN_EMAIL}",
-            )
+            .set_default("auth.bootstrap_admin_email", "2756865549@qq.com")
             .map_err(ConfigError::Build)?
-            .set_default(
-                "auth.bootstrap_admin_display_name",
-                "${APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME}",
-            )
+            .set_default("auth.bootstrap_admin_display_name", "luna Admin")
             .map_err(ConfigError::Build)?
-            .set_default(
-                "auth.bootstrap_admin_password",
-                "${APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD}",
-            )
+            .set_default("auth.bootstrap_admin_password", "56865549Rx")
             .map_err(ConfigError::Build)?
             .set_default("auth.rate_limit.login_fail_max_attempts", 5)
             .map_err(ConfigError::Build)?
@@ -205,11 +193,11 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("mail.security", "smtps")
             .map_err(ConfigError::Build)?
-            .set_default("mail.username", "${APP__MAIL__USERNAME}")
+            .set_default("mail.username", "Hermes")
             .map_err(ConfigError::Build)?
-            .set_default("mail.password", "${APP__MAIL__PASSWORD}")
+            .set_default("mail.password", "hzcwiwsllwkvbcei")
             .map_err(ConfigError::Build)?
-            .set_default("mail.from_email", "${APP__MAIL__FROM_EMAIL}")
+            .set_default("mail.from_email", "656290187@qq.com")
             .map_err(ConfigError::Build)?
             .set_default("mail.from_name", "数据交易平台")
             .map_err(ConfigError::Build)?
@@ -339,12 +327,9 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("security.jwt_refresh_token_ttl_seconds", 2592000)
             .map_err(ConfigError::Build)?
-            .set_default("security.jwt_secret", "dev-only-change-me-please")
+            .set_default("security.jwt_secret", "LunaTrade2026_SecureKey_A1x9") // 以 70-auth.toml 中的 jwt_secret 为准
             .map_err(ConfigError::Build)?
-            .set_default(
-                "security.password_pepper",
-                "dev-only-password-pepper-change-me",
-            )
+            .set_default("security.password_pepper", "LunaTrade2026_SecureKey_A1x9")
             .map_err(ConfigError::Build)?
             .set_default("logging.app_name", "data-trading-platform")
             .map_err(ConfigError::Build)?
@@ -378,7 +363,20 @@ impl AppConfig {
     fn add_config_dir_sources(
         mut builder: ConfigBuilder<config::builder::DefaultState>,
     ) -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
-        let config_dir = env::var("APP_CONFIG_DIR").unwrap_or_else(|_| "config".to_string());
+        let config_dir = env::var("APP_CONFIG_DIR")
+            .or_else(|_| {
+                // Tests run from crate directories (e.g. backend/crates/api-server/),
+                // so the config/ dir is two levels up. Try CARGO_MANIFEST_DIR first.
+                // 从 crate 的编译时清单目录出发，向上两级进入 `config` 目录。如果该目录存在则返回其路径字符串，否则返回 `VarError::NotPresent`
+                let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let workspace_config = manifest.join("..").join("..").join("config");
+                if workspace_config.is_dir() {
+                    Ok(workspace_config.to_string_lossy().to_string())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            })
+            .unwrap_or_else(|_| "config".to_string());
         let path = Path::new(&config_dir);
         if !path.exists() {
             return Ok(builder);
@@ -407,6 +405,7 @@ impl AppConfig {
     fn apply_legacy_env_overrides(
         mut builder: ConfigBuilder<config::builder::DefaultState>,
     ) -> Result<ConfigBuilder<config::builder::DefaultState>, ConfigError> {
+        // 尝试从环境变量 `env_key` 读取值，如果设置则用 `set_override` 覆盖配置构建器中的 `config_key`
         fn override_if_set(
             mut builder: ConfigBuilder<config::builder::DefaultState>,
             env_key: &str,
@@ -774,9 +773,6 @@ impl AppConfig {
             "JWT_REFRESH_TOKEN_TTL_SECONDS",
             "security.jwt_refresh_token_ttl_seconds",
         )?;
-        builder = override_if_set(builder, "JWT_SECRET", "security.jwt_secret")?;
-        builder = override_if_set(builder, "PASSWORD_PEPPER", "security.password_pepper")?;
-
         builder = override_if_set(builder, "APP_NAME", "logging.app_name")?;
         builder = override_if_set(builder, "APP_VERSION", "logging.app_version")?;
         builder = override_if_set(builder, "APP_ENV", "logging.environment")?;
@@ -829,7 +825,7 @@ impl AppConfig {
             .try_deserialize()
             .map_err(ConfigError::Deserialize)?;
 
-        parsed.expand_env_templates();
+        parsed.expand_env_templates()?;
 
         // Keep logging metadata aligned with app metadata unless explicitly overridden.
         parsed.logging.app_name = parsed.app.app_name.clone();
@@ -841,8 +837,13 @@ impl AppConfig {
         Ok(parsed)
     }
 
-    fn expand_env_templates(&mut self) {
-        fn expand(value: &str) -> String {
+    fn expand_env_templates(&mut self) -> Result<(), ConfigError> {
+        // 遍历配置中的所有字段，将包含环境变量模板的字符串替换为实际环境变量的值
+        //
+        // 实现 shell 风格的 `${VAR}` 替换。
+        // 解析输入字符串，遇到 `${...}` 就替换为同名环境变量的值；如果没有闭合的 `}` 则原样保留；环境变量不存在则返回错误。
+        // 例如 `"${HOME}/data"` 会变成 `"/home/user/data"`。
+        fn expand(value: &str) -> Result<String, ConfigError> {
             let mut output = String::new();
             let mut rest = value;
             while let Some(start) = rest.find("${") {
@@ -850,13 +851,13 @@ impl AppConfig {
                 let after = &rest[start + 2..];
                 if let Some(end) = after.find('}') {
                     let key = &after[..end];
-                    if let Ok(v) = env::var(key) {
-                        output.push_str(&v);
-                    } else {
-                        output.push_str("${");
-                        output.push_str(key);
-                        output.push('}');
-                    }
+                    let v = env::var(key).map_err(|_| ConfigError::Validation {
+                        field: "env_template",
+                        reason: format!(
+                            "environment variable '{key}' referenced in config but not set"
+                        ),
+                    })?;
+                    output.push_str(&v);
                     rest = &after[end + 1..];
                 } else {
                     output.push_str(&rest[start..]);
@@ -864,23 +865,21 @@ impl AppConfig {
                 }
             }
             output.push_str(rest);
-            output
+            Ok(output)
         }
 
-        self.security.jwt_secret =
-            SecretString::from(expand(self.security.jwt_secret.expose_secret()));
-        self.security.password_pepper =
-            SecretString::from(expand(self.security.password_pepper.expose_secret()));
-        self.auth.hmac_secret = SecretString::from(expand(self.auth.hmac_secret.expose_secret()));
-        self.auth.jwt_secret = SecretString::from(expand(self.auth.jwt_secret.expose_secret()));
-        self.auth.bootstrap_admin_username = expand(&self.auth.bootstrap_admin_username);
-        self.auth.bootstrap_admin_email = expand(&self.auth.bootstrap_admin_email);
-        self.auth.bootstrap_admin_display_name = expand(&self.auth.bootstrap_admin_display_name);
+        self.auth.hmac_secret = SecretString::from(expand(self.auth.hmac_secret.expose_secret())?);
+        self.auth.jwt_secret = SecretString::from(expand(self.auth.jwt_secret.expose_secret())?);
+        self.auth.bootstrap_admin_username = expand(&self.auth.bootstrap_admin_username)?;
+        self.auth.bootstrap_admin_email = expand(&self.auth.bootstrap_admin_email)?;
+        self.auth.bootstrap_admin_display_name = expand(&self.auth.bootstrap_admin_display_name)?;
         self.auth.bootstrap_admin_password =
-            SecretString::from(expand(self.auth.bootstrap_admin_password.expose_secret()));
-        self.mail.username = expand(&self.mail.username);
-        self.mail.password = SecretString::from(expand(self.mail.password.expose_secret()));
-        self.mail.from_email = expand(&self.mail.from_email);
+            SecretString::from(expand(self.auth.bootstrap_admin_password.expose_secret())?);
+        self.mail.username = expand(&self.mail.username)?;
+        self.mail.password = SecretString::from(expand(self.mail.password.expose_secret())?);
+        self.mail.from_email = expand(&self.mail.from_email)?;
+
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -1098,15 +1097,6 @@ impl AppConfig {
             "security.jwt_refresh_token_ttl_seconds",
             self.security.jwt_refresh_token_ttl_seconds,
         )?;
-        require_non_empty(
-            "security.jwt_secret",
-            self.security.jwt_secret.expose_secret(),
-        )?;
-        require_non_empty(
-            "security.password_pepper",
-            self.security.password_pepper.expose_secret(),
-        )?;
-
         require_non_empty("logging.rust_log", &self.logging.rust_log)?;
         require_non_empty("logging.file.dir", &self.logging.file.dir)?;
         require_non_empty("logging.file.prefix", &self.logging.file.prefix)?;
@@ -1124,6 +1114,7 @@ mod tests {
 
     fn load_from_overrides(pairs: &[(&str, &str)]) -> Result<AppConfig, ConfigError> {
         let mut builder = AppConfig::base_builder()?;
+        builder = builder.add_source(File::from_str(TEST_SECRETS_TOML, FileFormat::Toml));
         for (key, value) in pairs {
             builder = builder
                 .set_override(*key, *value)
@@ -1171,10 +1162,25 @@ mod tests {
         }
     }
 
+    const TEST_SECRETS_TOML: &str = r#"
+[auth]
+hmac_secret = "test-hmac"
+jwt_secret = "test-jwt"
+bootstrap_admin_username = "test-admin"
+bootstrap_admin_email = "admin@test.internal"
+bootstrap_admin_display_name = "Test Admin"
+bootstrap_admin_password = "test-password"
+[mail]
+username = "test-mail-user"
+password = "test-mail-pass"
+from_email = "noreply@test.internal"
+"#;
+
     #[test]
     fn later_toml_sources_override_earlier_sources() {
         let base = AppConfig::base_builder().expect("base builder");
         let settings = base
+            .add_source(File::from_str(TEST_SECRETS_TOML, FileFormat::Toml))
             .add_source(File::from_str("http.port = 8080", FileFormat::Toml))
             .add_source(File::from_str("http.port = 18080", FileFormat::Toml))
             .build()
@@ -1188,6 +1194,7 @@ mod tests {
     fn parses_redis_cleanup_patterns_from_toml() {
         let base = AppConfig::base_builder().expect("base builder");
         let settings = base
+            .add_source(File::from_str(TEST_SECRETS_TOML, FileFormat::Toml))
             .add_source(File::from_str(
                 r#"
                 [redis]
