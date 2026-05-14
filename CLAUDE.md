@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: pure backend business loop — auth module is implemented, rest is scaffolding.
+Hermes is a data trading platform combining a centralized off-chain marketplace with on-chain authorization, settlement, and audit anchoring. **Currently in Phase 1**: pure backend business loop — auth module is implemented, async messaging infrastructure (outbox + NATS JetStream + worker runtime) is scaffolded, rest is scaffolding.
 
 Core principle: business data stays off-chain; authorization rules, transaction state, quotas, settlement, and audit proofs go on-chain.
 
@@ -15,7 +15,7 @@ Core principle: business data stays off-chain; authorization rules, transaction 
 | Backend API | Rust, Axum, Tokio |
 | Database | PostgreSQL — SQLx for all queries (SeaORM only used for migrations) |
 | Cache / Rate limiting | Redis |
-| Async messaging | NATS JetStream via PostgreSQL Outbox (not yet implemented) |
+| Async messaging | NATS JetStream via PostgreSQL Outbox |
 | Object storage | MinIO / S3-compatible (not yet implemented) |
 | Blockchain | EVM, Solidity, Foundry, Anvil (not yet implemented) |
 | Frontend | Next.js, TypeScript, Tailwind, shadcn/ui (not yet implemented) |
@@ -27,7 +27,7 @@ hermes/
 ├── backend/                  # Rust workspace root
 │   ├── Cargo.toml            # Workspace manifest with all dependency versions
 │   ├── config/               # Layered TOML config files (00- through 76-)
-│   ├── crates/               # 14 crates (see below)
+│   ├── crates/               # 20 crates (see below)
 │   ├── templates/mail/       # Handlebars email templates
 │   └── tests/scripts/        # Bash integration test scripts
 ├── contracts/                # Solidity (Foundry), scaffold only
@@ -38,40 +38,70 @@ hermes/
 └── scripts/                  # check-dev-stack.sh
 ```
 
-## Rust Backend Crates (what actually exists)
+## Rust Backend Crates
+
+### Domain & Application Layer
 
 ```
 api-server (HTTP: routes, middleware, OpenAPI, extractors, state assembly)
-  └─> app-auth (use case orchestration + trait definitions for all auth dependencies)
+  ├─> app-auth (auth use cases, 18 port traits in ports.rs, AuthService)
+  ├─> app-outbox (outbox event model + OutboxWriter trait)
+  └─> app-worker (relay, consumer, DLQ orchestration; HandlerRegistry)
         ├─> domain-user (User, Username, EmailAddress, UserRole, UserStatus)
-        └─> domain-kernel (TypedUuid, Timestamp, DomainError, pagination, validation)
+        ├─> domain-events (EventEnvelope — canonical wire format)
+        └─> domain-kernel (TypedUuid, Timestamp, DomainError, pagination)
               <── infra-* (concrete implementations, injected via Arc<dyn Trait>)
 ```
 
-**Actual crates and their roles:**
+**All crates:**
 
 | Crate | Purpose |
 |-------|---------|
 | `api-server` | Axum HTTP server: routes (`/api/v1/auth`, `/health`), OpenAPI docs via utoipa, Swagger UI, `CurrentUser` extractor, `AppState` assembly |
-| `app-auth` | **Central auth crate**. Defines ALL port traits (18 traits in `ports.rs`), `AuthService` struct with constructor injection, request/response models, error types. No infrastructure dependencies — only depends on `domain-user` and `domain-kernel`. |
+| `app-auth` | **Central auth crate**. Defines ALL port traits (18 traits in `ports.rs`), `AuthService` struct, request/response models, error types. No infrastructure dependencies. |
+| `app-outbox` | Outbox event model: `OutboxEvent`, `NewOutboxEvent`, `OutboxEventStatus`, `OutboxWriter` trait (sqlx tx), `OutboxSeaOrmWriter` trait (SeaORM tx) |
+| `app-worker` | Worker orchestration: `run_relay_loop_once` (outbox→NATS), `run_consumer_loop_once` (NATS→handlers), `run_dlq_watcher_once` (advisory→DLQ). `EventHandler` trait, `HandlerRegistry` with NATS-style subject matching, `WorkerMetrics` (atomic counters for Prometheus) |
 | `domain-user` | `User`, `Username`, `EmailAddress`, `UserRole` (buyer/seller/admin), `UserStatus` |
+| `domain-events` | `EventEnvelope` struct — canonical JSON wire format for all events. Fields: event_id, event_type, subject, payload, metadata, correlation_id, causation_id, etc. |
 | `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers, hash traits |
-| `infra-persistence` | SeaORM entities (5 tables) + single `SqlxAuthRepositories` struct implementing ALL auth port traits via SQLx. One struct implements ~12 traits. |
+| `infra-persistence` | SeaORM entities (5 tables) + single `SqlxAuthRepositories` struct implementing ALL auth port traits via SQLx |
 | `infra-auth` | `JwtTokenIssuer`, `Argon2PasswordHasher`, `HmacRefreshTokenGenerator`, `HmacVerificationCodeGenerator`, `RedisRateLimiter`, `RedisAccessTokenBlacklist`, `SimpleRoleGuard` |
 | `infra-captcha` | `RedisCaptchaService` (image CAPTCHA), `RedisLoginChallengeStore` (login challenge state) |
 | `infra-mail` | `MemoryMailer` (stores emails in Vec for tests), Handlebars template rendering |
 | `infra-db` | PostgreSQL connection pool (SQLx), health check, migration runner |
 | `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops |
-| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models, env var overrides |
+| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models (Database, Redis, Auth, Mail, Captcha, Nats, OutboxRelay, Worker, DlqWatcher), env var overrides |
 | `infra-observability` | Tracing init, JSON stdout logging, request-id/trace-id, HTTP trace layer, panic hook |
-| `cli` | `serve` (start API server with auto-migration), `db` (migrate/seed subcommands), `openapi` (dump OpenAPI JSON) |
-| `migration` | SeaORM migrations: extensions, auth tables, bootstrap admin seed |
+| `infra-nats` | NATS JetStream client: `NatsRuntime` (connect+publish), `JetStreamAdmin` (idempotent stream/consumer create-or-update, existence checks, consumer lag) |
+| `infra-outbox-pg` | PostgreSQL impl of outbox traits: `PgOutboxRepository` with claim-pending-batch (`FOR UPDATE SKIP LOCKED`), mark-published, dead-letter, DLQ replay. Exponential backoff schedule. |
+| `cli` | Binary `hermes-backend` with subcommands: `serve`, `db` (migrate/status), `openapi` (export), `nats` (init), `outbox` (list/show/replay), `dlq` (list/show/replay/ignore), `worker` (run with --role) |
+| `migration` | SeaORM migrations: extensions, auth tables (5), async infra tables (3: outbox_events, event_handler_runs, dead_letter_events), bootstrap admin seed |
+| `worker-main` | Worker binary + library. `run_embedded()` wires DB+NATS, creates streams/consumers, registers handlers, starts health server (`/healthz`, `/readyz`, `/metrics`), runs relay/consumer/DLQ loops. Usable standalone or embedded in api-server via `serve --with-workers` |
 
 ### Key architectural patterns
 
-**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields (not constructor injection). Each field is a trait defined in `app-auth::ports`. The `api-server` wires concrete `infra-*` implementations in tests and in `cli serve`. See `router.rs` tests for the wiring pattern.
+**Hexagonal / ports-and-adapters** — Application crates (`app-auth`, `app-outbox`, `app-worker`) define traits. Infrastructure crates (`infra-*`) implement them. Wiring happens in `cli serve` and test setups via `Arc<dyn Trait>`.
 
-**Config layering** — TOML files in `backend/config/` are loaded in numeric order, then overridden by env vars. `AppConfig` in `infra-config` owns typed sub-structs (Database, Redis, Auth, Mail, Captcha, etc.). Config files exist for services not yet implemented (NATS, storage, chain) — those keys are parsed but not consumed at runtime.
+**AuthService dependency injection** — `AuthService` is a struct with public `Arc<dyn Trait>` fields. Each field is a trait from `app-auth::ports`. See `api-server/src/router.rs` tests for the wiring pattern.
+
+**Async messaging (Outbox + NATS JetStream)** — Producers write events to `outbox_events` table in the same DB transaction as their business operation via `OutboxWriter::append_in_tx`. Three independent loops then process them:
+
+1. **Outbox Relay** — polls `outbox_events` for pending rows, publishes to NATS JetStream (with `Nats-Msg-Id` for idempotency via dedup window), marks published or dead-letters after max attempts with exponential backoff.
+
+2. **Consumer Runtime** — pulls from JetStream durable consumers, deserializes `EventEnvelope`, dispatches to matching `EventHandler` impls via subject pattern matching (`*` and `>` wildcards). Handlers return `HandlerResult::Succeeded` / `Skipped` or `HandlerError::Transient` / `Permanent` / `InvalidPayload`. Transient errors trigger NATS redelivery; permanent errors trigger dead-lettering.
+
+3. **DLQ Watcher** — subscribes to `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.*.*` advisory subjects, stores the original event in `dead_letter_events`, republishes to a DLQ subject for later inspection/replay.
+
+Stub handlers exist for: email-send, audit-append, chain-anchor, quality-profile, file-scan. They log success — real business logic is not yet implemented.
+
+**Config layering** — TOML files in `backend/config/` are loaded in numeric order, then overridden by env vars. `AppConfig` in `infra-config` owns typed sub-structs. Key config files:
+- `00-app.toml` — app name, env, server bind
+- `10-database.toml` — PostgreSQL connection
+- `20-redis.toml` — Redis connection
+- `30-nats.toml` — NATS connection URL
+- `31-async.toml` — outbox relay, worker, DLQ watcher settings
+- `70-auth.toml` — JWT secrets, token TTLs, rate limits
+- `75-mail.toml`, `76-captcha.toml` — mail & CAPTCHA settings
 
 **Single repository struct** — `infra_persistence::SqlxAuthRepositories` implements ALL auth port traits (~12 traits) on one struct backed by a single SQLx pool. Clone is cheap (pool clone).
 
@@ -114,27 +144,67 @@ make backend-run PKG=api-server       # cargo run -p api-server
 Run a single test (from `backend/` directory):
 ```bash
 cargo test -p api-server router::tests::health_live_returns_200
+cargo test -p infra-outbox-pg         # Run all outbox repository tests
 ```
 
-Run the CLI directly:
+### CLI Commands
+
+The CLI binary is `hermes-backend` (run via `cargo run -p cli -- <subcommand>` from `backend/`):
+
 ```bash
-cd backend && cargo run -p cli -- serve          # Start API server
-cd backend && cargo run -p cli -- db migrate     # Run pending migrations
-cd backend && cargo run -p cli -- db seed        # Seed bootstrap admin
-cd backend && cargo run -p cli -- openapi        # Dump OpenAPI JSON to stdout
+# API server
+cargo run -p cli -- serve                          # Start API server
+cargo run -p cli -- serve --with-workers           # Start API server with embedded async workers
+
+# Database
+cargo run -p cli -- db migrate up                  # Run pending migrations
+cargo run -p cli -- db status                      # Show migration status
+cargo run -p cli -- db seed                        # Seed bootstrap admin
+
+# OpenAPI
+cargo run -p cli -- openapi export                 # Dump OpenAPI JSON to stdout
+
+# NATS / JetStream
+cargo run -p cli -- nats init                      # Create streams and consumers
+
+# Outbox operations
+cargo run -p cli -- outbox list --status pending   # List outbox events
+cargo run -p cli -- outbox show <event-id>         # Show event details
+cargo run -p cli -- outbox replay <event-id>       # Replay an outbox event
+
+# Dead-letter queue
+cargo run -p cli -- dlq list --status open         # List DLQ entries
+cargo run -p cli -- dlq show <dlq-id>              # Show DLQ entry details
+cargo run -p cli -- dlq replay <dlq-id>            # Replay a DLQ event
+cargo run -p cli -- dlq ignore <dlq-id> --reason "..."  # Ignore a DLQ entry
+
+# Worker runtime (standalone)
+cargo run -p cli -- worker --role all              # Run all worker loops
+cargo run -p cli -- worker --role relay            # Run only the outbox relay
+cargo run -p cli -- worker --role consumer --consumer email-worker  # Run a specific consumer
+cargo run -p cli -- worker --role dlq              # Run only the DLQ watcher
 ```
 
 ### Integration Test Scripts
 
-Bash scripts in `backend/tests/scripts/` exercise the full auth flow against a running server:
-- `auth_test.sh` — full happy-path flow (CAPTCHA → register → login → refresh → logout)
+Bash scripts in `backend/tests/scripts/` exercise flows against a running server:
+
+**Auth:**
+- `auth_full_test.sh` — happy-path (CAPTCHA → register → login → refresh → logout)
 - `auth_negative_smoke.sh` — error cases for each endpoint
 - `auth_negative_full_chain.sh` — interactive script using a real email inbox
+
+**Async infrastructure:**
+- `async_infra_full_chain.sh` — E2E: inserts outbox events, verifies relay → consumer → DLQ flow
+- `async_infra_extended_checks.sh` — verifies NATS stream/consumer state and event persistence
+- `async_infra_resilience_checks.sh` — simulates failures, verifies retries, DLQ capture, and replay
+
+**Config:**
 - `audit_app_config_consumption.sh` — checks that every config key is consumed at runtime
 
 ### Email Templates
 
-Handlebars templates in `backend/templates/mail/`. Naming convention: `{purpose}_{lang}.hbs` (e.g., `register_zh.hbs`, `login_zh.hbs`). The `MemoryMailer` in tests stores rendered emails; production will use SMTP via `lettre`.
+Handlebars templates in `backend/templates/mail/`. Naming: `{purpose}_{lang}.hbs` (e.g., `register_zh.hbs`). `MemoryMailer` in tests stores rendered emails; production will use SMTP via `lettre`.
 
 ## Rust Edition & Tooling
 

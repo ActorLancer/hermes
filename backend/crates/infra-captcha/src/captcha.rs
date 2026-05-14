@@ -11,6 +11,7 @@ use infra_redis::RedisState;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -136,6 +137,9 @@ impl RedisCaptchaService {
 impl CaptchaVerifier for RedisCaptchaService {
     async fn create_captcha(&self) -> AppAuthResult<CaptchaResponse> {
         if !self.config.enabled {
+            warn!(
+                "CAPTCHA is disabled — all CAPTCHA challenges will be bypassed. This weakens security against automated attacks."
+            );
             return Ok(CaptchaResponse {
                 captcha_id: Uuid::now_v7(),
                 image_base64: "data:image/png;base64,".to_string(),
@@ -173,6 +177,7 @@ impl CaptchaVerifier for RedisCaptchaService {
 
     async fn verify_captcha(&self, captcha_id: Uuid, answer: &str) -> AppAuthResult<()> {
         if !self.config.enabled {
+            warn!("CAPTCHA verification bypassed (captcha.enabled=false)");
             return Ok(());
         }
         let key = Self::key(captcha_id);

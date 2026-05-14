@@ -65,22 +65,22 @@ fn map_db_err(err: DbErr) -> InfraDbError {
 fn map_runtime_err(runtime: RuntimeErr) -> InfraDbError {
     let raw = runtime.to_string();
 
-    if let RuntimeErr::SqlxError(sqlx::Error::Database(db_err)) = &runtime {
-        if let Some(pg_err) = db_err.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
-            let code = pg_err.code();
-            let constraint = pg_err.constraint().map(ToOwned::to_owned);
-            let column = pg_err.column().map(ToOwned::to_owned);
+    if let RuntimeErr::SqlxError(sqlx::Error::Database(db_err)) = &runtime
+        && let Some(pg_err) = db_err.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+    {
+        let code = pg_err.code();
+        let constraint = pg_err.constraint().map(ToOwned::to_owned);
+        let column = pg_err.column().map(ToOwned::to_owned);
 
-            return if code == "23505" {
-                InfraDbError::UniqueViolation { constraint }
-            } else if code == "23503" {
-                InfraDbError::ForeignKeyViolation { constraint }
-            } else if code == "23502" {
-                InfraDbError::NotNullViolation { column }
-            } else {
-                map_message_or_unknown(raw)
-            };
-        }
+        return if code == "23505" {
+            InfraDbError::UniqueViolation { constraint }
+        } else if code == "23503" {
+            InfraDbError::ForeignKeyViolation { constraint }
+        } else if code == "23502" {
+            InfraDbError::NotNullViolation { column }
+        } else {
+            map_message_or_unknown(raw)
+        };
     }
 
     map_message_or_unknown(raw)
