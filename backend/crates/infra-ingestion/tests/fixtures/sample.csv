@@ -1,0 +1,6 @@
+id,name,email,score,active
+1,Alice,alice@example.com,95.5,true
+2,Bob,bob@acme.com,87.0,false
+3,Carol,carol@test.org,92.3,true
+4,David,david@demo.io,78.1,true
+5,Eve,eve@mail.com,88.9,false

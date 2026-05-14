@@ -26,20 +26,32 @@ impl Default for CsvReader {
     }
 }
 
-fn columns_from_schema(schema: &arrow_schema::Schema) -> Vec<ColumnInfo> {
-    schema
-        .fields()
+fn build_schema_and_columns(headers: &[String]) -> (SchemaRef, Vec<ColumnInfo>) {
+    let fields: Vec<arrow_schema::Field> = headers
         .iter()
-        .map(|field| {
-            let canonical = super::super::traits::canonicalize_name(field.name());
-            ColumnInfo {
-                original_name: field.name().clone(),
-                canonical_name: canonical.clone(),
-                arrow_type: format!("{:?}", field.data_type()),
-                nullable: field.is_nullable(),
-            }
+        .map(|name| {
+            let canonical = super::super::traits::canonicalize_name(name);
+            arrow_schema::Field::new(&canonical, arrow_schema::DataType::Utf8, true)
         })
-        .collect()
+        .collect();
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+    let columns = super::super::traits::columns_from_schema(&schema);
+    (schema, columns)
+}
+
+impl CsvReader {
+    fn read_csv_headers(&self, input: &[u8]) -> Result<Vec<String>, String> {
+        let mut rdr = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .delimiter(self.delimiter)
+            .from_reader(input);
+        let first = rdr
+            .records()
+            .next()
+            .ok_or("empty csv")?
+            .map_err(|e| e.to_string())?;
+        Ok(first.iter().map(|s| s.to_string()).collect())
+    }
 }
 
 impl FormatReader for CsvReader {
@@ -52,39 +64,33 @@ impl FormatReader for CsvReader {
         input: &[u8],
         _filename: Option<&str>,
     ) -> Result<SchemaInference, String> {
-        let mut rdr = ReaderBuilder::new(Arc::new(arrow_schema::Schema::empty()))
-            .with_header(self.has_header)
-            .with_delimiter(self.delimiter)
-            .with_batch_size(self.batch_size)
-            .build(std::io::Cursor::new(input))
-            .map_err(|e| e.to_string())?;
+        let headers = self.read_csv_headers(input)?;
+        let (schema, columns) = build_schema_and_columns(&headers);
 
-        let schema = rdr.schema();
-        let columns = columns_from_schema(&schema);
-
-        // Approximate row count from first batch
-        let has_data = rdr.next().is_some();
-        let estimate = if has_data { self.batch_size } else { 0 };
+        if columns.is_empty() {
+            return Err("csv file has no columns".to_string());
+        }
 
         Ok(SchemaInference {
             schema,
-            row_count_estimate: estimate,
+            row_count_estimate: self.batch_size,
             detected_format: DetectedFormat::Csv,
             sample_columns: columns,
         })
     }
 
-    fn read_batches(&self, input: &[u8], _schema: SchemaRef) -> Result<RecordBatchStream, String> {
+    fn read_batches(&self, input: &[u8], schema: SchemaRef) -> Result<RecordBatchStream, String> {
         let data = input.to_vec();
         let has_header = self.has_header;
         let delimiter = self.delimiter;
         let batch_size = self.batch_size;
+        let sch = schema.clone();
         let stream = stream::unfold((data, false), move |(data, done)| {
             if done {
                 return futures::future::ready(None);
             }
             let result: Result<Option<RecordBatch>, String> = (|| {
-                let mut rdr = ReaderBuilder::new(Arc::new(arrow_schema::Schema::empty()))
+                let mut rdr = ReaderBuilder::new(sch.clone())
                     .with_header(has_header)
                     .with_delimiter(delimiter)
                     .with_batch_size(batch_size)

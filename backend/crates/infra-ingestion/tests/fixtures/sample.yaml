@@ -1,0 +1,12 @@
+- name: Taipei
+  country: Taiwan
+  population: 2600000
+  is_capital: true
+- name: Kaohsiung
+  country: Taiwan
+  population: 2770000
+  is_capital: false
+- name: Tokyo
+  country: Japan
+  population: 14000000
+  is_capital: true

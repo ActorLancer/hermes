@@ -1,0 +1,4 @@
+{"ts":"2025-01-01T00:00:00Z","user":"alice","action":"login","ip":"10.0.0.1"}
+{"ts":"2025-01-01T00:01:00Z","user":"bob","action":"search","ip":"10.0.0.2"}
+{"ts":"2025-01-01T00:02:00Z","user":"alice","action":"logout","ip":"10.0.0.1"}
+{"ts":"2025-01-01T00:03:00Z","user":"carol","action":"login","ip":"10.0.0.3"}

@@ -1,7 +1,7 @@
 mod ingest;
-mod readers;
-mod traits;
-mod writer;
+pub mod readers;
+pub mod traits;
+pub mod writer;
 
 pub use ingest::{
     CanonicalColumn, CanonicalTable, DetectedFormat, IngestionOutput, IngestionProfile,
@@ -10,6 +10,6 @@ pub use ingest::{
 pub use readers::{CsvReader, ExcelReader, JsonReader, NdjsonReader, ParquetReader, YamlReader};
 pub use traits::{
     ColumnInfo, FormatReader, InMemoryParquetWriter, ParquetWriteResult, RecordBatchStream,
-    SchemaInference, StandardizedWriter, TableContext, canonicalize_name,
+    SchemaInference, StandardizedWriter, TableContext, canonicalize_name, columns_from_schema,
 };
 pub use writer::InMemoryParquetWriter as ParquetWriter;

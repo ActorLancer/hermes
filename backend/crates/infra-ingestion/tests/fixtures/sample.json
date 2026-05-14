@@ -1,0 +1,7 @@
+[
+  {"product": "Widget A", "price": 19.99, "qty": 100, "in_stock": true},
+  {"product": "Widget B", "price": 29.50, "qty": 55, "in_stock": false},
+  {"product": "Gadget X", "price": 149.00, "qty": 12, "in_stock": true},
+  {"product": "Gadget Y", "price": 199.99, "qty": 8, "in_stock": true},
+  {"product": "Doohickey", "price": 5.75, "qty": 500, "in_stock": true}
+]

@@ -257,6 +257,24 @@ pub fn canonicalize_name(original: &str) -> String {
     name
 }
 
+/// Extract ColumnInfo from an Arrow schema by canonicalizing field names.
+/// Used by FormatReader implementations to produce consistent column metadata.
+pub fn columns_from_schema(schema: &arrow_schema::Schema) -> Vec<ColumnInfo> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let canonical = canonicalize_name(field.name());
+            ColumnInfo {
+                original_name: field.name().clone(),
+                canonical_name: canonical,
+                arrow_type: format!("{:?}", field.data_type()),
+                nullable: field.is_nullable(),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::canonicalize_name;
