@@ -135,6 +135,13 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         effective_captcha_config(&config),
         config.auth.hmac_secret.expose_secret().to_owned(),
     );
+    info!(
+        captcha_enabled = config.captcha.enabled,
+        captcha_length = config.captcha.length,
+        captcha_complexity = config.captcha.complexity,
+        captcha_ttl_seconds = config.captcha.ttl_seconds,
+        "captcha effective config loaded"
+    );
     let rate_limiter = RedisRateLimiter::new(redis.clone());
     let blacklist: std::sync::Arc<dyn app_auth::AccessTokenBlacklist> =
         if config.auth.access_token_blacklist_enabled {
