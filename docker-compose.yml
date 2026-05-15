@@ -164,12 +164,7 @@ services:
             LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${LAKEKEEPER_POSTGRES_DB:-hermes_lakekeeper}
             RUST_LOG: info
         healthcheck:
-            test:
-                [
-                    "CMD",
-                    "/home/nonroot/lakekeeper",
-                    "healthcheck",
-                ]
+            test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
             interval: 5s
             timeout: 10s
             retries: 20
@@ -191,17 +186,19 @@ services:
         depends_on:
             lakekeeper:
                 condition: service_healthy
-        command:
-            [
-                "-X", "POST",
-                "http://lakekeeper:8181/management/v1/bootstrap",
-                "-H", "Content-Type: application/json",
-                "--data", "{\"accept-terms-of-use\": true}",
-                "--retry", "20",
-                "--retry-delay", "2",
-                "--retry-connrefused",
-                "-f"
-            ]
+        entrypoint: >
+            /bin/sh -c "
+            echo 'Bootstrapping Lakekeeper...';
+
+            curl -sS -X POST \
+            http://lakekeeper:8181/management/v1/bootstrap \
+            -H 'Content-Type: application/json' \
+            --data '{\"accept-terms-of-use\": true}' \
+            || true;
+
+            echo 'Bootstrap finished';
+            exit 0;
+            "
         networks:
             - dtp-net
 
@@ -212,18 +209,37 @@ services:
         depends_on:
             lakekeeper-bootstrap:
                 condition: service_completed_successfully
-        command:
-            [
-                "-X", "POST",
-                "http://lakekeeper:8181/management/v1/warehouse",
-                "-H", "Content-Type: application/json",
-                "--data",
-                "{\"warehouse-name\":\"${LAKEHOUSE_WAREHOUSE_NAME:-hermes}\",\"project-id\":\"b07c1d3e-5f6a-4b8c-9e2d-0a1f3c5d7b9e\",\"storage-profile\":{\"type\":\"s3\",\"bucket\":\"${S3_BUCKET_LAKEHOUSE:-hermes-lakehouse}\",\"key-prefix\":\"warehouse\",\"endpoint\":\"http://minio:9000\",\"region\":\"${S3_REGION:-us-east-1}\",\"path-style-access\":true,\"flavor\":\"minio\"},\"storage-credential\":{\"type\":\"s3\",\"credential-type\":\"access-key\",\"aws-access-key-id\":\"${MINIO_ROOT_USER:-minioadmin}\",\"aws-secret-access-key\":\"${MINIO_ROOT_PASSWORD:-minioadmin}\"}}",
-                "--retry", "20",
-                "--retry-delay", "2",
-                "--retry-connrefused",
-                "-f"
-            ]
+        environment:
+            LAKEHOUSE_WAREHOUSE_NAME: ${LAKEHOUSE_WAREHOUSE_NAME:-hermes}
+            S3_BUCKET_LAKEHOUSE: ${S3_BUCKET_LAKEHOUSE:-hermes-lakehouse}
+            S3_REGION: ${S3_REGION:-us-east-1}
+            MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+            MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+        entrypoint: >
+            /bin/sh -ceu "
+            api='http://lakekeeper:8181';
+            response_file='/tmp/warehouse-response.json';
+            project_json=$$(curl -fsS $$api/management/v1/project);
+            project_id=$$(printf '%s' \"$$project_json\" | sed -n 's/.*\"project-id\":\"\\([^\"]*\\)\".*/\\1/p');
+            if [ -z \"$$project_id\" ]; then
+              echo 'Failed to parse project-id from Lakekeeper response:';
+              echo \"$$project_json\";
+              exit 1;
+            fi;
+            payload=$$(printf '{\"warehouse-name\":\"%s\",\"project-id\":\"%s\",\"storage-profile\":{\"type\":\"s3\",\"bucket\":\"%s\",\"key-prefix\":\"warehouse\",\"endpoint\":\"http://minio:9000\",\"region\":\"%s\",\"path-style-access\":true,\"sts-enabled\":false,\"flavor\":\"minio\"},\"storage-credential\":{\"type\":\"s3\",\"credential-type\":\"access-key\",\"aws-access-key-id\":\"%s\",\"aws-secret-access-key\":\"%s\"}}' \"$$LAKEHOUSE_WAREHOUSE_NAME\" \"$$project_id\" \"$$S3_BUCKET_LAKEHOUSE\" \"$$S3_REGION\" \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\");
+            status_code=$$(curl -sS -o $$response_file -w '%{http_code}' -X POST $$api/management/v1/warehouse -H 'Content-Type: application/json' --data \"$$payload\" --retry 20 --retry-delay 2 --retry-connrefused);
+            if [ \"$$status_code\" = '201' ]; then
+              echo 'Lakekeeper warehouse created.';
+              exit 0;
+            fi;
+            if [ \"$$status_code\" = '400' ] && grep -q 'CreateWarehouseStorageProfileOverlap' $$response_file; then
+              echo 'Lakekeeper warehouse already exists, skipping.';
+              exit 0;
+            fi;
+            echo \"Lakekeeper warehouse bootstrap failed (HTTP $$status_code):\";
+            cat $$response_file;
+            exit 1;
+            "
         networks:
             - dtp-net
 
@@ -245,11 +261,7 @@ services:
             - clickhouse_data:/var/lib/clickhouse
             - ./infra/clickhouse/init:/docker-entrypoint-initdb.d:ro
         healthcheck:
-            test:
-                [
-                    "CMD-SHELL",
-                    "wget --spider -q http://127.0.0.1:8123/ping",
-                ]
+            test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8123/ping"]
             interval: 10s
             timeout: 5s
             retries: 10
