@@ -79,8 +79,8 @@ fn to_actor(user: &app_auth::CurrentUser) -> Actor {
             domain_user::UserRole::Seller => RoleCode::Seller,
             domain_user::UserRole::Admin => RoleCode::Admin,
         }],
-        is_active: true,
-        is_email_verified: true,
+        is_active: user.status == "active",
+        is_email_verified: user.email_verified,
     }
 }
 
@@ -120,6 +120,7 @@ async fn require_permission(
         .map_err(map_authz_error)
 }
 
+// 获取当前用户权限
 #[utoipa::path(
     get,
     path = "/api/v1/me/permissions",
@@ -352,6 +353,7 @@ pub async fn seller_profile(
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
     Ok((
         axum::http::StatusCode::NOT_IMPLEMENTED,
+        // TODO: not yet implemented
         Json(serde_json::json!({
             "message": "seller profile is not yet available",
             "status": "not_implemented"

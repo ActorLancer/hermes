@@ -10,7 +10,7 @@ use serde_json::Value;
 pub struct ApiErrorResponse {
     pub code: String,
     pub message: String,
-    // TODO
+    // populated from request extensions once unified API error handling lands
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,

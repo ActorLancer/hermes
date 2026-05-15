@@ -9,6 +9,8 @@ host = "127.0.0.1"
 port = 8080
 api_base_url = "http://localhost:8080"
 frontend_base_url = "http://localhost:3000"
+openapi_auto_export = true
+openapi_output_dir = "openapi"
 
 [security]
 jwt_access_token_ttl_seconds = 900
