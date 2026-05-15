@@ -1,3 +1,44 @@
+// TODO: 后期将轮询优化为推送并并保留轮训超时作为保底
+//
+// 下面是技术实现参考方案：
+// 推送方案是用 Postgres `LISTEN/NOTIFY`：
+//  1. 插入时发 NOTIFY**（应用层或 PG 触发器）：
+//     -- 在插入 outbox_events 的同一个事务中
+//        SELECT pg_notify('outbox_channel', id::text);
+//     或者用触发器自动做：
+//       CREATE OR REPLACE FUNCTION notify_outbox() RETURNS TRIGGER AS $$
+//       BEGIN
+//         PERFORM pg_notify('outbox_channel', NEW.id::text);
+//         RETURN NEW;
+//       END;
+//       $$ LANGUAGE plpgsql;
+//
+//       CREATE TRIGGER trg_outbox_notify
+//       AFTER INSERT ON outbox_events
+//       FOR EACH ROW EXECUTE FUNCTION notify_outbox();
+//  2. Relay 侧 LISTEN + tokio 通道
+//       // 在 run_embedded 启动时，新建一个 tokio::sync::mpsc
+//       let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(32);
+//
+//       // 任务 1：LISTEN 循环
+//       tokio::spawn(async move {
+//           let mut listener = sqlx::PgListener::connect(&pool).await?;
+//           listener.listen("outbox_channel").await?;
+//           loop {
+//               listener.recv().await?;    // 阻塞直到有 NOTIFY
+//               tx.send(()).await.ok();
+//           }
+//       });
+//
+//       // 任务 2：主循环改为等 rx 信号 + 超时保底
+//       loop {
+//           tokio::select! {
+//               Some(_) = rx.recv() => { /* 有事件，立即 relay */ }
+//               _ = tokio::time::sleep(Duration::from_millis(1000)) => { /* 超时保底 */ }
+//           }
+//           run_relay_loop_once(&relay_repo, ...).await?;
+//       }
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::authz_handler::AuthzCacheInvalidationHandler;
