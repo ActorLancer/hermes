@@ -982,6 +982,10 @@ mod tests {
     async fn revoke_last_admin_is_blocked() {
         let repo = repo().await;
         let mut tx = repo.pool.begin().await.expect("begin tx");
+        sqlx::query("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .expect("lock users table");
         let last_admin_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO users (id, username, email, email_normalized, display_name, role, status, email_verified_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'admin','active',now(),now(),now())",
@@ -996,12 +1000,17 @@ mod tests {
         .expect("insert last admin");
 
         sqlx::query(
-            "UPDATE users SET status = 'disabled', updated_at = now() WHERE role = 'admin' AND id <> $1",
+            "UPDATE users SET status = 'disabled', updated_at = now() WHERE role = 'admin'",
         )
-        .bind(last_admin_id)
         .execute(&mut *tx)
         .await
-        .expect("disable other admins");
+        .expect("disable all existing admins");
+
+        sqlx::query("UPDATE users SET status = 'active', updated_at = now() WHERE id = $1")
+            .bind(last_admin_id)
+            .execute(&mut *tx)
+            .await
+            .expect("activate last admin");
 
         let err = PgAuthzRepository::ensure_not_last_admin(&mut tx, last_admin_id)
             .await

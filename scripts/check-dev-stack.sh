@@ -72,7 +72,7 @@ check_http_ok() {
   local label="$1"
   local url="$2"
   local code
-  code=$(curl -sS -o /dev/null -w '%{http_code}' "$url" || true)
+  code=$(curl --noproxy "*" -sS -o /dev/null -w '%{http_code}' "$url" || true)
   if [[ "$code" =~ ^2|3 ]]; then
     green "[OK] $label HTTP $code ($url)"
   else
@@ -83,7 +83,7 @@ check_http_ok() {
 
 check_anvil_chain_id() {
   local response
-  response=$(curl -sS -X POST "http://127.0.0.1:8545" \
+  response=$(curl --noproxy "*" -sS -X POST "http://127.0.0.1:8545" \
     -H 'Content-Type: application/json' \
     -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' || true)
 
