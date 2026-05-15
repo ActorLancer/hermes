@@ -733,15 +733,18 @@ impl EventHandler for DataAssetFileUploadedHandler {
             .bind(subject)
             .bind(asset_id)
             .bind(owner_user_id)
-            .bind(serde_json::json!({
-                "asset_id": asset_id,
-                "version_id": version_id,
-                "table_id": table_id,
-                "file_id": file_id,
-                "bucket": minio_bucket,
-                "object_key": minio_object_key,
-                "detected_format": detected_format,
-            }))
+            .bind(
+                serde_json::to_value(domain_assets::DataAssetProfileGeneratedV1 {
+                    asset_id,
+                    version_id,
+                    table_id,
+                    file_id,
+                    bucket: minio_bucket.clone(),
+                    object_key: minio_object_key.clone(),
+                    detected_format: detected_format.clone(),
+                })
+                .unwrap_or_default(),
+            )
             .execute(&mut *tx)
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
@@ -791,13 +794,16 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 .bind(failure_subject)
                 .bind(asset_id)
                 .bind(owner_user_id)
-                .bind(serde_json::json!({
-                    "asset_id": asset_id,
-                    "version_id": version_id,
-                    "file_id": file_id,
-                    "error_code": "INGESTION_FAILED",
-                    "error_message": err_string,
-                }))
+                .bind(
+                    serde_json::to_value(domain_assets::DataAssetIngestionFailedV1 {
+                        asset_id,
+                        version_id,
+                        file_id,
+                        error_code: "INGESTION_FAILED".to_string(),
+                        error_message: err_string,
+                    })
+                    .unwrap_or_default(),
+                )
                 .execute(&recovery_pool)
                 .await;
 

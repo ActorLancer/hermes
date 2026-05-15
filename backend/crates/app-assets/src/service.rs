@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -201,12 +200,16 @@ impl AssetService {
             .head_object(&file.minio_bucket, &file.minio_object_key)
             .await?;
 
-        let file_bytes = self
-            .storage
-            .get_object(&file.minio_bucket, &file.minio_object_key)
-            .await?;
-        let sha256 = sha256_of_bytes(&file_bytes);
-        let blake3 = blake3::hash(&file_bytes).to_hex().to_string();
+        let (sha256, blake3) =
+            if let (Some(sha256), Some(blake3)) = (req.sha256.as_deref(), req.blake3.as_deref()) {
+                (sha256.to_string(), blake3.to_string())
+            } else {
+                let (_, sha256, blake3) = self
+                    .storage
+                    .get_object_hashed(&file.minio_bucket, &file.minio_object_key)
+                    .await?;
+                (sha256, blake3)
+            };
 
         let updated = self
             .repo
@@ -216,7 +219,7 @@ impl AssetService {
                     file_id,
                     etag: req.etag.or(head.etag),
                     size_bytes: head.size_bytes,
-                    sha256: sha256.clone(),
+                    sha256,
                     blake3,
                     detected_mime: head.content_type,
                     detected_format: file.file_ext.clone(),
@@ -224,6 +227,11 @@ impl AssetService {
             )
             .await?
             .ok_or(AppAssetError::NotFound)?;
+
+        let _ = self
+            .publisher
+            .publish_file_upload_completed(asset_id, version_id, file_id)
+            .await;
 
         Ok(updated)
     }
@@ -482,12 +490,6 @@ fn sanitize_filename(input: &str) -> String {
     }
 }
 
-fn sha256_of_bytes(s: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(s);
-    hex::encode(hasher.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -501,10 +503,37 @@ mod tests {
     #[derive(Default)]
     struct RepoMock {
         quality_profile_call: Mutex<Option<(Uuid, Uuid, Uuid)>>,
+        create_asset_called: Mutex<Option<(Uuid, CreateAssetRequest)>>,
+        get_asset_by_owner_response: Mutex<Option<Option<AssetSummary>>>,
+        get_asset_by_slug_response: Mutex<Option<Option<PublicAssetSummary>>>,
+        approve_review_called: Mutex<Option<(Uuid, Uuid, Uuid)>>,
+        reject_review_called: Mutex<Option<(Uuid, Uuid, Uuid, String)>>,
+        list_public_assets_response: Mutex<Option<Vec<PublicAssetSummary>>>,
+        list_files_response: Mutex<Option<Vec<AssetFileSummary>>>,
+        list_tables_response: Mutex<Option<Vec<TableSummary>>>,
+        get_file_by_owner_response: Mutex<Option<Option<AssetFileSummary>>>,
+        complete_file_called: Mutex<Option<CompleteAssetFileInput>>,
     }
 
     fn now() -> OffsetDateTime {
         OffsetDateTime::now_utc()
+    }
+
+    fn mk_asset_summary(owner: Uuid, id: Uuid) -> AssetSummary {
+        AssetSummary {
+            id,
+            owner_user_id: owner,
+            title: "test asset".to_string(),
+            slug: "test-asset".to_string(),
+            description: Some("a test asset description".to_string()),
+            category: Some("finance".to_string()),
+            tags: vec!["test".to_string()],
+            visibility: "private".to_string(),
+            status: "profile_ready".to_string(),
+            current_version_id: None,
+            created_at: now(),
+            updated_at: now(),
+        }
     }
 
     fn mk_file(owner: Uuid, asset: Uuid, version: Uuid) -> AssetFileSummary {
@@ -536,40 +565,58 @@ mod tests {
 
     #[async_trait]
     impl AssetRepository for RepoMock {
-        async fn create_asset(&self, _input: NewAssetInput) -> AppAssetResult<AssetSummary> {
-            unreachable!()
+        async fn create_asset(&self, input: NewAssetInput) -> AppAssetResult<AssetSummary> {
+            let owner = input.owner_user_id;
+            let req = CreateAssetRequest {
+                title: input.title,
+                slug: input.slug,
+                description: input.description,
+                category: input.category,
+                tags: input.tags,
+            };
+            *self.create_asset_called.lock().expect("lock") = Some((owner, req));
+            Ok(mk_asset_summary(owner, Uuid::now_v7()))
         }
-        async fn list_assets_by_owner(
-            &self,
-            _owner_user_id: Uuid,
-        ) -> AppAssetResult<Vec<AssetSummary>> {
-            unreachable!()
+        async fn list_assets_by_owner(&self, _: Uuid) -> AppAssetResult<Vec<AssetSummary>> {
+            Ok(vec![])
         }
         async fn get_asset_by_owner(
             &self,
             owner_user_id: Uuid,
             asset_id: Uuid,
         ) -> AppAssetResult<Option<AssetSummary>> {
-            Ok(Some(AssetSummary {
-                id: asset_id,
-                owner_user_id,
-                title: "t".to_string(),
-                slug: "s".to_string(),
-                description: Some("d".to_string()),
-                category: Some("c".to_string()),
-                tags: vec!["tag".to_string()],
-                visibility: "private".to_string(),
-                status: "profile_ready".to_string(),
-                current_version_id: None,
-                created_at: now(),
-                updated_at: now(),
-            }))
+            let response = self
+                .get_asset_by_owner_response
+                .lock()
+                .expect("lock")
+                .take();
+            if let Some(r) = response {
+                return Ok(r);
+            }
+            Ok(Some(mk_asset_summary(owner_user_id, asset_id)))
         }
         async fn get_asset_by_slug_public(
             &self,
             _slug: &str,
         ) -> AppAssetResult<Option<PublicAssetSummary>> {
-            unreachable!()
+            Ok(self
+                .get_asset_by_slug_response
+                .lock()
+                .expect("lock")
+                .take()
+                .unwrap_or_else(|| {
+                    Some(PublicAssetSummary {
+                        id: Uuid::now_v7(),
+                        slug: "test-asset".to_string(),
+                        title: "test asset".to_string(),
+                        description: Some("desc".to_string()),
+                        category: Some("finance".to_string()),
+                        tags: vec!["test".to_string()],
+                        version_no: Some(1),
+                        approved_at: Some(now()),
+                        quality_overall_score: Some(0.95),
+                    })
+                }))
         }
         async fn update_asset(
             &self,
@@ -580,50 +627,117 @@ mod tests {
             _category: Option<String>,
             _tags: Option<Vec<String>>,
         ) -> AppAssetResult<Option<AssetSummary>> {
-            unreachable!()
+            Ok(Some(mk_asset_summary(Uuid::now_v7(), Uuid::now_v7())))
         }
         async fn create_version(
             &self,
             _input: NewAssetVersionInput,
         ) -> AppAssetResult<AssetVersionSummary> {
-            unreachable!()
+            Ok(AssetVersionSummary {
+                id: Uuid::now_v7(),
+                asset_id: Uuid::now_v7(),
+                version_no: 1,
+                version_label: Some("v1".to_string()),
+                status: "draft".to_string(),
+                schema_fingerprint: None,
+                content_fingerprint: None,
+                raw_total_bytes: 0,
+                parquet_total_bytes: 0,
+                row_count: None,
+                table_count: None,
+                created_by: Uuid::now_v7(),
+                created_at: now(),
+                updated_at: now(),
+            })
         }
         async fn list_versions(
             &self,
-            _owner_user_id: Uuid,
-            _asset_id: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<Vec<AssetVersionSummary>> {
-            unreachable!()
+            Ok(vec![])
         }
         async fn get_version(
             &self,
-            _owner_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<Option<AssetVersionSummary>> {
-            unreachable!()
+            Ok(Some(AssetVersionSummary {
+                id: Uuid::now_v7(),
+                asset_id: Uuid::now_v7(),
+                version_no: 1,
+                version_label: Some("v1".to_string()),
+                status: "draft".to_string(),
+                schema_fingerprint: None,
+                content_fingerprint: None,
+                raw_total_bytes: 0,
+                parquet_total_bytes: 0,
+                row_count: None,
+                table_count: None,
+                created_by: Uuid::now_v7(),
+                created_at: now(),
+                updated_at: now(),
+            }))
         }
         async fn create_file_for_upload(
             &self,
             _input: NewAssetFileInput,
         ) -> AppAssetResult<AssetFileSummary> {
-            unreachable!()
+            Ok(mk_file(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()))
         }
         async fn get_file_by_owner(
             &self,
-            _owner_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
+            owner_user_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
             _file_id: Uuid,
         ) -> AppAssetResult<Option<AssetFileSummary>> {
-            unreachable!()
+            let response = self.get_file_by_owner_response.lock().expect("lock").take();
+            if let Some(r) = response {
+                return Ok(r);
+            }
+            Ok(Some(mk_file(owner_user_id, asset_id, version_id)))
         }
         async fn complete_file(
             &self,
-            _owner_user_id: Uuid,
-            _input: CompleteAssetFileInput,
+            _: Uuid,
+            input: CompleteAssetFileInput,
         ) -> AppAssetResult<Option<AssetFileSummary>> {
-            unreachable!()
+            let sha256 = input.sha256.to_string();
+            let blake3 = input.blake3.to_string();
+            let etag = input.etag.clone();
+            let size = input.size_bytes;
+            let mime = input.detected_mime.clone();
+            self.complete_file_called
+                .lock()
+                .expect("lock")
+                .replace(input);
+            let id = Uuid::now_v7();
+            Ok(Some(AssetFileSummary {
+                id,
+                asset_id: Uuid::now_v7(),
+                version_id: Uuid::now_v7(),
+                owner_user_id: Uuid::now_v7(),
+                original_filename: "data.csv".to_string(),
+                safe_filename: "data.csv".to_string(),
+                file_ext: Some("csv".to_string()),
+                declared_mime: Some("text/csv".to_string()),
+                detected_mime: mime,
+                detected_format: Some("csv".to_string()),
+                file_role: "source".to_string(),
+                size_bytes: Some(size),
+                sha256: Some(sha256),
+                blake3: Some(blake3),
+                minio_bucket: "b".to_string(),
+                minio_object_key: "k".to_string(),
+                minio_etag: etag,
+                upload_status: "completed".to_string(),
+                ingestion_status: "not_started".to_string(),
+                created_at: now(),
+                uploaded_at: Some(now()),
+                completed_at: Some(now()),
+            }))
         }
         async fn list_files(
             &self,
@@ -631,39 +745,54 @@ mod tests {
             asset_id: Uuid,
             version_id: Uuid,
         ) -> AppAssetResult<Vec<AssetFileSummary>> {
+            let response = self.list_files_response.lock().expect("lock").take();
+            if let Some(r) = response {
+                return Ok(r);
+            }
             Ok(vec![mk_file(owner_user_id, asset_id, version_id)])
         }
         async fn list_ingestion_jobs(
             &self,
-            _owner_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<Vec<IngestionJobSummary>> {
-            unreachable!()
+            Ok(vec![])
         }
         async fn list_tables(
             &self,
-            _owner_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<Vec<TableSummary>> {
+            let response = self.list_tables_response.lock().expect("lock").take();
+            if let Some(r) = response {
+                return Ok(r);
+            }
             Ok(vec![TableSummary {
                 id: Uuid::now_v7(),
                 table_name: "table".to_string(),
                 display_name: Some("table".to_string()),
-                row_count: Some(1),
-                column_count: Some(1),
+                row_count: Some(100),
+                column_count: Some(5),
                 schema_json: serde_json::json!([]),
             }])
         }
         async fn get_table(
             &self,
-            _owner_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _table_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<Option<TableSummary>> {
-            unreachable!()
+            Ok(Some(TableSummary {
+                id: Uuid::now_v7(),
+                table_name: "table".to_string(),
+                display_name: Some("table".to_string()),
+                row_count: Some(100),
+                column_count: Some(5),
+                schema_json: serde_json::json!([]),
+            }))
         }
         async fn get_quality_profile(
             &self,
@@ -676,11 +805,11 @@ mod tests {
             Ok(Some(QualityProfileSummary {
                 id: Uuid::now_v7(),
                 table_id: Uuid::now_v7(),
-                row_count: Some(1),
-                column_count: Some(1),
+                row_count: Some(100),
+                column_count: Some(5),
                 file_count: Some(1),
-                parquet_size_bytes: Some(1),
-                raw_size_bytes: Some(1),
+                parquet_size_bytes: Some(1000),
+                raw_size_bytes: Some(2000),
                 completeness_score: Some(1.0),
                 uniqueness_score: Some(1.0),
                 validity_score: Some(1.0),
@@ -710,55 +839,123 @@ mod tests {
             })
         }
         async fn list_review_queue(&self) -> AppAssetResult<Vec<ReviewRecordSummary>> {
-            unreachable!()
+            Ok(vec![])
         }
         async fn get_review_record(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
-            unreachable!()
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id,
+                version_id,
+                reviewer_user_id: Uuid::now_v7(),
+                review_status: "submitted".to_string(),
+                review_comment: None,
+                rejection_reason: None,
+                submitted_at: Some(now()),
+                reviewed_at: None,
+                created_at: now(),
+            }))
         }
         async fn approve_review(
             &self,
-            _reviewer_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _comment: Option<String>,
+            reviewer_user_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
+            comment: Option<String>,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
-            unreachable!()
+            *self.approve_review_called.lock().expect("lock") =
+                Some((reviewer_user_id, asset_id, version_id));
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id,
+                version_id,
+                reviewer_user_id,
+                review_status: "approved".to_string(),
+                review_comment: comment,
+                rejection_reason: None,
+                submitted_at: Some(now()),
+                reviewed_at: Some(now()),
+                created_at: now(),
+            }))
         }
         async fn reject_review(
             &self,
-            _reviewer_user_id: Uuid,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _comment: Option<String>,
-            _rejection_reason: String,
+            reviewer_user_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
+            comment: Option<String>,
+            rejection_reason: String,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
-            unreachable!()
+            *self.reject_review_called.lock().expect("lock") = Some((
+                reviewer_user_id,
+                asset_id,
+                version_id,
+                rejection_reason.clone(),
+            ));
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id,
+                version_id,
+                reviewer_user_id,
+                review_status: "rejected".to_string(),
+                review_comment: comment,
+                rejection_reason: Some(rejection_reason),
+                submitted_at: Some(now()),
+                reviewed_at: Some(now()),
+                created_at: now(),
+            }))
         }
         async fn suspend_asset(
             &self,
-            _reviewer_user_id: Uuid,
-            _asset_id: Uuid,
+            _: Uuid,
+            asset_id: Uuid,
         ) -> AppAssetResult<Option<AssetSummary>> {
-            unreachable!()
+            Ok(Some(mk_asset_summary(Uuid::now_v7(), asset_id)))
         }
         async fn list_public_assets(&self) -> AppAssetResult<Vec<PublicAssetSummary>> {
-            unreachable!()
+            Ok(self
+                .list_public_assets_response
+                .lock()
+                .expect("lock")
+                .take()
+                .unwrap_or_default())
         }
         async fn get_public_quality_summary(
             &self,
             _slug: &str,
         ) -> AppAssetResult<Option<QualityProfileSummary>> {
-            unreachable!()
+            Ok(Some(QualityProfileSummary {
+                id: Uuid::now_v7(),
+                table_id: Uuid::now_v7(),
+                row_count: Some(100),
+                column_count: Some(5),
+                file_count: Some(1),
+                parquet_size_bytes: Some(1000),
+                raw_size_bytes: Some(2000),
+                completeness_score: Some(1.0),
+                uniqueness_score: Some(1.0),
+                validity_score: Some(1.0),
+                consistency_score: Some(1.0),
+                overall_score: Some(0.95),
+                profile_json: serde_json::json!({}),
+                generated_at: now(),
+            }))
         }
         async fn get_public_schema_summary(
             &self,
             _slug: &str,
         ) -> AppAssetResult<Option<Vec<TableSummary>>> {
-            unreachable!()
+            Ok(Some(vec![TableSummary {
+                id: Uuid::now_v7(),
+                table_name: "table".to_string(),
+                display_name: Some("table".to_string()),
+                row_count: Some(100),
+                column_count: Some(5),
+                schema_json: serde_json::json!([]),
+            }]))
         }
     }
 
@@ -772,17 +969,35 @@ mod tests {
             _content_type: Option<&str>,
             _expires_in_secs: u64,
         ) -> AppAssetResult<PresignedUpload> {
-            unreachable!()
+            Ok(PresignedUpload {
+                url: "https://minio.example.com/upload".to_string(),
+                expires_in: 900,
+                required_headers: serde_json::json!({}),
+            })
         }
         async fn head_object(
             &self,
             _bucket: &str,
             _key: &str,
         ) -> AppAssetResult<StorageObjectHead> {
-            unreachable!()
+            Ok(StorageObjectHead {
+                etag: Some("abc123".to_string()),
+                size_bytes: 100,
+                content_type: Some("text/csv".to_string()),
+            })
         }
         async fn get_object(&self, _bucket: &str, _key: &str) -> AppAssetResult<Vec<u8>> {
-            Ok(vec![])
+            Ok(b"col1,col2\n1,hello\n2,world\n".to_vec())
+        }
+        async fn get_object_hashed(
+            &self,
+            _bucket: &str,
+            _key: &str,
+        ) -> AppAssetResult<(Vec<u8>, String, String)> {
+            let data = b"col1,col2\n1,hello\n2,world\n".to_vec();
+            let sha256 = "a1b2c3d4e5f6".to_string();
+            let blake3 = "f6e5d4c3b2a1".to_string();
+            Ok((data, sha256, blake3))
         }
     }
 
@@ -797,99 +1012,632 @@ mod tests {
         }
         async fn publish_file_upload_completed(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _file_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<()> {
             Ok(())
         }
-        async fn publish_ingestion_started(
-            &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _file_id: Uuid,
-        ) -> AppAssetResult<()> {
+        async fn publish_ingestion_started(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
             Ok(())
         }
         async fn publish_ingestion_failed(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _file_id: Uuid,
-            _error_code: &str,
-            _error_message: &str,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: &str,
+            _: &str,
         ) -> AppAssetResult<()> {
             Ok(())
         }
         async fn publish_file_standardized(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _table_id: Uuid,
-            _schema_fingerprint: &str,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: &str,
         ) -> AppAssetResult<()> {
             Ok(())
         }
         async fn publish_iceberg_table_registered(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _table_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
         ) -> AppAssetResult<()> {
             Ok(())
         }
-        async fn publish_review_submitted(
+        async fn publish_review_submitted(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_review_approved(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_review_rejected(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct PublisherMockV2 {
+        file_upload_completed_called: Mutex<Option<(Uuid, Uuid, Uuid)>>,
+    }
+
+    #[async_trait]
+    impl AssetEventPublisher for PublisherMockV2 {
+        async fn publish_file_uploaded(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _owner_user_id: Uuid,
+            _input: FileUploadedEventInput,
         ) -> AppAssetResult<()> {
             Ok(())
         }
-        async fn publish_review_approved(
+        async fn publish_file_upload_completed(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _reviewer_user_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
+            file_id: Uuid,
         ) -> AppAssetResult<()> {
+            *self.file_upload_completed_called.lock().expect("lock") =
+                Some((asset_id, version_id, file_id));
             Ok(())
         }
-        async fn publish_review_rejected(
+        async fn publish_ingestion_started(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_ingestion_failed(
             &self,
-            _asset_id: Uuid,
-            _version_id: Uuid,
-            _reviewer_user_id: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: &str,
+            _: &str,
         ) -> AppAssetResult<()> {
             Ok(())
         }
+        async fn publish_file_standardized(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: &str,
+        ) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_iceberg_table_registered(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+        ) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_review_submitted(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_review_approved(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+        async fn publish_review_rejected(&self, _: Uuid, _: Uuid, _: Uuid) -> AppAssetResult<()> {
+            Ok(())
+        }
+    }
+
+    fn svc(repo: Arc<RepoMock>) -> AssetService {
+        AssetService {
+            repo: repo.clone(),
+            storage: Arc::new(StorageMock),
+            publisher: Arc::new(PublisherMock),
+            raw_bucket: "hermes-raw".to_string(),
+            staging_bucket: "hermes-staging".to_string(),
+        }
+    }
+
+    fn svc_v2(repo: Arc<RepoMock>) -> (AssetService, Arc<PublisherMockV2>) {
+        let publisher = Arc::new(PublisherMockV2::default());
+        let svc = AssetService {
+            repo: repo.clone(),
+            storage: Arc::new(StorageMock),
+            publisher: publisher.clone(),
+            raw_bucket: "hermes-raw".to_string(),
+            staging_bucket: "hermes-staging".to_string(),
+        };
+        (svc, publisher)
+    }
+
+    #[tokio::test]
+    async fn create_asset_rejects_empty_title() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .create_asset(
+                Uuid::now_v7(),
+                CreateAssetRequest {
+                    title: "  ".to_string(),
+                    slug: "test".to_string(),
+                    description: Some("desc".to_string()),
+                    category: Some("c".to_string()),
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect_err("empty title should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn create_asset_rejects_empty_slug() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .create_asset(
+                Uuid::now_v7(),
+                CreateAssetRequest {
+                    title: "T".to_string(),
+                    slug: "".to_string(),
+                    description: Some("desc".to_string()),
+                    category: Some("c".to_string()),
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect_err("empty slug should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn create_asset_delegates_to_repo_with_correct_params() {
+        let repo = Arc::new(RepoMock::default());
+        let svc = svc(repo.clone());
+        let owner = Uuid::now_v7();
+        let out = svc
+            .create_asset(
+                owner,
+                CreateAssetRequest {
+                    title: "My Dataset".to_string(),
+                    slug: "my-dataset".to_string(),
+                    description: Some("desc".to_string()),
+                    category: Some("finance".to_string()),
+                    tags: vec!["tag1".to_string()],
+                },
+            )
+            .await
+            .expect("create asset");
+        assert_eq!(out.owner_user_id, owner);
+        let call = repo
+            .create_asset_called
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("called");
+        assert_eq!(call.0, owner);
+        assert_eq!(call.1.title, "My Dataset");
+        assert_eq!(call.1.slug, "my-dataset");
+    }
+
+    #[tokio::test]
+    async fn get_asset_returns_not_found_for_none_response() {
+        let repo = Arc::new(RepoMock::default());
+        repo.get_asset_by_owner_response
+            .lock()
+            .expect("lock")
+            .replace(None);
+        let svc = svc(repo);
+        let err = svc
+            .get_asset(Uuid::now_v7(), Uuid::now_v7())
+            .await
+            .expect_err("none should be NotFound");
+        assert!(matches!(err, AppAssetError::NotFound));
     }
 
     #[tokio::test]
     async fn submit_review_queries_quality_with_owner_scope() {
         let repo = Arc::new(RepoMock::default());
-        let svc = AssetService {
-            repo: repo.clone(),
-            storage: Arc::new(StorageMock),
-            publisher: Arc::new(PublisherMock),
-            raw_bucket: "raw".to_string(),
-            staging_bucket: "staging".to_string(),
-        };
+        let svc = svc(repo.clone());
         let owner = Uuid::now_v7();
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
-
         let out = svc
             .submit_review(owner, asset, version)
             .await
             .expect("submit review");
-
         assert_eq!(out.asset_id, asset);
         assert_eq!(out.version_id, version);
+        assert_eq!(out.review_status, "submitted");
         let quality_call = repo
             .quality_profile_call
             .lock()
             .expect("lock")
             .expect("called");
         assert_eq!(quality_call, (owner, asset, version));
+    }
+
+    #[tokio::test]
+    async fn submit_review_rejects_when_no_source_files() {
+        let repo = Arc::new(RepoMock::default());
+        repo.list_files_response
+            .lock()
+            .expect("lock")
+            .replace(vec![]);
+        let svc = svc(repo);
+        let err = svc
+            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .await
+            .expect_err("no source files should fail");
+        assert!(matches!(err, AppAssetError::Unprocessable(_)));
+    }
+
+    #[tokio::test]
+    async fn approve_review_delegates_with_correct_params() {
+        let repo = Arc::new(RepoMock::default());
+        let svc = svc(repo.clone());
+        let reviewer = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let out = svc
+            .approve_review(reviewer, asset, version)
+            .await
+            .expect("approve review");
+        assert_eq!(out.review_status, "approved");
+        assert_eq!(out.reviewer_user_id, reviewer);
+        let call = repo
+            .approve_review_called
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("called");
+        assert_eq!(call, (reviewer, asset, version));
+    }
+
+    #[tokio::test]
+    async fn reject_review_requires_non_empty_reason() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .reject_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                RejectReviewRequest {
+                    review_comment: None,
+                    rejection_reason: "  ".to_string(),
+                },
+            )
+            .await
+            .expect_err("blank reason should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn reject_review_delegates_with_reason() {
+        let repo = Arc::new(RepoMock::default());
+        let svc = svc(repo.clone());
+        let reviewer = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let out = svc
+            .reject_review(
+                reviewer,
+                asset,
+                version,
+                RejectReviewRequest {
+                    review_comment: Some("needs work".to_string()),
+                    rejection_reason: "incomplete data".to_string(),
+                },
+            )
+            .await
+            .expect("reject review");
+        assert_eq!(out.review_status, "rejected");
+        assert_eq!(out.rejection_reason, Some("incomplete data".to_string()));
+        let call = repo
+            .reject_review_called
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("called");
+        assert_eq!(call.3, "incomplete data");
+    }
+
+    #[tokio::test]
+    async fn get_public_asset_returns_not_found_when_none() {
+        let repo = Arc::new(RepoMock::default());
+        repo.get_asset_by_slug_response
+            .lock()
+            .expect("lock")
+            .replace(None);
+        let svc = svc(repo);
+        let err = svc
+            .get_public_asset("no-such-slug")
+            .await
+            .expect_err("none should be NotFound");
+        assert!(matches!(err, AppAssetError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn get_public_asset_returns_summary() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let out = svc
+            .get_public_asset("test-asset")
+            .await
+            .expect("get public asset");
+        assert_eq!(out.slug, "test-asset");
+        assert_eq!(out.title, "test asset");
+        assert!(out.quality_overall_score.is_some());
+    }
+
+    #[tokio::test]
+    async fn list_public_assets_delegates_to_repo() {
+        let repo = Arc::new(RepoMock::default());
+        repo.list_public_assets_response
+            .lock()
+            .expect("lock")
+            .replace(vec![
+                PublicAssetSummary {
+                    id: Uuid::now_v7(),
+                    slug: "a".to_string(),
+                    title: "A".to_string(),
+                    description: Some("desc a".to_string()),
+                    category: Some("c".to_string()),
+                    tags: vec![],
+                    version_no: Some(1),
+                    approved_at: Some(now()),
+                    quality_overall_score: Some(0.8),
+                },
+                PublicAssetSummary {
+                    id: Uuid::now_v7(),
+                    slug: "b".to_string(),
+                    title: "B".to_string(),
+                    description: Some("desc b".to_string()),
+                    category: Some("c".to_string()),
+                    tags: vec![],
+                    version_no: Some(1),
+                    approved_at: Some(now()),
+                    quality_overall_score: Some(0.9),
+                },
+            ]);
+        let svc = svc(repo);
+        let out = svc.list_public_assets().await.expect("list public");
+        assert_eq!(out.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn create_upload_url_requires_filename() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .create_upload_url(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                CreateUploadUrlRequest {
+                    original_filename: "  ".to_string(),
+                    declared_mime: None,
+                    file_role: None,
+                },
+            )
+            .await
+            .expect_err("blank filename should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn sanitize_filename_preserves_safe_chars() {
+        let result = super::sanitize_filename("my_file-v2.csv");
+        assert_eq!(result, "my_file-v2.csv");
+    }
+
+    #[test]
+    fn sanitize_filename_replaces_unsafe_chars() {
+        let result = super::sanitize_filename("path/to../file name!.csv");
+        assert!(!result.contains('/'), "path separators replaced");
+        assert!(!result.contains(' '), "spaces replaced");
+        assert!(!result.contains('!'), "special chars replaced");
+        assert!(!result.starts_with('.'), "no accidental leading dot");
+    }
+
+    // ── complete_upload tests ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn complete_upload_with_client_provided_hashes_avoids_download() {
+        let repo = Arc::new(RepoMock::default());
+        let (svc, publisher) = svc_v2(repo.clone());
+        let owner = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let file_id = Uuid::now_v7();
+
+        let result = svc
+            .complete_upload(
+                owner,
+                asset,
+                version,
+                file_id,
+                CompleteUploadRequest {
+                    etag: Some("etag123".to_string()),
+                    sha256: Some("client-sha256".to_string()),
+                    blake3: Some("client-blake3".to_string()),
+                },
+            )
+            .await
+            .expect("complete upload with client hashes");
+
+        assert_eq!(result.sha256, Some("client-sha256".to_string()));
+        assert_eq!(result.blake3, Some("client-blake3".to_string()));
+
+        let call = repo
+            .complete_file_called
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("called");
+        assert_eq!(call.sha256, "client-sha256");
+        assert_eq!(call.blake3, "client-blake3");
+
+        let pub_call = publisher
+            .file_upload_completed_called
+            .lock()
+            .expect("lock")
+            .expect("called");
+        assert_eq!(pub_call, (asset, version, file_id));
+    }
+
+    #[tokio::test]
+    async fn complete_upload_without_client_hashes_uses_streaming_hash() {
+        let repo = Arc::new(RepoMock::default());
+        let (svc, _publisher) = svc_v2(repo.clone());
+        let owner = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let file_id = Uuid::now_v7();
+
+        let result = svc
+            .complete_upload(
+                owner,
+                asset,
+                version,
+                file_id,
+                CompleteUploadRequest {
+                    etag: None,
+                    sha256: None,
+                    blake3: None,
+                },
+            )
+            .await
+            .expect("complete upload without client hashes");
+
+        // Streaming hash returns test values from StorageMock
+        assert_eq!(result.sha256, Some("a1b2c3d4e5f6".to_string()));
+        assert_eq!(result.blake3, Some("f6e5d4c3b2a1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn complete_upload_returns_not_found_for_nonexistent_file() {
+        let repo = Arc::new(RepoMock::default());
+        repo.get_file_by_owner_response
+            .lock()
+            .expect("lock")
+            .replace(None);
+        let (svc, _publisher) = svc_v2(repo);
+        let err = svc
+            .complete_upload(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                CompleteUploadRequest {
+                    etag: None,
+                    sha256: None,
+                    blake3: None,
+                },
+            )
+            .await
+            .expect_err("nonexistent file should fail");
+        assert!(matches!(err, AppAssetError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn complete_upload_uses_etag_from_request_over_s3_head() {
+        let repo = Arc::new(RepoMock::default());
+        let (svc, _publisher) = svc_v2(repo.clone());
+        let owner = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let file_id = Uuid::now_v7();
+
+        svc.complete_upload(
+            owner,
+            asset,
+            version,
+            file_id,
+            CompleteUploadRequest {
+                etag: Some("client-etag-override".to_string()),
+                sha256: Some("sha".to_string()),
+                blake3: Some("b3".to_string()),
+            },
+        )
+        .await
+        .expect("complete upload");
+
+        let call = repo
+            .complete_file_called
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("called");
+        assert_eq!(call.etag, Some("client-etag-override".to_string()));
+    }
+
+    // ── Permission isolation tests ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn get_asset_returns_not_found_when_owner_mismatch() {
+        let repo = Arc::new(RepoMock::default());
+        repo.get_asset_by_owner_response
+            .lock()
+            .expect("lock")
+            .replace(None);
+        let svc = svc(repo);
+        let seller_a = Uuid::now_v7();
+        let err = svc
+            .get_asset(seller_a, Uuid::now_v7())
+            .await
+            .expect_err("asset owned by seller B should not be visible");
+        assert!(matches!(err, AppAssetError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn submit_review_blocks_when_list_tables_empty() {
+        let repo = Arc::new(RepoMock::default());
+        // Empty tables list should make submit_review fail
+        repo.list_tables_response
+            .lock()
+            .expect("lock")
+            .replace(vec![]);
+        let svc = svc(repo);
+        let err = svc
+            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .await
+            .expect_err("no tables should fail submit_review");
+        assert!(matches!(err, AppAssetError::Unprocessable(_)));
+    }
+
+    #[tokio::test]
+    async fn approve_review_delegates_with_comment() {
+        let repo = Arc::new(RepoMock::default());
+        let svc = svc(repo.clone());
+        let reviewer = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let out = svc
+            .approve_review(reviewer, asset, version)
+            .await
+            .expect("approve review");
+        assert_eq!(out.review_status, "approved");
+        assert_eq!(out.reviewer_user_id, reviewer);
+        let call = repo
+            .approve_review_called
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("called");
+        assert_eq!(call, (reviewer, asset, version));
+    }
+
+    #[tokio::test]
+    async fn get_quality_profile_delegates_to_repo_with_ownership() {
+        let repo = Arc::new(RepoMock::default());
+        let svc = svc(repo.clone());
+        let owner = Uuid::now_v7();
+        let asset = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        let out = svc
+            .get_quality_profile(owner, asset, version)
+            .await
+            .expect("get quality profile");
+        assert!(out.overall_score.is_some());
+        let call = repo
+            .quality_profile_call
+            .lock()
+            .expect("lock")
+            .expect("called");
+        assert_eq!(call.0, owner);
+        assert_eq!(call.1, asset);
+        assert_eq!(call.2, version);
     }
 }

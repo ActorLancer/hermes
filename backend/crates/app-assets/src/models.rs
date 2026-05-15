@@ -37,6 +37,8 @@ pub struct CreateUploadUrlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CompleteUploadRequest {
     pub etag: Option<String>,
+    pub sha256: Option<String>,
+    pub blake3: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

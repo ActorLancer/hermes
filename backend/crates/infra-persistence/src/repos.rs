@@ -1814,16 +1814,17 @@ impl AssetRepository for SqlxAuthRepositories {
         let file = row.as_ref().map(row_to_file_summary).transpose()?;
         if let Some(updated) = &file {
             let subject = format!("hermes.{}.file.uploaded.v1", self.nats_environment);
-            let payload = serde_json::json!({
-                "file_id": updated.id,
-                "asset_id": updated.asset_id,
-                "version_id": updated.version_id,
-                "owner_user_id": updated.owner_user_id,
-                "minio_bucket": updated.minio_bucket,
-                "minio_object_key": updated.minio_object_key,
-                "minio_etag": updated.minio_etag,
-                "sha256": updated.sha256,
-            });
+            let payload = serde_json::to_value(domain_assets::DataAssetFileUploadedV1 {
+                file_id: updated.id,
+                asset_id: updated.asset_id,
+                version_id: updated.version_id,
+                owner_user_id: updated.owner_user_id,
+                minio_bucket: updated.minio_bucket.clone(),
+                minio_object_key: updated.minio_object_key.clone(),
+                minio_etag: updated.minio_etag.clone(),
+                sha256: updated.sha256.clone(),
+            })
+            .unwrap_or_default();
             sqlx::query(
                 r#"
                 INSERT INTO outbox_events (
@@ -2040,11 +2041,12 @@ impl AssetRepository for SqlxAuthRepositories {
         .map_err(map_asset_error)?;
 
         let subject = format!("hermes.{}.asset.review.submitted.v1", self.nats_environment);
-        let payload = serde_json::json!({
-            "asset_id": asset_id,
-            "version_id": version_id,
-            "actor_user_id": owner_user_id,
-        });
+        let payload = serde_json::to_value(domain_assets::DataAssetReviewSubmittedV1 {
+            asset_id,
+            version_id,
+            owner_user_id,
+        })
+        .unwrap_or_default();
         sqlx::query(
             r#"
             INSERT INTO outbox_events (
@@ -2134,11 +2136,12 @@ impl AssetRepository for SqlxAuthRepositories {
                 .await
                 .map_err(map_asset_error)?;
             let subject = format!("hermes.{}.asset.review.approved.v1", self.nats_environment);
-            let payload = serde_json::json!({
-                "asset_id": asset_id,
-                "version_id": version_id,
-                "actor_user_id": reviewer_user_id,
-            });
+            let payload = serde_json::to_value(domain_assets::DataAssetReviewApprovedV1 {
+                asset_id,
+                version_id,
+                reviewer_user_id,
+            })
+            .unwrap_or_default();
             sqlx::query(
                 r#"
                 INSERT INTO outbox_events (
@@ -2205,11 +2208,12 @@ impl AssetRepository for SqlxAuthRepositories {
                 .await
                 .map_err(map_asset_error)?;
             let subject = format!("hermes.{}.asset.review.rejected.v1", self.nats_environment);
-            let payload = serde_json::json!({
-                "asset_id": asset_id,
-                "version_id": version_id,
-                "actor_user_id": reviewer_user_id,
-            });
+            let payload = serde_json::to_value(domain_assets::DataAssetReviewRejectedV1 {
+                asset_id,
+                version_id,
+                reviewer_user_id,
+            })
+            .unwrap_or_default();
             sqlx::query(
                 r#"
                 INSERT INTO outbox_events (

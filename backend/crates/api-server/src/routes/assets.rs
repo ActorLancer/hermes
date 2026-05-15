@@ -100,6 +100,8 @@ pub fn public_assets_router(state: AppState) -> Router<AppState> {
 #[derive(Debug, ToSchema, serde::Deserialize)]
 pub struct CompleteUploadRequestDto {
     pub etag: Option<String>,
+    pub sha256: Option<String>,
+    pub blake3: Option<String>,
 }
 
 fn map_asset_error(err: AppAssetError) -> ApiError {
@@ -354,7 +356,11 @@ pub async fn complete_upload(
             asset_id,
             version_id,
             file_id,
-            app_assets::CompleteUploadRequest { etag: req.etag },
+            app_assets::CompleteUploadRequest {
+                etag: req.etag,
+                sha256: req.sha256,
+                blake3: req.blake3,
+            },
         )
         .await
         .map_err(map_asset_error)?,

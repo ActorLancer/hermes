@@ -11,6 +11,7 @@ use aws_sdk_s3::{
 };
 use infra_config::AppConfig;
 use secrecy::ExposeSecret;
+use sha2::Digest;
 use tracing::warn;
 
 #[derive(Clone)]
@@ -103,6 +104,15 @@ impl ObjectStorage for S3ObjectStorage {
     }
 
     async fn get_object(&self, bucket: &str, key: &str) -> AppAssetResult<Vec<u8>> {
+        let (bytes, _, _) = self.get_object_hashed(bucket, key).await?;
+        Ok(bytes)
+    }
+
+    async fn get_object_hashed(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> AppAssetResult<(Vec<u8>, String, String)> {
         let resp = self
             .client
             .get_object()
@@ -115,12 +125,21 @@ impl ObjectStorage for S3ObjectStorage {
                 AppAssetError::ServiceUnavailable(err.to_string())
             })?;
 
-        let body = resp
-            .body
-            .collect()
-            .await
-            .map_err(|err| AppAssetError::ServiceUnavailable(err.to_string()))?;
-        Ok(body.into_bytes().to_vec())
+        let mut sha256 = sha2::Sha256::new();
+        let mut blake3 = blake3::Hasher::new();
+        let mut body = resp.body;
+        let mut all_bytes = Vec::new();
+
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|err| AppAssetError::ServiceUnavailable(err.to_string()))?;
+            sha256.update(&chunk);
+            blake3.update(&chunk);
+            all_bytes.extend_from_slice(&chunk);
+        }
+
+        let sha256_hex = format!("{:x}", sha256.finalize());
+        let blake3_hex = blake3.finalize().to_hex().to_string();
+        Ok((all_bytes, sha256_hex, blake3_hex))
     }
 }
 
