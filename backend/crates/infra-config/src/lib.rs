@@ -90,6 +90,10 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("http.frontend_base_url", "http://localhost:3000")
             .map_err(ConfigError::Build)?
+            .set_default("http.openapi_auto_export", true)
+            .map_err(ConfigError::Build)?
+            .set_default("http.openapi_output_dir", "openapi")
+            .map_err(ConfigError::Build)?
             .set_default(
                 "database.url",
                 "postgres://postgres:postgres@localhost:15432/data_trading",
@@ -427,6 +431,8 @@ impl AppConfig {
         builder = override_if_set(builder, "APP_PORT", "http.port")?;
         builder = override_if_set(builder, "API_BASE_URL", "http.api_base_url")?;
         builder = override_if_set(builder, "FRONTEND_BASE_URL", "http.frontend_base_url")?;
+        builder = override_if_set(builder, "OPENAPI_AUTO_EXPORT", "http.openapi_auto_export")?;
+        builder = override_if_set(builder, "OPENAPI_OUTPUT_DIR", "http.openapi_output_dir")?;
 
         builder = override_if_set(builder, "DATABASE_URL", "database.url")?;
         builder = override_if_set(
@@ -627,7 +633,6 @@ impl AppConfig {
             "APP__CAPTCHA__IMAGE_FORMAT",
             "captcha.image_format",
         )?;
-
         builder = override_if_set(builder, "AUTHZ_CACHE_ENABLED", "authz.cache_enabled")?;
         builder = override_if_set(
             builder,
@@ -890,6 +895,7 @@ impl AppConfig {
         require_port("http.port", self.http.port)?;
         require_non_empty("http.api_base_url", &self.http.api_base_url)?;
         require_non_empty("http.frontend_base_url", &self.http.frontend_base_url)?;
+        require_non_empty("http.openapi_output_dir", &self.http.openapi_output_dir)?;
 
         require_non_empty("database.url", self.database.url.expose_secret())?;
         require_positive_u64(

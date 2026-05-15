@@ -26,6 +26,8 @@ pub struct HttpConfig {
     pub port: u16,
     pub api_base_url: String,
     pub frontend_base_url: String,
+    pub openapi_auto_export: bool,
+    pub openapi_output_dir: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -221,7 +223,9 @@ pub struct AuthzConfig {
     pub cache_user_roles_ttl_seconds: u64,
     pub cache_user_permissions_ttl_seconds: u64,
     pub cache_resource_grants_ttl_seconds: u64,
+    // TODO: not yet implemented
     pub decision_cache_enabled: bool,
+    // TODO: not yet implemented
     pub decision_cache_ttl_seconds: u64,
     pub audit_deny_enabled: bool,
     pub audit_admin_action_enabled: bool,

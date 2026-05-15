@@ -49,6 +49,7 @@ impl DatabaseResourceResolver {
 
         let sensitivity = match visibility.as_str() {
             "public" => ResourceSensitivity::PublicMetadata,
+            "admin" => ResourceSensitivity::AdminOnly,
             _ => ResourceSensitivity::PrivateMetadata,
         };
 
@@ -120,6 +121,7 @@ impl DatabaseResourceResolver {
 
         let sensitivity = match visibility.as_str() {
             "public" => ResourceSensitivity::PublicMetadata,
+            "admin" => ResourceSensitivity::AdminOnly,
             _ => ResourceSensitivity::PrivateMetadata,
         };
 

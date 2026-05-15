@@ -415,14 +415,15 @@ impl AuthorizationService for DefaultAuthorizationService {
                 };
 
                 let grant_allow = grants.iter().any(|g| {
-                    g.principal_user_id == Some(actor.user_id)
+                    let principal_match = g.principal_user_id == Some(actor.user_id)
                         || g.principal_role_code
                             .as_ref()
                             .map(|r| roles.contains(r))
-                            .unwrap_or(false)
-                }) && grants
-                    .iter()
-                    .any(|g| g.actions.is_empty() || g.actions.iter().any(|a| a == &req.action));
+                            .unwrap_or(false);
+                    let action_match =
+                        g.actions.is_empty() || g.actions.iter().any(|a| a == &req.action);
+                    principal_match && action_match
+                });
 
                 if grant_allow {
                     let decision = AuthzDecision::allow("resource_grant_allow");
@@ -1269,5 +1270,128 @@ mod tests {
             .expect("can should succeed (deny decision, not error)");
         assert!(!decision.allowed);
         assert_eq!(decision.reason_code, "no_active_role");
+    }
+
+    #[tokio::test]
+    async fn disabled_user_denied() {
+        let repo = MockRepo::default();
+        let user_id = Uuid::now_v7();
+        repo.roles
+            .lock()
+            .unwrap()
+            .insert(user_id, vec![RoleCode::Buyer]);
+        repo.perms.lock().unwrap().insert(
+            user_id,
+            vec![PermissionCode::new("asset:read_public").expect("valid code")],
+        );
+
+        let svc = DefaultAuthorizationService {
+            repo: Arc::new(repo),
+            cache: None,
+            resolver: Arc::new(TestResolver { ctx: None }),
+            cache_user_roles_ttl_seconds: 300,
+            cache_user_permissions_ttl_seconds: 300,
+            cache_resource_grants_ttl_seconds: 120,
+            cache_policy_version_ttl_seconds: 300,
+            decision_cache_enabled: false,
+            decision_cache_ttl_seconds: 30,
+            audit_deny_enabled: false,
+            audit_admin_action_enabled: false,
+        };
+
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(Actor {
+                    user_id,
+                    roles: vec![RoleCode::Buyer],
+                    is_active: false, // disabled user
+                    is_email_verified: true,
+                }),
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+                request_id: None,
+            })
+            .await
+            .expect("can should succeed (deny decision)");
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "actor_inactive");
+    }
+
+    #[tokio::test]
+    async fn unverified_email_denied_for_sensitive_action() {
+        let repo = MockRepo::default();
+        let user_id = Uuid::now_v7();
+        repo.roles
+            .lock()
+            .unwrap()
+            .insert(user_id, vec![RoleCode::Seller]);
+        repo.perms.lock().unwrap().insert(
+            user_id,
+            vec![PermissionCode::new("asset:create").expect("valid code")],
+        );
+
+        let svc = service(Arc::new(repo), None);
+
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(Actor {
+                    user_id,
+                    roles: vec![RoleCode::Seller],
+                    is_active: true,
+                    is_email_verified: false,
+                }),
+                action: "asset:create".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+                request_id: None,
+            })
+            .await
+            .expect("can should succeed (deny decision)");
+        assert!(!decision.allowed);
+        assert_eq!(decision.reason_code, "email_not_verified");
+    }
+
+    #[tokio::test]
+    async fn active_verified_user_allowed() {
+        let repo = MockRepo::default();
+        let user_id = Uuid::now_v7();
+        repo.roles
+            .lock()
+            .unwrap()
+            .insert(user_id, vec![RoleCode::Buyer]);
+        repo.perms.lock().unwrap().insert(
+            user_id,
+            vec![PermissionCode::new("asset:read_public").expect("valid code")],
+        );
+
+        let svc = service(Arc::new(repo), None);
+
+        let decision = svc
+            .can(AuthzRequest {
+                actor: Some(Actor {
+                    user_id,
+                    roles: vec![RoleCode::Buyer],
+                    is_active: true,
+                    is_email_verified: true,
+                }),
+                action: "asset:read_public".to_string(),
+                resource: domain_authz::ResourceRef {
+                    kind: ResourceKind::Asset,
+                    id: None,
+                },
+                context: None,
+                request_id: None,
+            })
+            .await
+            .expect("can should succeed");
+        assert!(decision.allowed);
+        assert_eq!(decision.reason_code, "rbac_allow");
     }
 }

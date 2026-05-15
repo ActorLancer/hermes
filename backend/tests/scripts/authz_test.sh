@@ -60,37 +60,66 @@ echo "== 0) Health Check =="
 echo "[OK]   health endpoints"
 
 # ── helpers ──────────────────────────────────────────────────────────
+
+# 交互式获取验证码图片并让测试人员输入答案
+get_captcha_and_answer() {
+  local scene="$1"
+  local cap_json captcha_id
+  cap_json="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
+  captcha_id="$(echo "$cap_json" | jq -r '.captcha_id')"
+  echo "$cap_json" | jq -r '.image_base64' | sed 's#^data:image/png;base64,##' | base64 -d > "/tmp/captcha_authz_${scene}.png"
+  echo "请打开 /tmp/captcha_authz_${scene}.png 查看验证码" >&2
+  local cap_ans
+  read -r -p "输入 ${scene} 验证码答案: " cap_ans
+  cap_ans="$(echo "$cap_ans" | tr -d '[:space:]')"
+  echo "$captcha_id|$cap_ans"
+}
+
 register_and_login() {
   local un="$1" em="$2" pw="$3"
 
   echo "--- Register user $un ---"
   local captcha raw status body
-  captcha="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
-  local captcha_id
-  captcha_id="$(echo "$captcha" | jq -r '.captcha_id')"
+
+  # 获取验证码
+  IFS='|' read -r captcha_id captcha_answer < <(get_captcha_and_answer "register_${un}")
   echo "[INFO] captcha_id=$captcha_id"
 
   raw="$(request POST /api/v1/auth/register/email-code \
-    "$(jq -n --arg u "$un" --arg e "$em" --arg c "$captcha_id" '{username:$u,email:$e,captcha_id:$c,captcha_answer:"abcd"}')")"
+    "$(jq -n --arg u "$un" --arg e "$em" --arg c "$captcha_id" --arg a "$captcha_answer" '{username:$u,email:$e,captcha_id:$c,captcha_answer:$a}')")"
   status="$(status_of "$raw")"
+  if [[ "$status" == "409" ]]; then
+    echo "[FAIL] register email-code: email '$em' may already be used. Use a fresh email."
+    body_of "$raw" | jq . 2>/dev/null || body_of "$raw"
+    exit 1
+  fi
   assert_status "$status" 200 "send register email code for $un"
 
+  read -r -p "输入邮箱收到的注册验证码: " email_code_reg
+
   raw="$(request POST /api/v1/auth/register \
-    "$(jq -n --arg u "$un" --arg e "$em" --arg p "$pw" --arg r buyer '{username:$u,email:$e,display_name:$u,password:$p,role:$r,email_code:"123456"}')")"
+    "$(jq -n --arg u "$un" --arg e "$em" --arg p "$pw" --arg r buyer --arg c "$email_code_reg" '{username:$u,email:$e,display_name:$u,password:$p,role:$r,email_code:$c}')")"
   status="$(status_of "$raw")"
   body="$(body_of "$raw")"
+  if [[ "$status" == "409" ]]; then
+    echo "[FAIL] register: email or username already exists."
+    body_of "$raw" | jq . 2>/dev/null || body_of "$raw"
+    exit 1
+  fi
   assert_status "$status" 200 "register $un"
 
   echo "--- Login $un ---"
+  IFS='|' read -r captcha_id2 captcha_answer2 < <(get_captcha_and_answer "login_${un}")
   raw="$(request POST /api/v1/auth/login/start \
-    "$(jq -n --arg a "$un" --arg p "$pw" --arg c "$captcha_id" '{account:$a,password:$p,captcha_id:$c,captcha_answer:"abcd"}')")"
+    "$(jq -n --arg a "$un" --arg p "$pw" --arg c "$captcha_id2" --arg ca "$captcha_answer2" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
   status="$(status_of "$raw")"
   assert_status "$status" 200 "login start $un"
   local challenge_id
   challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
 
+  read -r -p "输入邮箱收到的登录验证码: " email_code_login
   raw="$(request POST /api/v1/auth/login/verify \
-    "$(jq -n --arg c "$challenge_id" '{challenge_id:$c,email_code:"123456"}')")"
+    "$(jq -n --arg c "$challenge_id" --arg e "$email_code_login" '{challenge_id:$c,email_code:$e}')")"
   status="$(status_of "$raw")"
   assert_status "$status" 200 "login verify $un"
 
@@ -200,16 +229,16 @@ echo "== 7) Admin AuthZ Tests =="
 if [[ -n "$ADMIN_USERNAME" ]] && [[ -n "$ADMIN_PASSWORD" ]]; then
   echo "[INFO] attempting admin login..."
 
-  captcha="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
-  captcha_id="$(echo "$captcha" | jq -r '.captcha_id')"
+  IFS='|' read -r admin_captcha_id admin_captcha_answer < <(get_captcha_and_answer "admin_login")
 
   raw="$(request POST /api/v1/auth/login/start \
-    "$(jq -n --arg a "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" --arg c "$captcha_id" '{account:$a,password:$p,captcha_id:$c,captcha_answer:"abcd"}')")"
+    "$(jq -n --arg a "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" --arg c "$admin_captcha_id" --arg ca "$admin_captcha_answer" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
   status="$(status_of "$raw")"
   if [[ "$status" == "200" ]]; then
     challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
+    read -r -p "输入管理员邮箱收到的登录验证码: " admin_email_code
     raw="$(request POST /api/v1/auth/login/verify \
-      "$(jq -n --arg c "$challenge_id" '{challenge_id:$c,email_code:"123456"}')")"
+      "$(jq -n --arg c "$challenge_id" --arg e "$admin_email_code" '{challenge_id:$c,email_code:$e}')")"
     status="$(status_of "$raw")"
     if [[ "$status" == "200" ]]; then
       ADMIN_TOKEN="$(body_of "$raw" | jq -r '.access_token')"
@@ -283,6 +312,76 @@ else
   echo "[SKIP] ADMIN_USERNAME / ADMIN_PASSWORD not set."
   echo "       Set them to run admin authz tests:"
   echo "       ADMIN_USERNAME=admin ADMIN_PASSWORD=... $0"
+fi
+
+# ── Token Refresh & Permission Re-verification ───────────────────────
+echo ""
+echo "== 8) Token Refresh =="
+raw="$(request POST /api/v1/auth/refresh \
+  "$(echo "$BUYER_LOGIN" | jq '{refresh_token:.refresh_token}')" \
+  "Authorization: Bearer $BUYER_TOKEN")"
+status="$(status_of "$raw")"
+if [[ "$status" == "200" ]]; then
+  NEW_BUYER_TOKEN="$(body_of "$raw" | jq -r '.access_token')"
+  echo "[OK]   token refreshed → $status"
+
+  raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $NEW_BUYER_TOKEN")"
+  status="$(status_of "$raw")"
+  assert_status "$status" 200 "me/permissions with refreshed token"
+  echo "[OK]   permissions accessible with refreshed token"
+
+  # Old token should still work until blacklisted
+  raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+  status="$(status_of "$raw")"
+  echo "[INFO] old token status after refresh: $status"
+else
+  echo "[SKIP] token refresh failed: $status"
+fi
+
+# ── Logout & Token Blacklist ──────────────────────────────────────────
+echo ""
+echo "== 9) Logout & Token Blacklist =="
+if [[ -n "${NEW_BUYER_TOKEN:-}" ]]; then
+  raw="$(request POST /api/v1/auth/logout \
+    "$(echo "$BUYER_LOGIN" | jq '{refresh_token:.refresh_token}')" \
+    "Authorization: Bearer $NEW_BUYER_TOKEN")"
+  status="$(status_of "$raw")"
+  assert_status "$status" 200 "logout"
+
+  sleep 1
+  raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $NEW_BUYER_TOKEN")"
+  status="$(status_of "$raw")"
+  assert_status "$status" 401 "me/permissions with logged-out token"
+  echo "[OK]   logged-out token is blacklisted"
+fi
+
+# ── Admin Self-Assign Prevention ───────────────────────────────────────
+echo ""
+echo "== 10) Self-Assign Admin Prevention =="
+if [[ -n "${ADMIN_TOKEN:-}" ]]; then
+  ADMIN_ID="$(body_of "$(request GET /api/v1/me "" "Authorization: Bearer $ADMIN_TOKEN")" | jq -r '.id')"
+
+  raw="$(request POST "/api/v1/admin/users/$ADMIN_ID/roles" \
+    '{"role_code":"admin","reason":"self assign attempt"}' \
+    "Authorization: Bearer $ADMIN_TOKEN")"
+  status="$(status_of "$raw")"
+  if [[ "$status" == "403" ]] || [[ "$status" == "400" ]]; then
+    echo "[OK]   self-assign admin prevented → $status"
+  else
+    echo "[FAIL] self-assign admin should be rejected, got $status"
+    exit 1
+  fi
+
+  raw="$(request DELETE "/api/v1/admin/users/$ADMIN_ID/roles/admin" "" "Authorization: Bearer $ADMIN_TOKEN")"
+  status="$(status_of "$raw")"
+  if [[ "$status" == "403" ]] || [[ "$status" == "400" ]]; then
+    echo "[OK]   self-revoke admin prevented → $status"
+  else
+    echo "[FAIL] self-revoke admin should be rejected, got $status"
+    exit 1
+  fi
+else
+  echo "[SKIP] no admin token available"
 fi
 
 echo ""

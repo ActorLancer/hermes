@@ -31,7 +31,7 @@ impl PgAuthzRepository {
             .map_err(|e| AuthzError::RepositoryError(e.to_string()))
     }
 
-    fn parse_resource_kind(value: &str) -> Result<ResourceKind, AuthzError> {
+    pub(crate) fn parse_resource_kind(value: &str) -> Result<ResourceKind, AuthzError> {
         match value {
             "admin" => Ok(ResourceKind::Admin),
             "asset" => Ok(ResourceKind::Asset),
@@ -829,5 +829,41 @@ mod tests {
             .bind(admin_id)
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn parse_resource_kind_all_variants() {
+        use super::PgAuthzRepository;
+        use domain_authz::ResourceKind;
+
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("admin").unwrap(),
+            ResourceKind::Admin
+        );
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("asset").unwrap(),
+            ResourceKind::Asset
+        );
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("asset_file").unwrap(),
+            ResourceKind::AssetFile
+        );
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("quality_profile").unwrap(),
+            ResourceKind::QualityProfile
+        );
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("review_task").unwrap(),
+            ResourceKind::ReviewTask
+        );
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("authz").unwrap(),
+            ResourceKind::Authz
+        );
+        assert_eq!(
+            PgAuthzRepository::parse_resource_kind("audit").unwrap(),
+            ResourceKind::Audit
+        );
+        assert!(PgAuthzRepository::parse_resource_kind("nonexistent").is_err());
     }
 }
