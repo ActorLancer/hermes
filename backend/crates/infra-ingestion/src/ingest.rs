@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, io::Cursor};
 
+use crate::readers::CsvReader;
+use crate::traits::FormatReader;
 use app_assets::{AppAssetError, AppAssetResult};
 use bytes::Bytes;
 use calamine::{Reader, open_workbook_auto_from_rs};
@@ -144,28 +146,29 @@ impl IngestionService {
     }
 
     fn ingest_csv(&self, bytes: &[u8]) -> AppAssetResult<IngestionOutput> {
+        let reader = CsvReader::default();
+        let inferred = reader
+            .infer_schema(bytes, None)
+            .map_err(AppAssetError::Unprocessable)?;
+        let mut rows = 0i64;
         let mut rdr = csv::ReaderBuilder::new()
             .has_headers(true)
             .from_reader(bytes);
-        let headers = rdr
-            .headers()
-            .map_err(|e| AppAssetError::Unprocessable(e.to_string()))?
-            .clone();
-        let mut rows = 0i64;
         for rec in rdr.records() {
             rec.map_err(|e| AppAssetError::Unprocessable(e.to_string()))?;
             rows += 1;
         }
 
-        let cols = headers
+        let cols = inferred
+            .sample_columns
             .iter()
             .enumerate()
-            .map(|(i, h)| CanonicalColumn {
+            .map(|(i, c)| CanonicalColumn {
                 ordinal: i,
-                original_name: h.to_string(),
-                canonical_name: canonical_name(h, i),
-                arrow_type: "Utf8".to_string(),
-                nullable: true,
+                original_name: c.original_name.clone(),
+                canonical_name: c.canonical_name.clone(),
+                arrow_type: c.arrow_type.clone(),
+                nullable: c.nullable,
             })
             .collect::<Vec<_>>();
 

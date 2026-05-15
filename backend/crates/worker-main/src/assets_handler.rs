@@ -4,7 +4,11 @@ use app_assets::ObjectStorage;
 use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
-use infra_ingestion::{CanonicalColumn, IngestionService};
+use infra_ingestion::{
+    CanonicalColumn, CsvReader, DetectedFormat, ExcelReader, FormatReader, InMemoryParquetWriter,
+    IngestionService, JsonReader, NdjsonReader, ParquetReader, StandardizedWriter, TableContext,
+    YamlReader,
+};
 use infra_lakehouse::{IcebergRegistrar, PartitionStrategy, QueryEngine};
 use sqlx::Row;
 use uuid::Uuid;
@@ -17,6 +21,8 @@ pub struct DataAssetFileUploadedHandler {
     iceberg_registrar: Arc<dyn IcebergRegistrar>,
     query_engine: Arc<dyn QueryEngine>,
     ingestion_service: IngestionService,
+    parquet_writer: InMemoryParquetWriter,
+    staging_bucket: String,
 }
 
 impl DataAssetFileUploadedHandler {
@@ -26,6 +32,7 @@ impl DataAssetFileUploadedHandler {
         storage: Arc<dyn ObjectStorage>,
         iceberg_registrar: Arc<dyn IcebergRegistrar>,
         query_engine: Arc<dyn QueryEngine>,
+        staging_bucket: impl Into<String>,
     ) -> Self {
         Self {
             pool,
@@ -34,6 +41,22 @@ impl DataAssetFileUploadedHandler {
             iceberg_registrar,
             query_engine,
             ingestion_service: IngestionService,
+            parquet_writer: InMemoryParquetWriter::new(),
+            staging_bucket: staging_bucket.into(),
+        }
+    }
+
+    fn build_reader(format: DetectedFormat) -> Result<Box<dyn FormatReader>, HandlerError> {
+        match format {
+            DetectedFormat::Csv => Ok(Box::new(CsvReader::default())),
+            DetectedFormat::Json => Ok(Box::new(JsonReader)),
+            DetectedFormat::Ndjson => Ok(Box::new(NdjsonReader)),
+            DetectedFormat::Yaml => Ok(Box::new(YamlReader)),
+            DetectedFormat::Excel => Ok(Box::new(ExcelReader::default())),
+            DetectedFormat::Parquet => Ok(Box::new(ParquetReader)),
+            DetectedFormat::Unknown => Err(HandlerError::Permanent(
+                "unsupported file format".to_string(),
+            )),
         }
     }
 
@@ -363,7 +386,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                    ), updated_at = NOW()
                    WHERE id = $2"#,
             )
-            .bind(serde_json::json!({"prefix": staging_prefix, "bucket": "hermes-staging"}))
+            .bind(serde_json::json!({"prefix": staging_prefix, "bucket": self.staging_bucket}))
             .bind(job_id)
             .execute(&mut *tx)
             .await
@@ -403,12 +426,61 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 .get_object(&minio_bucket, &minio_object_key)
                 .await
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            let detected = IngestionService::detect_format(
+                Some(&original_filename),
+                &bytes,
+                declared_mime.as_deref(),
+            );
+            let reader = Self::build_reader(detected)?;
+            let inferred = reader
+                .infer_schema(&bytes, Some(&original_filename))
+                .map_err(HandlerError::Permanent)?;
+            let batches = reader
+                .read_batches(&bytes, inferred.schema)
+                .map_err(HandlerError::Permanent)?;
+            let parquet_results = self
+                .parquet_writer
+                .write_parquet_batches(
+                    &TableContext {
+                        asset_id,
+                        version_id,
+                        table_name: safe_filename.clone(),
+                    },
+                    batches,
+                )
+                .await
+                .map_err(HandlerError::Permanent)?;
+            let parquet_result = parquet_results
+                .first()
+                .ok_or_else(|| HandlerError::Permanent("empty parquet output".to_string()))?;
+
+            let parquet_object_key = format!(
+                "{}table={}/file={}/{}.parquet",
+                staging_prefix,
+                safe_filename
+                    .split('.')
+                    .next()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("table"),
+                file_id.simple(),
+                Uuid::now_v7().simple()
+            );
+            self.storage
+                .put_object(
+                    &self.staging_bucket,
+                    &parquet_object_key,
+                    parquet_result.parquet_data.clone(),
+                    Some("application/vnd.apache.parquet"),
+                )
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+
             let ingestion = self
                 .ingestion_service
                 .ingest(Some(&original_filename), &bytes, declared_mime.as_deref())
                 .map_err(|e| HandlerError::Permanent(e.to_string()))?;
 
-            let detected_format = format!("{:?}", ingestion.detected_format).to_ascii_lowercase();
+            let detected_format = format!("{:?}", detected).to_ascii_lowercase();
             let table = ingestion
                 .tables
                 .first()
@@ -478,7 +550,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     asset_id,
                     version_no,
                     &logical_table_name,
-                    &minio_object_key,
+                    &format!("s3://{}/{}", self.staging_bucket, parquet_object_key),
                     &table.schema_json,
                     PartitionStrategy::IngestDate,
                 )
@@ -539,7 +611,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     &iceberg_ref.clickhouse_table_expr,
                 )
                 .await
-                .unwrap_or(table.row_count);
+                .unwrap_or(parquet_result.row_count as i64);
 
             let table_profile = self
                 .query_engine
@@ -619,7 +691,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
             .bind(table_id)
             .bind(clickhouse_rows)
             .bind(ingestion.profile.column_count)
-            .bind(size_bytes)
+            .bind(parquet_result.parquet_bytes as i64)
             .bind(size_bytes)
             .bind(ingestion.profile.completeness_score)
             .bind(ingestion.profile.uniqueness_score)
@@ -696,6 +768,23 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 .await
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
+            let output_summary = serde_json::json!({
+                "detected_format": detected_format,
+                "table_name": logical_table_name,
+                "row_count": clickhouse_rows,
+                "column_count": table.columns.len(),
+                "raw_size_bytes": size_bytes.unwrap_or_default(),
+                "raw_bucket": minio_bucket,
+                "raw_object_key": minio_object_key,
+                "parquet_bucket": self.staging_bucket,
+                "parquet_object_key": parquet_object_key,
+                "parquet_bytes": parquet_result.parquet_bytes,
+                "iceberg_table": iceberg_ref.table_identifier,
+                "query_engine_profile": table_profile,
+                "query_engine_column_profiles": column_profiles,
+                "query_preview_rows": preview_rows,
+            });
+
             sqlx::query(
                 r#"
                 UPDATE data_ingestion_jobs
@@ -707,7 +796,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
             )
             .bind(job_id)
             .bind(&detected_format)
-            .bind(&profile_json)
+            .bind(&output_summary)
             .execute(&mut *tx)
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
@@ -739,8 +828,8 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     version_id,
                     table_id,
                     file_id,
-                    bucket: minio_bucket.clone(),
-                    object_key: minio_object_key.clone(),
+                    bucket: self.staging_bucket.clone(),
+                    object_key: parquet_object_key.clone(),
                     detected_format: detected_format.clone(),
                 })
                 .unwrap_or_default(),
@@ -818,7 +907,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     let _ = Self::record_orphan(
                         &recovery_pool,
                         job_id,
-                        "hermes-staging",
+                        &self.staging_bucket,
                         &staging_prefix,
                         "ingestion_failed",
                     )
@@ -832,6 +921,8 @@ impl EventHandler for DataAssetFileUploadedHandler {
 
 #[cfg(test)]
 mod tests {
+    use infra_ingestion::DetectedFormat;
+
     use super::DataAssetFileUploadedHandler;
 
     #[test]
@@ -885,5 +976,22 @@ mod tests {
         assert!(email.iter().any(|v| v == "b@example.com"));
         let age = samples.get("age").expect("age samples");
         assert_eq!(age.len(), 3);
+    }
+
+    #[test]
+    fn reader_builder_supports_all_known_formats() {
+        let formats = [
+            DetectedFormat::Csv,
+            DetectedFormat::Json,
+            DetectedFormat::Ndjson,
+            DetectedFormat::Yaml,
+            DetectedFormat::Excel,
+            DetectedFormat::Parquet,
+        ];
+        for format in formats {
+            let reader = DataAssetFileUploadedHandler::build_reader(format);
+            assert!(reader.is_ok(), "format {format:?} should be supported");
+        }
+        assert!(DataAssetFileUploadedHandler::build_reader(DetectedFormat::Unknown).is_err());
     }
 }

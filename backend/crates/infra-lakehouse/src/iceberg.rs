@@ -99,6 +99,11 @@ impl IcebergRegistrar for NoopIcebergRegistrar {
             logical_table_name
         );
         let table_identifier = format!("{namespace}.{table_name}");
+        let clickhouse_expr = if parquet_object_key.starts_with("s3://") {
+            parquet_object_key.to_string()
+        } else {
+            table_identifier.clone()
+        };
 
         Ok(IcebergTableRef {
             catalog_name: self.catalog_name.clone(),
@@ -112,7 +117,7 @@ impl IcebergRegistrar for NoopIcebergRegistrar {
             partition_spec_id: None,
             partition_strategy: partition_strategy.as_str().to_string(),
             clickhouse_database: self.clickhouse_database.clone(),
-            clickhouse_table_expr: table_identifier,
+            clickhouse_table_expr: clickhouse_expr,
             registered_at: OffsetDateTime::now_utc(),
         })
     }
@@ -207,18 +212,7 @@ impl LakekeeperIcebergRegistrar {
             warehouse_id,
             namespace
         );
-        let fields = schema_json
-            .get("fields")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_else(|| {
-                vec![serde_json::json!({
-                    "id": 1,
-                    "name": "value",
-                    "required": false,
-                    "type": "string"
-                })]
-            });
+        let fields = Self::to_iceberg_fields(schema_json);
         let resp = self
             .client
             .post(&url)
@@ -259,6 +253,74 @@ impl LakekeeperIcebergRegistrar {
             Err(AppAssetError::ServiceUnavailable(format!(
                 "iceberg table create returned {status}: {body}"
             )))
+        }
+    }
+
+    fn to_iceberg_fields(schema_json: &Value) -> Vec<serde_json::Value> {
+        let from_embedded = schema_json
+            .get("fields")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let source_fields = if from_embedded.is_empty() {
+            schema_json.as_array().cloned().unwrap_or_default()
+        } else {
+            from_embedded
+        };
+        if source_fields.is_empty() {
+            return vec![serde_json::json!({
+                "id": 1,
+                "name": "value",
+                "required": false,
+                "type": "string"
+            })];
+        }
+
+        source_fields
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                let name = field
+                    .get("canonical_name")
+                    .or_else(|| field.get("name"))
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or("value");
+                let arrow_type = field
+                    .get("arrow_type")
+                    .or_else(|| field.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Utf8");
+                let nullable = field
+                    .get("nullable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                serde_json::json!({
+                    "id": (idx + 1) as i32,
+                    "name": name,
+                    "required": !nullable,
+                    "type": Self::arrow_to_iceberg_type(arrow_type)
+                })
+            })
+            .collect()
+    }
+
+    fn arrow_to_iceberg_type(arrow_type: &str) -> &'static str {
+        let lower = arrow_type.to_ascii_lowercase();
+        if lower.contains("int64") {
+            "long"
+        } else if lower.contains("int32") {
+            "int"
+        } else if lower.contains("float64") {
+            "double"
+        } else if lower.contains("float32") {
+            "float"
+        } else if lower.contains("boolean") {
+            "boolean"
+        } else if lower.contains("timestamp") {
+            "timestamp"
+        } else {
+            "string"
         }
     }
 
@@ -342,7 +404,11 @@ impl IcebergRegistrar for LakekeeperIcebergRegistrar {
             partition_spec_id: None,
             partition_strategy: partition_strategy.as_str().to_string(),
             clickhouse_database: self.clickhouse_database.clone(),
-            clickhouse_table_expr: table_identifier,
+            clickhouse_table_expr: if parquet_object_key.starts_with("s3://") {
+                parquet_object_key.to_string()
+            } else {
+                table_identifier
+            },
             registered_at: OffsetDateTime::now_utc(),
         })
     }

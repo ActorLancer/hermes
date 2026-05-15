@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::traits::{ParquetWriteResult, RecordBatchStream, StandardizedWriter, TableContext};
 
+#[derive(Clone)]
 pub struct InMemoryParquetWriter;
 
 impl InMemoryParquetWriter {
@@ -71,7 +72,56 @@ impl StandardizedWriter for InMemoryParquetWriter {
             row_count,
             column_count,
             parquet_bytes: buf.len() as u64,
+            parquet_data: buf,
             schema_fingerprint,
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::StreamExt;
+    use futures::stream;
+
+    use crate::traits::TableContext;
+
+    use super::{InMemoryParquetWriter, StandardizedWriter};
+
+    #[tokio::test]
+    async fn writes_parquet_bytes_from_record_batch_stream() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+            ],
+        )
+        .expect("batch");
+        let stream = stream::iter(vec![Ok(Some(batch))]).boxed();
+
+        let writer = InMemoryParquetWriter::new();
+        let out = writer
+            .write_parquet_batches(
+                &TableContext {
+                    asset_id: uuid::Uuid::now_v7(),
+                    version_id: uuid::Uuid::now_v7(),
+                    table_name: "users".to_string(),
+                },
+                stream,
+            )
+            .await
+            .expect("write parquet");
+        assert_eq!(out.len(), 1);
+        assert!(out[0].parquet_bytes > 0);
+        assert!(!out[0].parquet_data.is_empty());
+        assert_eq!(out[0].row_count, 3);
     }
 }

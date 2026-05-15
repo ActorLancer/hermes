@@ -32,8 +32,10 @@ fn parse_yaml_to_records(
     input: &[u8],
 ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, String> {
     // Convert YAML to serde_json::Value via serde
+    let yaml_value: yaml_serde::Value =
+        yaml_serde::from_slice(input).map_err(|e| format!("yaml parse: {e}"))?;
     let json_value: serde_json::Value =
-        serde_yaml::from_slice(input).map_err(|e| format!("yaml parse: {e}"))?;
+        serde_json::to_value(yaml_value).map_err(|e| format!("yaml normalize: {e}"))?;
 
     match json_value {
         serde_json::Value::Array(arr) => arr

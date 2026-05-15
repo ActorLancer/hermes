@@ -25,10 +25,21 @@ pub trait QueryEngine: Send + Sync {
 pub struct ClickHouseQueryEngine {
     client: Client,
     allow_experimental: bool,
+    s3_endpoint: String,
+    s3_access_key: String,
+    s3_secret_key: String,
 }
 
 impl ClickHouseQueryEngine {
-    pub fn new(base_url: &str, database: &str, user: &str, password: &str) -> Self {
+    pub fn new(
+        base_url: &str,
+        database: &str,
+        user: &str,
+        password: &str,
+        s3_endpoint: &str,
+        s3_access_key: &str,
+        s3_secret_key: &str,
+    ) -> Self {
         let client = Client::default()
             .with_url(base_url)
             .with_database(database)
@@ -37,6 +48,9 @@ impl ClickHouseQueryEngine {
         Self {
             client,
             allow_experimental: false,
+            s3_endpoint: s3_endpoint.to_string(),
+            s3_access_key: s3_access_key.to_string(),
+            s3_secret_key: s3_secret_key.to_string(),
         }
     }
 
@@ -66,11 +80,34 @@ impl ClickHouseQueryEngine {
             Ok(0)
         }
     }
+
+    fn as_query_target(&self, table_expr: &str) -> AppAssetResult<String> {
+        if !table_expr.starts_with("s3://") {
+            return Ok(table_expr.to_string());
+        }
+        let without_scheme = table_expr.trim_start_matches("s3://");
+        let (bucket, key) = without_scheme.split_once('/').ok_or_else(|| {
+            AppAssetError::InvalidInput(format!("invalid s3 uri expression: {table_expr}"))
+        })?;
+        let endpoint = self.s3_endpoint.trim_end_matches('/');
+        let url = format!("{endpoint}/{bucket}/{key}");
+        let safe_url = url.replace('\'', "''");
+        let safe_key = self.s3_access_key.replace('\'', "''");
+        let safe_secret = self.s3_secret_key.replace('\'', "''");
+        Ok(format!(
+            "s3('{safe_url}', '{safe_key}', '{safe_secret}', 'Parquet')"
+        ))
+    }
 }
 
 #[async_trait]
 impl QueryEngine for ClickHouseQueryEngine {
     async fn table_exists(&self, database: &str, table_expr: &str) -> AppAssetResult<bool> {
+        if table_expr.starts_with("s3://") {
+            let target = self.as_query_target(table_expr)?;
+            let sql = format!("SELECT count() AS count FROM {target} LIMIT 1");
+            return self.scalar_i64(&sql).await.map(|_| true);
+        }
         if self.allow_experimental {
             let _ = self
                 .client
@@ -94,7 +131,8 @@ impl QueryEngine for ClickHouseQueryEngine {
                 .execute()
                 .await;
         }
-        let sql = format!("SELECT count() AS count FROM {table_expr}");
+        let target = self.as_query_target(table_expr)?;
+        let sql = format!("SELECT count() AS count FROM {target}");
         self.scalar_i64(&sql).await
     }
 
@@ -106,7 +144,8 @@ impl QueryEngine for ClickHouseQueryEngine {
             col_type: String,
         }
 
-        let sql = format!("DESCRIBE TABLE {table_expr}");
+        let target = self.as_query_target(table_expr)?;
+        let sql = format!("DESCRIBE TABLE {target}");
         let mut cursor = self.client.query(&sql).fetch::<ColRow>().map_err(|e| {
             warn!(error = %e, table_expr, "clickhouse describe failed");
             AppAssetError::ServiceUnavailable(format!("describe table: {e}"))
@@ -125,7 +164,7 @@ impl QueryEngine for ClickHouseQueryEngine {
         }
 
         Ok(serde_json::json!({
-            "table": table_expr,
+                    "table": table_expr,
             "columns": columns,
         }))
     }
@@ -232,8 +271,9 @@ impl QueryEngine for ClickHouseQueryEngine {
                 .collect::<Vec<_>>()
                 .join(", ");
 
+            let target = self.as_query_target(table_expr)?;
             let sql = format!(
-                "SELECT toJSONString(map({kv_pairs})) AS row_json FROM {table_expr} LIMIT {effective_limit}"
+                "SELECT toJSONString(map({kv_pairs})) AS row_json FROM {target} LIMIT {effective_limit}"
             );
             let mut cursor = self
                 .client
@@ -296,7 +336,7 @@ impl ClickHouseQueryEngine {
                toString(max(`{col}`)) AS max_value \
              FROM {table}",
             col = col_name,
-            table = table_expr,
+            table = self.as_query_target(table_expr)?,
         );
 
         let mut cursor = self

@@ -200,7 +200,7 @@ raw="$(request POST /api/v1/me/seller-profile \
   '{"reason":"want to sell"}' \
   "Authorization: Bearer $BUYER_TOKEN")"
 status="$(status_of "$raw")"
-assert_status "$status" 501 "me/seller-profile — not implemented yet"
+assert_status "$status" 403 "me/seller-profile — seller guard"
 
 # ── admin authz routes → 403 for buyer ───────────────────────────────
 echo ""

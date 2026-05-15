@@ -17,7 +17,7 @@ use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
 use infra_config::{AppConfig, CaptchaConfig};
 use infra_db::{check_database_health, connect_database, run_migrations};
 use infra_mail::SmtpMailer;
-use infra_persistence::SqlxAuthRepositories;
+use infra_persistence::{BootstrapAdminInput, SqlxAuthRepositories, seed_bootstrap_admin};
 use infra_redis::{cleanup::cleanup_mode_name, connect_redis};
 use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
@@ -36,55 +36,6 @@ pub(crate) fn effective_captcha_config(config: &AppConfig) -> CaptchaConfig {
     captcha
 }
 
-struct BootstrapAdminEnvGuard;
-
-impl Drop for BootstrapAdminEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: called during shutdown of the migration scope while process is still single-threaded.
-        unsafe {
-            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_USERNAME");
-            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_EMAIL");
-            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME");
-            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD");
-        }
-    }
-}
-
-fn inject_bootstrap_admin_env(config: &AppConfig) -> BootstrapAdminEnvGuard {
-    // The migration crate reads bootstrap admin credentials from environment variables
-    // because SeaORM migrations don't support direct parameter injection. We bridge the
-    // gap by setting env vars from AppConfig during startup, before the migration runs.
-    //
-    // SAFETY: set_var is unsafe in Rust 2024 because concurrent access to environment
-    // variables can cause data races. This is safe because:
-    // 1. Called during startup, before any request-serving tasks are spawned.
-    // 2. No other code reads or writes these env vars after startup.
-    // 3. The values originate from trusted config (TOML files + env vars).
-    //
-    // NOTE: This still leaks the admin password into the process environment, visible
-    // via /proc/<PID>/environ. A future refactor should pass these values directly to
-    // the migration runner instead.
-    unsafe {
-        std::env::set_var(
-            "APP__AUTH__BOOTSTRAP_ADMIN_USERNAME",
-            &config.auth.bootstrap_admin_username,
-        );
-        std::env::set_var(
-            "APP__AUTH__BOOTSTRAP_ADMIN_EMAIL",
-            &config.auth.bootstrap_admin_email,
-        );
-        std::env::set_var(
-            "APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME",
-            &config.auth.bootstrap_admin_display_name,
-        );
-        std::env::set_var(
-            "APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD",
-            config.auth.bootstrap_admin_password.expose_secret(),
-        );
-    }
-    BootstrapAdminEnvGuard
-}
-
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     info!(
         api_base_url = %config.http.api_base_url,
@@ -97,7 +48,6 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         .context("failed to connect database")?;
 
     if config.database.auto_migrate {
-        let _env_guard = inject_bootstrap_admin_env(&config);
         run_migrations(&db.orm)
             .await
             .context("failed to run database migrations")?;
@@ -118,6 +68,20 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         .sqlx
         .clone()
         .context("auth core requires sqlx pool; set database.enable_sqlx_pool=true")?;
+    seed_bootstrap_admin(
+        &sqlx_pool,
+        BootstrapAdminInput {
+            username: &config.auth.bootstrap_admin_username,
+            email: &config.auth.bootstrap_admin_email,
+            display_name: &config.auth.bootstrap_admin_display_name,
+            password: config.auth.bootstrap_admin_password.expose_secret(),
+            argon2_memory_cost_kib: config.auth.password_argon2_memory_cost_kib,
+            argon2_time_cost: config.auth.password_argon2_time_cost,
+            argon2_parallelism: config.auth.password_argon2_parallelism,
+        },
+    )
+    .await
+    .context("failed to seed bootstrap admin")?;
 
     let repos = SqlxAuthRepositories::new(sqlx_pool.clone());
 

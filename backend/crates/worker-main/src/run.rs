@@ -173,6 +173,9 @@ pub async fn run_embedded(
             &config.lakehouse.clickhouse_database,
             &config.lakehouse.clickhouse_user,
             config.lakehouse.clickhouse_password.expose_secret(),
+            &config.storage.s3.endpoint,
+            &config.storage.s3.access_key,
+            config.storage.s3.secret_key.expose_secret(),
         )
         .with_experimental(),
     );
@@ -185,6 +188,7 @@ pub async fn run_embedded(
             storage,
             iceberg,
             query_engine,
+            config.lakehouse.staging_bucket.clone(),
         )))
         .map_err(anyhow::Error::msg)?;
 

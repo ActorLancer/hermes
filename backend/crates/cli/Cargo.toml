@@ -12,6 +12,7 @@ clap.workspace = true
 domain-kernel = { path = "../domain-kernel" }
 infra-observability = { path = "../infra-observability" }
 infra-db = { path = "../infra-db" }
+infra-persistence = { path = "../infra-persistence" }
 migration = { path = "../migration" }
 app-outbox = { path = "../app-outbox" }
 infra-outbox-pg = { path = "../infra-outbox-pg" }

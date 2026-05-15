@@ -4,6 +4,8 @@ set -euo pipefail
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
 TEST_EMAIL="${TEST_EMAIL:-}"
 CURL=(curl --noproxy "*" -sS)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="${SCRIPT_DIR}/../../.env"
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "[FAIL] jq is required"
@@ -11,7 +13,7 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 if [[ -z "$TEST_EMAIL" ]]; then
-  read -r -p "输入可收信测试邮箱(TEST_EMAIL): " TEST_EMAIL
+  TEST_EMAIL="neg_$(date +%s)_$RANDOM@hermes-test.local"
 fi
 
 request_json() {
@@ -49,11 +51,29 @@ get_captcha_and_answer() {
   cap_json="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
   cap_id="$(echo "$cap_json" | jq -r '.captcha_id')"
   echo "$cap_json" | jq -r '.image_base64' | sed 's#^data:image/png;base64,##' | base64 -d > "/tmp/captcha_${scene}.png"
-  echo "请打开 /tmp/captcha_${scene}.png 查看验证码" >&2
-  local cap_ans
-  read -r -p "输入 ${scene} 验证码答案: " cap_ans
-  cap_ans="$(echo "$cap_ans" | tr -d '[:space:]')"
+  local cap_ans="${CAPTCHA_ANSWER:-dummy}"
   echo "$cap_id|$cap_ans"
+}
+
+get_email_code() {
+  local email="$1"
+  local subject="$2"
+  local raw code
+  for _ in $(seq 1 10); do
+    raw="$(curl --noproxy "*" -sS 'http://localhost:8025/api/v1/messages')"
+    code="$(echo "$raw" | jq -r --arg email "$email" --arg subject "$subject" '.messages
+      | map(select(((.To // []) | any(.Address == $email)) and (.Subject | contains($subject))))
+      | sort_by(.Created // .Date // "")
+      | last
+      | .Snippet // empty' \
+      | perl -0ne 'if (/验证码为：\s*\*?(\d{6})\*?/) { print "$1\n" }')"
+    if [[ -n "$code" ]]; then
+      echo "$code"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 echo "== 0) 健康检查 =="
@@ -61,11 +81,14 @@ echo "== 0) 健康检查 =="
 "${CURL[@]}" "$API_BASE/health/ready" >/dev/null
 
 NOW="$(date +%s)"
-USERNAME="neg_user_${NOW}"
-USERNAME2="neg_user2_${NOW}"
-EMAIL="$TEST_EMAIL"
-DISPLAY_NAME="Neg User ${NOW}"
+RUN_ID="${NOW}_$RANDOM"
+USERNAME="neg_user_${RUN_ID}"
+USERNAME2="neg_user2_${RUN_ID}"
+EMAIL="${TEST_EMAIL:-neg_${RUN_ID}@hermes-test.local}"
+DISPLAY_NAME="Neg User ${RUN_ID}"
 PASSWORD='StrongPass123!Aa'
+
+echo "[INFO] TEST_EMAIL=$EMAIL"
 
 # A) 完成一次正常注册（后续做重复邮箱/用户名）
 echo "== A1) 发送注册邮箱验证码（正常）=="
@@ -81,7 +104,7 @@ if [[ "$(status_of "$RAW")" == "409" ]]; then
   exit 1
 fi
 assert_status "$RAW" "200" "register email-code send"
-read -r -p "输入邮箱收到的注册验证码: " EMAIL_CODE_REG
+EMAIL_CODE_REG="$(get_email_code "$EMAIL" "注册验证码")"
 
 echo "== A2) 注册（正常）=="
 RAW="$(request_json POST '/api/v1/auth/register' "{\"username\":\"$USERNAME\",\"email\":\"$EMAIL\",\"display_name\":\"$DISPLAY_NAME\",\"password\":\"$PASSWORD\",\"role\":\"buyer\",\"email_code\":\"$EMAIL_CODE_REG\"}")"
@@ -103,7 +126,7 @@ assert_status "$RAW" "409" "duplicate email"
 
 # C) 重复用户名注册（同一用户名，不同邮箱）
 echo "== C) 重复用户名注册（期望 409）=="
-ALT_EMAIL="neg_${NOW}@example.invalid"
+ALT_EMAIL="neg_${RUN_ID}@example.invalid"
 RAW="$(request_json POST '/api/v1/auth/register' "{\"username\":\"$USERNAME\",\"email\":\"$ALT_EMAIL\",\"display_name\":\"Dup Username ${NOW}\",\"password\":\"$PASSWORD\",\"role\":\"buyer\",\"email_code\":\"000000\"}")"
 assert_status "$RAW" "409" "duplicate username"
 
@@ -130,7 +153,7 @@ IFS='|' read -r CAPTCHA_ID CAPTCHA_ANSWER < <(get_captcha_and_answer "login_expi
 RAW="$(request_json POST '/api/v1/auth/login/start' "{\"account\":\"$USERNAME\",\"password\":\"$PASSWORD\",\"captcha_id\":\"$CAPTCHA_ID\",\"captcha_answer\":\"$CAPTCHA_ANSWER\"}")"
 assert_status "$RAW" "200" "login start for expired code"
 CHALLENGE_ID_EXPIRED="$(body_of "$RAW" | jq -r '.challenge_id')"
-read -r -p "输入这次登录验证码(将用于过期测试): " EMAIL_CODE_EXPIRED
+EMAIL_CODE_EXPIRED="$(get_email_code "$EMAIL" "登录验证码")"
 WAIT_SECS="${EMAIL_CODE_EXPIRE_WAIT_SECS:-70}"
 echo "等待 ${WAIT_SECS}s 触发邮箱验证码过期..."
 sleep "$WAIT_SECS"
@@ -144,7 +167,7 @@ IFS='|' read -r CAPTCHA_ID CAPTCHA_ANSWER < <(get_captcha_and_answer "login_toke
 RAW="$(request_json POST '/api/v1/auth/login/start' "{\"account\":\"$USERNAME\",\"password\":\"$PASSWORD\",\"captcha_id\":\"$CAPTCHA_ID\",\"captcha_answer\":\"$CAPTCHA_ANSWER\"}")"
 assert_status "$RAW" "200" "login start for tokens"
 CHALLENGE_ID_OK="$(body_of "$RAW" | jq -r '.challenge_id')"
-read -r -p "输入有效登录验证码: " EMAIL_CODE_LOGIN_OK
+EMAIL_CODE_LOGIN_OK="$(get_email_code "$EMAIL" "登录验证码")"
 RAW="$(request_json POST '/api/v1/auth/login/verify' "{\"challenge_id\":\"$CHALLENGE_ID_OK\",\"email_code\":\"$EMAIL_CODE_LOGIN_OK\"}")"
 assert_status "$RAW" "200" "login verify ok"
 ACCESS_TOKEN="$(body_of "$RAW" | jq -r '.access_token')"

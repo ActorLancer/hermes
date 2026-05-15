@@ -224,6 +224,18 @@ pub trait ObjectStorage: Send + Sync {
         bucket: &str,
         key: &str,
     ) -> AppAssetResult<(Vec<u8>, String, String)>;
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> AppAssetResult<()> {
+        let _ = (bucket, key, bytes, content_type);
+        Err(crate::AppAssetError::ServiceUnavailable(
+            "object storage put_object not implemented".to_string(),
+        ))
+    }
 }
 
 #[async_trait]

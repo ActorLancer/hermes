@@ -141,6 +141,24 @@ impl ObjectStorage for S3ObjectStorage {
         let blake3_hex = blake3.finalize().to_hex().to_string();
         Ok((all_bytes, sha256_hex, blake3_hex))
     }
+
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> AppAssetResult<()> {
+        let mut req = self.client.put_object().bucket(bucket).key(key);
+        if let Some(ct) = content_type {
+            req = req.content_type(ct);
+        }
+        req.body(bytes.into()).send().await.map_err(|err| {
+            warn!(bucket, key, endpoint=%self.endpoint, error=%err, "put object failed");
+            AppAssetError::ServiceUnavailable(err.to_string())
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

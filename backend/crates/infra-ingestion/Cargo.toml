@@ -13,6 +13,7 @@ arrow-json.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
 calamine.workspace = true
+chrono.workspace = true
 csv.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -27,6 +28,5 @@ unicode-normalization.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 uuid.workspace = true
-serde_yaml.workspace = true
 yaml_serde.workspace = true
 hex.workspace = true

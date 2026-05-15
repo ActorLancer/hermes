@@ -18,6 +18,7 @@ pub struct ParquetWriteResult {
     pub row_count: usize,
     pub column_count: usize,
     pub parquet_bytes: u64,
+    pub parquet_data: Vec<u8>,
     pub schema_fingerprint: String,
 }
 
@@ -54,8 +55,6 @@ pub trait StandardizedWriter: Send + Sync {
         batches: RecordBatchStream,
     ) -> Result<Vec<ParquetWriteResult>, String>;
 }
-
-pub struct InMemoryParquetWriter;
 
 /// Set of reserved words for ClickHouse, Iceberg, PostgreSQL, and SQL.
 /// Columns matching these (case-insensitive) get a `_col` suffix appended.
