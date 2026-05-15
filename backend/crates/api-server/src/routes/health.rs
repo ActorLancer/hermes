@@ -69,15 +69,14 @@ pub async fn ready(State(state): State<AppState>) -> Json<ReadinessResponse> {
         state.config.lakehouse.clickhouse_url.trim_end_matches('/')
     ))
     .await;
-    let lakekeeper_ok = check_http_ok(&format!(
-        "{}/health",
-        state
-            .config
-            .lakehouse
-            .lakekeeper_catalog_url
-            .trim_end_matches('/')
-    ))
-    .await;
+    let lakekeeper_base = state
+        .config
+        .lakehouse
+        .lakekeeper_catalog_url
+        .trim_end_matches('/')
+        .trim_end_matches("/catalog")
+        .to_string();
+    let lakekeeper_ok = check_http_ok(&format!("{lakekeeper_base}/health")).await;
 
     let db_check = ServiceCheck {
         status: check_to_string(&db_result.status),
@@ -135,7 +134,10 @@ pub async fn ready(State(state): State<AppState>) -> Json<ReadinessResponse> {
 }
 
 async fn check_http_ok(url: &str) -> bool {
-    let client = reqwest::Client::new();
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
     match client.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();

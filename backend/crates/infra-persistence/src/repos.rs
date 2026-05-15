@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -427,18 +428,45 @@ impl AuthAuditRepository for SqlxAuthRepositories {
         failure_message: Option<&str>,
         metadata: Option<serde_json::Value>,
     ) -> AppAuthResult<()> {
+        let mut username: Option<String> = None;
+        let mut email_hash: Option<String> = None;
+        let mut role: Option<String> = None;
+        if let Some(uid) = user_id
+            && let Ok(Some(r)) = sqlx::query(
+                "SELECT username, email_normalized, role FROM users WHERE id = $1 LIMIT 1",
+            )
+            .bind(uid)
+            .fetch_optional(&self.pool)
+            .await
+        {
+            username = r.try_get("username").ok();
+            let email_normalized: Option<String> = r.try_get("email_normalized").ok();
+            role = r.try_get("role").ok();
+            if let Some(email) = email_normalized {
+                let mut hasher = Sha256::new();
+                hasher.update(email.as_bytes());
+                email_hash = Some(hex::encode(hasher.finalize()));
+            }
+        }
+        let session_id = metadata
+            .as_ref()
+            .and_then(|m| m.get("session_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|v| Uuid::parse_str(v).ok());
         sqlx::query(
             r#"
             INSERT INTO auth_audit_logs (
                 id, user_id, event_type, success,
+                username, email_hash, role, session_id,
                 failure_code, failure_message,
                 ip_address, user_agent, request_id,
                 metadata, created_at
             ) VALUES (
                 $1, $2, $3, $4,
-                $5, $6,
-                $7, $8, $9,
-                $10, NOW()
+                $5, $6, $7, $8,
+                $9, $10,
+                $11, $12, $13,
+                $14, NOW()
             )
             "#,
         )
@@ -446,6 +474,10 @@ impl AuthAuditRepository for SqlxAuthRepositories {
         .bind(user_id)
         .bind(event_type)
         .bind(success)
+        .bind(username)
+        .bind(email_hash)
+        .bind(role)
+        .bind(session_id)
         .bind(failure_code)
         .bind(failure_message)
         .bind(&context.ip_address)
@@ -1164,6 +1196,8 @@ fn map_asset_error(err: sqlx::Error) -> AppAssetError {
 }
 
 fn row_to_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<AssetSummary> {
+    let tags: sqlx::types::Json<Vec<String>> =
+        row.try_get("tags").map_err(|_| AppAssetError::Internal)?;
     Ok(AssetSummary {
         id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
         owner_user_id: row
@@ -1177,7 +1211,7 @@ fn row_to_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<AssetSumm
         category: row
             .try_get("category")
             .map_err(|_| AppAssetError::Internal)?,
-        tags: row.try_get("tags").map_err(|_| AppAssetError::Internal)?,
+        tags: tags.0,
         visibility: row
             .try_get("visibility")
             .map_err(|_| AppAssetError::Internal)?,
@@ -1451,6 +1485,8 @@ fn row_to_review_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewRe
 }
 
 fn row_to_public_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<PublicAssetSummary> {
+    let tags: sqlx::types::Json<Vec<String>> =
+        row.try_get("tags").map_err(|_| AppAssetError::Internal)?;
     Ok(PublicAssetSummary {
         id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
         slug: row.try_get("slug").map_err(|_| AppAssetError::Internal)?,
@@ -1461,7 +1497,7 @@ fn row_to_public_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<Pu
         category: row
             .try_get("category")
             .map_err(|_| AppAssetError::Internal)?,
-        tags: row.try_get("tags").map_err(|_| AppAssetError::Internal)?,
+        tags: tags.0,
         version_no: row
             .try_get("version_no")
             .map_err(|_| AppAssetError::Internal)?,
@@ -1694,7 +1730,7 @@ impl AssetRepository for SqlxAuthRepositories {
             RETURNING *
             "#,
         )
-        .bind(Uuid::now_v7())
+        .bind(input.file_id)
         .bind(input.asset_id)
         .bind(input.version_id)
         .bind(input.owner_user_id)
@@ -1756,7 +1792,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 detected_format = COALESCE($7, f.detected_format),
                 upload_status = 'completed',
                 uploaded_at = COALESCE(f.uploaded_at, NOW()),
-                completed_at = NOW()
+                completed_at = COALESCE(f.completed_at, NOW())
             FROM data_assets a
             WHERE f.id = $1
               AND a.id = f.asset_id
@@ -2440,7 +2476,7 @@ impl AssetEventPublisher for SqlxAuthRepositories {
         error_message: &str,
     ) -> AppAssetResult<()> {
         let event_id = Uuid::now_v7();
-        let subject = format!("hermes.{}.asset.ingestion.failed.v1", self.nats_environment);
+        let subject = format!("hermes.{}.file.ingestion.failed.v1", self.nats_environment);
         let payload = serde_json::json!({
             "asset_id": asset_id,
             "version_id": version_id,

@@ -251,3 +251,44 @@ impl From<CliOpenApiFormat> for OpenApiOutputFormat {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, CliOpenApiFormat, CliOutboxStatus, Commands, OutboxEventStatus};
+    use api_server::openapi::OpenApiOutputFormat;
+    use clap::Parser;
+
+    #[test]
+    fn parse_defaults_to_serve_when_no_subcommand() {
+        let cli = Cli::try_parse_from(["hermes-backend"]).expect("cli parse should succeed");
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn parse_outbox_list_command() {
+        let cli = Cli::try_parse_from([
+            "hermes-backend",
+            "outbox",
+            "list",
+            "--status",
+            "pending",
+            "--limit",
+            "20",
+        ])
+        .expect("cli parse should succeed");
+
+        assert!(matches!(cli.command, Some(Commands::Outbox(_))));
+    }
+
+    #[test]
+    fn status_and_openapi_enum_mappings_are_stable() {
+        assert!(matches!(
+            OutboxEventStatus::from(CliOutboxStatus::PublishFailed),
+            OutboxEventStatus::PublishFailed
+        ));
+        assert!(matches!(
+            OpenApiOutputFormat::from(CliOpenApiFormat::Yaml),
+            OpenApiOutputFormat::Yaml
+        ));
+    }
+}

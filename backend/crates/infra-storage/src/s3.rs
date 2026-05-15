@@ -123,3 +123,19 @@ impl ObjectStorage for S3ObjectStorage {
         Ok(body.into_bytes().to_vec())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use infra_config::AppConfig;
+
+    use super::S3ObjectStorage;
+
+    #[tokio::test]
+    async fn from_config_builds_storage_client() {
+        let cfg = AppConfig::load().expect("config should load");
+        let storage = S3ObjectStorage::from_config(&cfg)
+            .await
+            .expect("storage should be built from config");
+        assert!(!storage.endpoint.trim().is_empty());
+    }
+}

@@ -160,17 +160,18 @@ impl LakekeeperIcebergRegistrar {
     }
 
     async fn ensure_namespace(&self, namespace: &str) -> Result<(), AppAssetError> {
+        let warehouse_id = self.resolve_warehouse_id().await?;
         let url = format!(
-            "{}/v1/{}/namespaces/{}",
+            "{}/v1/{}/namespaces",
             self.catalog_url.trim_end_matches('/'),
-            self.warehouse_name,
-            namespace
+            warehouse_id
         );
         let resp = self
             .client
             .post(&url)
             .header("Content-Type", "application/json")
             .json(&serde_json::json!({
+                "namespace": [namespace],
                 "properties": {}
             }))
             .send()
@@ -195,15 +196,29 @@ impl LakekeeperIcebergRegistrar {
 
     async fn create_table_via_rest(
         &self,
+        warehouse_id: &str,
         namespace: &str,
         table_name: &str,
+        schema_json: &Value,
     ) -> Result<String, AppAssetError> {
         let url = format!(
             "{}/v1/{}/namespaces/{}/tables",
             self.catalog_url.trim_end_matches('/'),
-            self.warehouse_name,
+            warehouse_id,
             namespace
         );
+        let fields = schema_json
+            .get("fields")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_else(|| {
+                vec![serde_json::json!({
+                    "id": 1,
+                    "name": "value",
+                    "required": false,
+                    "type": "string"
+                })]
+            });
         let resp = self
             .client
             .post(&url)
@@ -213,10 +228,15 @@ impl LakekeeperIcebergRegistrar {
                 "schema": {
                     "type": "struct",
                     "schema-id": 0,
-                    "fields": []
+                    "identifier-field-ids": [],
+                    "fields": fields
                 },
                 "partition-spec": {
                     "spec-id": 0,
+                    "fields": []
+                },
+                "write-order": {
+                    "order-id": 0,
                     "fields": []
                 },
                 "properties": {
@@ -241,6 +261,53 @@ impl LakekeeperIcebergRegistrar {
             )))
         }
     }
+
+    async fn resolve_warehouse_id(&self) -> Result<String, AppAssetError> {
+        if uuid::Uuid::parse_str(&self.warehouse_name).is_ok() {
+            return Ok(self.warehouse_name.clone());
+        }
+
+        #[derive(Deserialize)]
+        struct WarehousesResp {
+            warehouses: Vec<WarehouseItem>,
+        }
+        #[derive(Deserialize)]
+        struct WarehouseItem {
+            id: String,
+            name: String,
+        }
+
+        let manage_base = self
+            .catalog_url
+            .trim_end_matches('/')
+            .trim_end_matches("/catalog");
+        let url = format!("{manage_base}/management/v1/warehouse");
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            warn!(error = %e, "lakekeeper warehouse list request failed");
+            AppAssetError::ServiceUnavailable(format!("iceberg warehouse resolve: {e}"))
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            warn!(status = %status, body = %body, "lakekeeper warehouse list failed");
+            return Err(AppAssetError::ServiceUnavailable(format!(
+                "iceberg warehouse resolve returned {status}: {body}"
+            )));
+        }
+        let body: WarehousesResp = resp.json().await.map_err(|e| {
+            AppAssetError::ServiceUnavailable(format!("iceberg warehouse resolve decode: {e}"))
+        })?;
+        let by_name = body
+            .warehouses
+            .iter()
+            .find(|w| w.name == self.warehouse_name)
+            .map(|w| w.id.clone());
+        by_name
+            .or_else(|| body.warehouses.first().map(|w| w.id.clone()))
+            .ok_or(AppAssetError::ServiceUnavailable(
+                "iceberg warehouse not found".to_string(),
+            ))
+    }
 }
 
 #[async_trait]
@@ -258,8 +325,10 @@ impl IcebergRegistrar for LakekeeperIcebergRegistrar {
         let (namespace, table_name, table_identifier) =
             Self::build_table_identifier(owner_user_id, asset_id, version_no, logical_table_name);
 
+        let warehouse_id = self.resolve_warehouse_id().await?;
         self.ensure_namespace(&namespace).await?;
-        self.create_table_via_rest(&namespace, &table_name).await?;
+        self.create_table_via_rest(&warehouse_id, &namespace, &table_name, _schema_json)
+            .await?;
 
         Ok(IcebergTableRef {
             catalog_name: "lakekeeper".to_string(),
@@ -276,5 +345,56 @@ impl IcebergRegistrar for LakekeeperIcebergRegistrar {
             clickhouse_table_expr: table_identifier,
             registered_at: OffsetDateTime::now_utc(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IcebergRegistrar, NoopIcebergRegistrar, PartitionStrategy};
+
+    #[test]
+    fn partition_strategy_metadata_is_stable() {
+        assert_eq!(PartitionStrategy::NoPartition.as_str(), "no_partition");
+        assert_eq!(PartitionStrategy::IngestDate.as_str(), "ingest_date");
+        assert_eq!(PartitionStrategy::AutoDetect.as_str(), "auto_detect");
+        assert_eq!(PartitionStrategy::UserDefined.as_str(), "user_defined");
+        assert_eq!(
+            PartitionStrategy::NoPartition.partition_spec_fields().len(),
+            0
+        );
+        assert_eq!(
+            PartitionStrategy::IngestDate.partition_spec_fields().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn noop_registrar_returns_consistent_identifier() {
+        let registrar = NoopIcebergRegistrar {
+            catalog_name: "catalog-dev".to_string(),
+            warehouse_name: "warehouse-dev".to_string(),
+            clickhouse_database: "default".to_string(),
+        };
+        let owner = uuid::Uuid::now_v7();
+        let asset = uuid::Uuid::now_v7();
+        let result = registrar
+            .register_table(
+                owner,
+                asset,
+                3,
+                "orders",
+                "lakehouse/orders.parquet",
+                &serde_json::json!({}),
+                PartitionStrategy::IngestDate,
+            )
+            .await
+            .expect("noop register should succeed");
+
+        assert_eq!(result.catalog_name, "catalog-dev");
+        assert_eq!(result.warehouse_name, "warehouse-dev");
+        assert_eq!(result.clickhouse_database, "default");
+        assert!(result.namespace.contains(&owner.simple().to_string()));
+        assert!(result.table_name.contains("orders"));
+        assert_eq!(result.table_location, "lakehouse/orders.parquet");
     }
 }

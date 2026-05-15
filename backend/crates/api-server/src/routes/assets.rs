@@ -3,11 +3,13 @@ use app_assets::{
     CreateAssetVersionRequest, CreateUploadUrlRequest, IngestionJobSummary, PublicAssetSummary,
     QualityProfileSummary, RejectReviewRequest, TableSummary, UpdateAssetRequest,
 };
+use app_authz::AuthorizationService;
 use axum::{
     Json, Router,
     extract::{Path, State},
     routing::{get, post},
 };
+use domain_authz::{Actor, AuthzError, AuthzRequest, ResourceKind, ResourceRef, RoleCode};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -119,12 +121,60 @@ fn asset_service(state: &AppState) -> Result<&app_assets::AssetService, ApiError
         .ok_or(ApiError::InternalServerError)
 }
 
+fn to_actor(user: &app_auth::CurrentUser) -> Actor {
+    Actor {
+        user_id: user.user_id,
+        roles: vec![match user.role {
+            domain_user::UserRole::Buyer => RoleCode::Buyer,
+            domain_user::UserRole::Seller => RoleCode::Seller,
+            domain_user::UserRole::Admin => RoleCode::Admin,
+        }],
+        is_active: user.status == "active",
+        is_email_verified: user.email_verified,
+    }
+}
+
+fn map_authz_error(err: AuthzError) -> ApiError {
+    match err {
+        AuthzError::Unauthorized => ApiError::unauthorized("authentication required"),
+        AuthzError::Forbidden(reason) => {
+            ApiError::forbidden("forbidden").with_details(serde_json::json!({
+                "reason": reason,
+            }))
+        }
+        AuthzError::UnknownPermission(reason) => ApiError::bad_request(reason),
+        AuthzError::ResourceNotFoundOrHidden => ApiError::not_found("not found"),
+        AuthzError::RepositoryError(_) | AuthzError::CacheError(_) => ApiError::InternalServerError,
+    }
+}
+
+async fn require_permission(
+    state: &AppState,
+    user: &app_auth::CurrentUser,
+    action: &str,
+    kind: ResourceKind,
+    id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    state
+        .authz_service
+        .require(AuthzRequest {
+            actor: Some(to_actor(user)),
+            action: action.to_string(),
+            resource: ResourceRef { kind, id },
+            context: None,
+            request_id: None,
+        })
+        .await
+        .map_err(map_authz_error)
+}
+
 #[utoipa::path(post, path = "/api/v1/seller/assets", tag = "assets", security(("bearerAuth" = [])), request_body = CreateAssetRequest, responses((status = 200, body = AssetSummary)))]
 pub async fn create_asset(
     State(state): State<AppState>,
     SellerUser(user): SellerUser,
     Json(req): Json<CreateAssetRequest>,
 ) -> Result<Json<AssetSummary>, ApiError> {
+    require_permission(&state, &user, "asset:create", ResourceKind::Asset, None).await?;
     let svc = asset_service(&state)?;
     let out = svc
         .create_asset(user.user_id, req)
@@ -138,6 +188,7 @@ pub async fn list_assets(
     State(state): State<AppState>,
     SellerUser(user): SellerUser,
 ) -> Result<Json<Vec<AssetSummary>>, ApiError> {
+    require_permission(&state, &user, "asset:read_own", ResourceKind::Asset, None).await?;
     let svc = asset_service(&state)?;
     let out = svc
         .list_assets(user.user_id)
@@ -152,6 +203,14 @@ pub async fn get_asset(
     SellerUser(user): SellerUser,
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<AssetSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:read_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     let out = svc
         .get_asset(user.user_id, asset_id)
@@ -167,6 +226,14 @@ pub async fn update_asset(
     Path(asset_id): Path<Uuid>,
     Json(req): Json<UpdateAssetRequest>,
 ) -> Result<Json<AssetSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:update_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     let out = svc
         .update_asset(user.user_id, asset_id, req)
@@ -182,6 +249,14 @@ pub async fn create_version(
     Path(asset_id): Path<Uuid>,
     Json(req): Json<CreateAssetVersionRequest>,
 ) -> Result<Json<AssetVersionSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:update_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.create_version(user.user_id, asset_id, req)
@@ -196,6 +271,14 @@ pub async fn list_versions(
     SellerUser(user): SellerUser,
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<Vec<AssetVersionSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:read_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.list_versions(user.user_id, asset_id)
@@ -210,6 +293,14 @@ pub async fn get_version(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<AssetVersionSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:read_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.get_version(user.user_id, asset_id, version_id)
@@ -225,6 +316,14 @@ pub async fn create_upload_url(
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<CreateUploadUrlRequest>,
 ) -> Result<Json<app_assets::UploadUrlResponse>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset_file:upload_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.create_upload_url(user.user_id, asset_id, version_id, req)
@@ -240,6 +339,14 @@ pub async fn complete_upload(
     Path((asset_id, version_id, file_id)): Path<(Uuid, Uuid, Uuid)>,
     Json(req): Json<CompleteUploadRequestDto>,
 ) -> Result<Json<app_assets::AssetFileSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset_file:upload_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.complete_upload(
@@ -260,6 +367,14 @@ pub async fn list_files(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<app_assets::AssetFileSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset_file:read_metadata_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.list_files(user.user_id, asset_id, version_id)
@@ -274,6 +389,14 @@ pub async fn list_ingestion_jobs(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<IngestionJobSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset_file:read_metadata_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.list_ingestion_jobs(user.user_id, asset_id, version_id)
@@ -288,6 +411,14 @@ pub async fn list_tables(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<TableSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset_file:read_metadata_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.list_tables(user.user_id, asset_id, version_id)
@@ -302,6 +433,14 @@ pub async fn get_table(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id, table_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<TableSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset_file:read_metadata_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.get_table(user.user_id, asset_id, version_id, table_id)
@@ -316,6 +455,14 @@ pub async fn get_quality_profile(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<QualityProfileSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "quality_profile:read_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.get_quality_profile(user.user_id, asset_id, version_id)
@@ -330,6 +477,14 @@ pub async fn submit_review(
     SellerUser(user): SellerUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:submit_review_own",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.submit_review(user.user_id, asset_id, version_id)
@@ -341,8 +496,16 @@ pub async fn submit_review(
 #[utoipa::path(get, path = "/api/v1/admin/assets/review-queue", tag = "assets", security(("bearerAuth" = [])), responses((status = 200, body = [app_assets::ReviewRecordSummary])))]
 pub async fn review_queue(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
 ) -> Result<Json<Vec<app_assets::ReviewRecordSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &admin,
+        "asset:read_review_metadata",
+        ResourceKind::Asset,
+        None,
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.list_review_queue().await.map_err(map_asset_error)?,
@@ -352,9 +515,17 @@ pub async fn review_queue(
 #[utoipa::path(get, path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/review", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), responses((status = 200, body = app_assets::ReviewRecordSummary)))]
 pub async fn get_review(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+    require_permission(
+        &state,
+        &admin,
+        "asset:read_review_metadata",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.get_review(asset_id, version_id)
@@ -369,6 +540,14 @@ pub async fn approve_review(
     AdminUser(admin): AdminUser,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+    require_permission(
+        &state,
+        &admin,
+        "asset:approve",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.approve_review(admin.user_id, asset_id, version_id)
@@ -384,6 +563,14 @@ pub async fn reject_review(
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RejectReviewRequest>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+    require_permission(
+        &state,
+        &admin,
+        "asset:reject",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.reject_review(admin.user_id, asset_id, version_id, req)
@@ -398,6 +585,14 @@ pub async fn suspend_asset(
     AdminUser(admin): AdminUser,
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<AssetSummary>, ApiError> {
+    require_permission(
+        &state,
+        &admin,
+        "asset:suspend",
+        ResourceKind::Asset,
+        Some(asset_id),
+    )
+    .await?;
     let svc = asset_service(&state)?;
     Ok(Json(
         svc.suspend_asset(admin.user_id, asset_id)

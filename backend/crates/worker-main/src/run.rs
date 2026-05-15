@@ -1,4 +1,6 @@
-// TODO: 后期将轮询优化为推送并并保留轮训超时作为保底
+// Phase-4 optimization note:
+// Current implementation uses polling; future rollout can add push-triggered
+// relay via Postgres LISTEN/NOTIFY while keeping timeout polling as fallback.
 //
 // 下面是技术实现参考方案：
 // 推送方案是用 Postgres `LISTEN/NOTIFY`：
@@ -196,7 +198,16 @@ pub async fn run_embedded(
             .map_err(anyhow::Error::msg)?;
     }
 
-    let consumer = consumer_name.unwrap_or_else(|| config.worker.consumer.clone());
+    let consumer_names: Vec<String> = if let Some(name) = consumer_name {
+        vec![name]
+    } else if role == WorkerRole::All {
+        default_consumers(&env, &events_stream_name)
+            .into_iter()
+            .map(|c| c.durable_name)
+            .collect()
+    } else {
+        vec![config.worker.consumer.clone()]
+    };
 
     let health_state = HealthState {
         metrics: metrics.clone(),
@@ -248,11 +259,14 @@ pub async fn run_embedded(
     let nats_consumer = nats.clone();
     let registry_consumer = registry.clone();
     let metrics_consumer = metrics.clone();
-    let runtime_cfg = ConsumerRuntimeConfig {
-        stream_name: events_stream_name,
-        consumer_name: consumer,
-        max_messages: config.worker.batch_size as usize,
-    };
+    let runtime_cfgs: Vec<ConsumerRuntimeConfig> = consumer_names
+        .into_iter()
+        .map(|consumer_name| ConsumerRuntimeConfig {
+            stream_name: events_stream_name.clone(),
+            consumer_name,
+            max_messages: config.worker.batch_size as usize,
+        })
+        .collect();
 
     let pool_dlq = pool.clone();
     let nats_dlq = nats.clone();
@@ -279,15 +293,17 @@ pub async fn run_embedded(
 
         if role.includes_consumer() && config.worker.enabled {
             let concurrency = config.worker.concurrency.max(1) as usize;
-            let mut tasks = Vec::with_capacity(concurrency);
-            for _ in 0..concurrency {
-                tasks.push(run_consumer_loop_once(
-                    &pool_consumer,
-                    &nats_consumer,
-                    &registry_consumer,
-                    &metrics_consumer,
-                    &runtime_cfg,
-                ));
+            let mut tasks = Vec::with_capacity(concurrency * runtime_cfgs.len());
+            for runtime_cfg in &runtime_cfgs {
+                for _ in 0..concurrency {
+                    tasks.push(run_consumer_loop_once(
+                        &pool_consumer,
+                        &nats_consumer,
+                        &registry_consumer,
+                        &metrics_consumer,
+                        runtime_cfg,
+                    ));
+                }
             }
             for res in join_all(tasks).await {
                 if let Err(e) = res {
@@ -443,4 +459,45 @@ async fn metrics_handler(axum::extract::State(state): axum::extract::State<Healt
     WorkerMetrics::set(&state.metrics.nats_consumer_lag, lag_total);
 
     state.metrics.render_prometheus()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkerRole, default_consumers, default_event_subjects};
+
+    #[test]
+    fn worker_role_inclusion_matrix_is_correct() {
+        assert!(WorkerRole::Relay.includes_relay());
+        assert!(!WorkerRole::Relay.includes_consumer());
+        assert!(!WorkerRole::Relay.includes_dlq());
+
+        assert!(!WorkerRole::Consumer.includes_relay());
+        assert!(WorkerRole::Consumer.includes_consumer());
+        assert!(!WorkerRole::Consumer.includes_dlq());
+
+        assert!(!WorkerRole::Dlq.includes_relay());
+        assert!(!WorkerRole::Dlq.includes_consumer());
+        assert!(WorkerRole::Dlq.includes_dlq());
+
+        assert!(WorkerRole::All.includes_relay());
+        assert!(WorkerRole::All.includes_consumer());
+        assert!(WorkerRole::All.includes_dlq());
+    }
+
+    #[test]
+    fn event_subjects_and_consumers_are_namespace_scoped() {
+        let env = "itest";
+        let stream = "HERMES_EVENTS";
+        let subjects = default_event_subjects(env);
+        assert_eq!(subjects.len(), 6);
+        assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
+
+        let consumers = default_consumers(env, stream);
+        assert_eq!(consumers.len(), 6);
+        assert!(
+            consumers
+                .iter()
+                .all(|c| c.stream == stream && c.filter_subject.starts_with("hermes.itest."))
+        );
+    }
 }

@@ -30,6 +30,3 @@ uuid.workspace = true
 serde_yaml.workspace = true
 yaml_serde.workspace = true
 hex.workspace = true
-
-[dev-dependencies]
-zip.workspace = true

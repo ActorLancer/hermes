@@ -275,7 +275,7 @@ async fn shutdown_signal(state: AppState) {
             .await;
     };
 
-    // TODO: 多平台优化
+    // Non-Unix fallback keeps graceful shutdown behavior via Ctrl+C.
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 

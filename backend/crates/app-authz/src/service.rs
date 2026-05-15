@@ -1,6 +1,11 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
@@ -12,6 +17,9 @@ use domain_authz::{
 };
 
 use crate::ports::{AuthzCache, AuthzRepository, DecisionLogInput, ResourceResolver};
+
+static DECISION_CACHE: Lazy<Mutex<HashMap<String, (AuthzDecision, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[async_trait]
 pub trait AuthorizationService: Send + Sync {
@@ -30,19 +38,6 @@ pub struct PermissionSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoleAssignmentView {
     pub role_code: RoleCode,
-}
-
-#[derive(Clone, Default)]
-pub struct StubAssetResourceResolver;
-
-#[async_trait]
-impl ResourceResolver for StubAssetResourceResolver {
-    async fn resolve(
-        &self,
-        _resource: &domain_authz::ResourceRef,
-    ) -> Result<ResourceContext, AuthzError> {
-        Err(AuthzError::ResourceNotFoundOrHidden)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -78,6 +73,45 @@ pub struct DefaultAuthorizationService {
 }
 
 impl DefaultAuthorizationService {
+    fn decision_cache_key(&self, req: &AuthzRequest, actor: &Actor, policy_version: i64) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            actor.user_id,
+            actor.is_active,
+            actor.is_email_verified,
+            policy_version,
+            req.action,
+            req.resource.kind.as_str(),
+            req.resource.id.map(|id| id.to_string()).unwrap_or_default(),
+        )
+    }
+
+    fn get_cached_decision(&self, key: &str) -> Option<AuthzDecision> {
+        if !self.decision_cache_enabled {
+            return None;
+        }
+        let mut guard = DECISION_CACHE.lock().expect("decision cache lock");
+        let now = Instant::now();
+        if let Some((decision, expires_at)) = guard.get(key).cloned() {
+            if now <= expires_at {
+                return Some(decision);
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    fn cache_decision(&self, key: &str, decision: AuthzDecision) {
+        if !self.decision_cache_enabled {
+            return;
+        }
+        let ttl = Duration::from_secs(self.decision_cache_ttl_seconds.max(1));
+        DECISION_CACHE
+            .lock()
+            .expect("decision cache lock")
+            .insert(key.to_string(), (decision, Instant::now() + ttl));
+    }
+
     pub async fn get_user_permission_snapshot(
         &self,
         user_id: Uuid,
@@ -315,9 +349,16 @@ impl AuthorizationService for DefaultAuthorizationService {
         }
 
         let version = self.policy_version().await?;
+        let cache_key = self.decision_cache_key(&req, &actor, version);
+        if let Some(cached) = self.get_cached_decision(&cache_key) {
+            self.maybe_log(&actor, &req, &cached).await;
+            return Ok(cached);
+        }
+
         let roles = self.load_roles(actor.user_id, version).await?;
         if roles.is_empty() {
             let decision = AuthzDecision::deny("no_active_role", None);
+            self.cache_decision(&cache_key, decision.clone());
             self.maybe_log(&actor, &req, &decision).await;
             return Ok(decision);
         }
@@ -327,6 +368,7 @@ impl AuthorizationService for DefaultAuthorizationService {
 
         if !permission_set.contains(req.action.as_str()) {
             let decision = AuthzDecision::deny("permission_missing", None);
+            self.cache_decision(&cache_key, decision.clone());
             self.maybe_log(&actor, &req, &decision).await;
             return Ok(decision);
         }
@@ -341,12 +383,14 @@ impl AuthorizationService for DefaultAuthorizationService {
                 "admin_raw_data_forbidden",
                 Some("admin cannot download raw data".to_string()),
             );
+            self.cache_decision(&cache_key, decision.clone());
             self.maybe_log(&actor, &req, &decision).await;
             return Ok(decision);
         }
 
         if req.resource.id.is_none() {
             let decision = AuthzDecision::allow("rbac_allow");
+            self.cache_decision(&cache_key, decision.clone());
             self.maybe_log(&actor, &req, &decision).await;
             return Ok(decision);
         }
@@ -354,6 +398,7 @@ impl AuthorizationService for DefaultAuthorizationService {
         if let Some(context) = self.load_resource_context(&req).await? {
             if Self::state_guard_denies(&context, &req.action) {
                 let decision = AuthzDecision::deny("resource_state_forbidden", None);
+                self.cache_decision(&cache_key, decision.clone());
                 self.maybe_log(&actor, &req, &decision).await;
                 return Ok(decision);
             }
@@ -363,6 +408,7 @@ impl AuthorizationService for DefaultAuthorizationService {
                 && context.owner_user_id != Some(actor.user_id)
             {
                 let decision = AuthzDecision::deny("resource_owner_mismatch", None);
+                self.cache_decision(&cache_key, decision.clone());
                 self.maybe_log(&actor, &req, &decision).await;
                 return Ok(decision);
             }
@@ -374,6 +420,7 @@ impl AuthorizationService for DefaultAuthorizationService {
                     "admin_raw_data_forbidden",
                     Some("admin cannot access raw data sensitivity resources".to_string()),
                 );
+                self.cache_decision(&cache_key, decision.clone());
                 self.maybe_log(&actor, &req, &decision).await;
                 return Ok(decision);
             }
@@ -427,20 +474,24 @@ impl AuthorizationService for DefaultAuthorizationService {
 
                 if grant_allow {
                     let decision = AuthzDecision::allow("resource_grant_allow");
+                    self.cache_decision(&cache_key, decision.clone());
                     self.maybe_log(&actor, &req, &decision).await;
                     return Ok(decision);
                 }
             }
             // All resource-level checks passed (state guard, ownership, sensitivity).
             let decision = AuthzDecision::allow("rbac_allow");
+            self.cache_decision(&cache_key, decision.clone());
             self.maybe_log(&actor, &req, &decision).await;
             return Ok(decision);
         }
 
-        Ok(AuthzDecision::deny(
+        let decision = AuthzDecision::deny(
             "no_matching_rule",
             Some("no authorization rule granted access".to_string()),
-        ))
+        );
+        self.cache_decision(&cache_key, decision.clone());
+        Ok(decision)
     }
 
     async fn require(&self, req: AuthzRequest) -> Result<(), AuthzError> {

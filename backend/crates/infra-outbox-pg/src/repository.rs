@@ -598,6 +598,8 @@ pub fn relay_backoff(attempts: i32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use app_outbox::{OutboxSeaOrmWriter, OutboxWriter};
     use infra_config::AppConfig;
@@ -741,5 +743,163 @@ mod tests {
 
         let event = repo.get_outbox_event(id).await.expect("query");
         assert!(event.is_none());
+    }
+
+    #[tokio::test]
+    async fn claim_pending_batch_uses_skip_locked_between_workers() {
+        let cfg = AppConfig::load().expect("config");
+        let db = connect_database(&cfg.database).await.expect("db");
+        run_migrations(&db.orm).await.expect("migrations");
+        let pool = db.sqlx.expect("sqlx enabled");
+        let repo = PgOutboxRepository::new(pool.clone());
+
+        for suffix in ["a", "b"] {
+            let mut tx = pool.begin().await.expect("begin");
+            repo.append_in_tx(
+                &mut tx,
+                NewOutboxEvent {
+                    event_type: format!("test.claim.{suffix}"),
+                    event_version: 1,
+                    subject: "hermes.dev.test.claim.v1".to_string(),
+                    aggregate_type: None,
+                    aggregate_id: None,
+                    actor_user_id: None,
+                    correlation_id: Some(format!("claim-{suffix}-{}", Uuid::now_v7())),
+                    causation_id: None,
+                    payload: serde_json::json!({ "suffix": suffix }),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("append");
+            tx.commit().await.expect("commit");
+        }
+
+        let (r1, r2) = tokio::join!(
+            repo.claim_pending_batch(1, "worker-a"),
+            repo.claim_pending_batch(1, "worker-b")
+        );
+        let mut ids = HashSet::new();
+        for row in r1
+            .expect("worker-a claim should succeed")
+            .into_iter()
+            .chain(r2.expect("worker-b claim should succeed").into_iter())
+        {
+            assert!(ids.insert(row.id), "claimed event id should be unique");
+        }
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mark_discarded_creates_dead_letter_record() {
+        let cfg = AppConfig::load().expect("config");
+        let db = connect_database(&cfg.database).await.expect("db");
+        run_migrations(&db.orm).await.expect("migrations");
+        let pool = db.sqlx.expect("sqlx enabled");
+        let repo = PgOutboxRepository::new(pool.clone());
+
+        let mut tx = pool.begin().await.expect("begin");
+        let event_id = repo
+            .append_in_tx(
+                &mut tx,
+                NewOutboxEvent {
+                    event_type: "test.dlq".to_string(),
+                    event_version: 1,
+                    subject: "hermes.dev.test.dlq.v1".to_string(),
+                    aggregate_type: None,
+                    aggregate_id: None,
+                    actor_user_id: None,
+                    correlation_id: Some(format!("dlq-{}", Uuid::now_v7())),
+                    causation_id: None,
+                    payload: serde_json::json!({ "kind": "dlq" }),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("append");
+        tx.commit().await.expect("commit");
+
+        let event = repo
+            .get_outbox_event(event_id)
+            .await
+            .expect("query")
+            .expect("event should exist");
+        repo.mark_discarded_and_dead_letter(&event, "max attempts reached")
+            .await
+            .expect("mark discarded should succeed");
+
+        let status: String =
+            sqlx::query_scalar("SELECT status::text FROM outbox_events WHERE id = $1")
+                .bind(event_id)
+                .fetch_one(&pool)
+                .await
+                .expect("query outbox status");
+        assert_eq!(status, "discarded");
+
+        let dlq_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM dead_letter_events WHERE original_event_id = $1",
+        )
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query dlq count");
+        assert_eq!(dlq_count, 1);
+    }
+
+    #[tokio::test]
+    async fn claim_dlq_for_replay_allows_only_single_winner() {
+        let cfg = AppConfig::load().expect("config");
+        let db = connect_database(&cfg.database).await.expect("db");
+        run_migrations(&db.orm).await.expect("migrations");
+        let pool = db.sqlx.expect("sqlx enabled");
+        let repo = PgOutboxRepository::new(pool.clone());
+
+        let mut tx = pool.begin().await.expect("begin");
+        let event_id = repo
+            .append_in_tx(
+                &mut tx,
+                NewOutboxEvent {
+                    event_type: "test.dlq.replay".to_string(),
+                    event_version: 1,
+                    subject: "hermes.dev.test.dlq.replay.v1".to_string(),
+                    aggregate_type: None,
+                    aggregate_id: None,
+                    actor_user_id: None,
+                    correlation_id: Some(format!("dlq-replay-{}", Uuid::now_v7())),
+                    causation_id: None,
+                    payload: serde_json::json!({ "kind": "dlq-replay" }),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("append");
+        tx.commit().await.expect("commit");
+
+        let event = repo
+            .get_outbox_event(event_id)
+            .await
+            .expect("query")
+            .expect("event should exist");
+        repo.mark_discarded_and_dead_letter(&event, "simulate failure")
+            .await
+            .expect("mark discarded");
+
+        let dlq_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM dead_letter_events WHERE original_event_id = $1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query dlq id");
+
+        let (c1, c2) = tokio::join!(
+            repo.claim_dlq_for_replay(dlq_id),
+            repo.claim_dlq_for_replay(dlq_id)
+        );
+        let winners = [c1.expect("claim1"), c2.expect("claim2")]
+            .into_iter()
+            .filter(Option::is_some)
+            .count();
+        assert_eq!(winners, 1, "only one concurrent claim should win");
     }
 }

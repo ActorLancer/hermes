@@ -38,7 +38,7 @@ pub fn make_http_span(request: &Request<Body>) -> Span {
         latency_us = Empty,     // 动态填充，业务逻辑中记录
         error_class = Empty,
         error_message = Empty,
-        // TODO: 后期业务逻辑需要动态填充字段信息
+        // Reserved for business middleware that injects actor and tenant context.
         user_id = Empty,
         tenant_id = Empty,
         role = Empty,

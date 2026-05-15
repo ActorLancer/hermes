@@ -93,7 +93,7 @@ fn apply_timezone_for_file_rotation(config: &LoggingConfig) {
         std::env::set_var("TZ", &config.timezone);
     }
 
-    // TODO: 在非 Unix 系统上，不设置 `TZ` 环境变量，避免影响日志轮转
+    // Non-Unix platforms keep process env untouched for safer log rotation behavior.
     #[cfg(not(unix))]
     let _ = config;
 }

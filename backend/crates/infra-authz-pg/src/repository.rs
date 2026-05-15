@@ -739,12 +739,13 @@ impl AuthzRepository for PgAuthzRepository {
 
 #[cfg(test)]
 mod tests {
-    use app_authz::AuthzRepository;
+    use app_authz::{AuthzRepository, DecisionLogInput, PolicyMutationInput};
     use infra_config::AppConfig;
-    use infra_db::connect_database;
+    use infra_db::{connect_database, run_migrations};
+    use sqlx::Row;
 
     use super::PgAuthzRepository;
-    use domain_authz::RoleCode;
+    use domain_authz::{AuthzError, ResourceKind, RoleCode};
     use uuid::Uuid;
 
     async fn repo() -> PgAuthzRepository {
@@ -752,6 +753,9 @@ mod tests {
         let db = connect_database(&cfg.database)
             .await
             .expect("db connect should succeed");
+        run_migrations(&db.orm)
+            .await
+            .expect("migrations should run");
         let pool = db.sqlx.expect("sqlx enabled");
         PgAuthzRepository::new(pool, cfg.nats.environment)
     }
@@ -865,5 +869,145 @@ mod tests {
             ResourceKind::Audit
         );
         assert!(PgAuthzRepository::parse_resource_kind("nonexistent").is_err());
+    }
+
+    #[tokio::test]
+    async fn resource_grant_crud_roundtrip() {
+        let repo = repo().await;
+        let actor_id = Uuid::now_v7();
+        let target_user_id = Uuid::now_v7();
+        let asset_id = Uuid::now_v7();
+        let pool = repo.pool.clone();
+
+        sqlx::query(
+            "INSERT INTO users (id, username, email, email_normalized, display_name, role, status, email_verified_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'admin','active',now(),now(),now())",
+        )
+        .bind(actor_id)
+        .bind(format!("admin_{actor_id}"))
+        .bind(format!("admin_{actor_id}@example.com"))
+        .bind(format!("admin_{actor_id}@example.com"))
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .expect("insert actor user");
+
+        sqlx::query(
+            "INSERT INTO users (id, username, email, email_normalized, display_name, role, status, email_verified_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'buyer','active',now(),now(),now())",
+        )
+        .bind(target_user_id)
+        .bind(format!("buyer_{target_user_id}"))
+        .bind(format!("buyer_{target_user_id}@example.com"))
+        .bind(format!("buyer_{target_user_id}@example.com"))
+        .bind("buyer")
+        .execute(&pool)
+        .await
+        .expect("insert target user");
+
+        repo.grant_resource(PolicyMutationInput {
+            actor_user_id: actor_id,
+            target_user_id: Some(target_user_id),
+            role_code: None,
+            resource_kind: Some(ResourceKind::Asset),
+            resource_id: Some(asset_id),
+            reason: Some("grant for test".to_string()),
+        })
+        .await
+        .expect("grant should succeed");
+
+        let grants = repo
+            .load_resource_grants(ResourceKind::Asset, asset_id)
+            .await
+            .expect("load grants");
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].principal_user_id, Some(target_user_id));
+
+        repo.revoke_resource_grant(PolicyMutationInput {
+            actor_user_id: actor_id,
+            target_user_id: Some(target_user_id),
+            role_code: None,
+            resource_kind: Some(ResourceKind::Asset),
+            resource_id: Some(asset_id),
+            reason: Some("revoke for test".to_string()),
+        })
+        .await
+        .expect("revoke should succeed");
+
+        let grants_after = repo
+            .load_resource_grants(ResourceKind::Asset, asset_id)
+            .await
+            .expect("load grants after revoke");
+        assert!(grants_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn decision_log_persists_requested_fields() {
+        let repo = repo().await;
+        let actor_id = Uuid::now_v7();
+        let resource_id = Uuid::now_v7();
+        let request_id = format!("req-{}", Uuid::now_v7());
+
+        repo.insert_decision_log(DecisionLogInput {
+            decision: "deny",
+            reason_code: "resource_owner_mismatch".to_string(),
+            reason_detail: Some("ownership check failed".to_string()),
+            actor_user_id: Some(actor_id),
+            actor_roles: vec!["buyer".to_string()],
+            action: "asset:update_own".to_string(),
+            resource_kind: Some("asset".to_string()),
+            resource_id: Some(resource_id),
+            request_id: Some(request_id.clone()),
+            correlation_id: Some("corr-1".to_string()),
+            metadata: serde_json::json!({"source":"test"}),
+        })
+        .await
+        .expect("insert decision log");
+
+        let row = sqlx::query(
+            "SELECT decision::text, reason_code, actor_user_id, action, resource_id, request_id FROM authz_decision_logs WHERE request_id = $1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&request_id)
+        .fetch_one(&repo.pool)
+        .await
+        .expect("query decision log");
+
+        let decision: String = row.get("decision");
+        let reason_code: Option<String> = row.get("reason_code");
+        let action: String = row.get("action");
+        assert_eq!(decision, "deny");
+        assert_eq!(reason_code.as_deref(), Some("resource_owner_mismatch"));
+        assert_eq!(action, "asset:update_own");
+    }
+
+    #[tokio::test]
+    async fn revoke_last_admin_is_blocked() {
+        let repo = repo().await;
+        let mut tx = repo.pool.begin().await.expect("begin tx");
+        let last_admin_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, username, email, email_normalized, display_name, role, status, email_verified_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,'admin','active',now(),now(),now())",
+        )
+        .bind(last_admin_id)
+        .bind(format!("last_admin_{last_admin_id}"))
+        .bind(format!("last_admin_{last_admin_id}@example.com"))
+        .bind(format!("last_admin_{last_admin_id}@example.com"))
+        .bind("last_admin")
+        .execute(&mut *tx)
+        .await
+        .expect("insert last admin");
+
+        sqlx::query(
+            "UPDATE users SET status = 'disabled', updated_at = now() WHERE role = 'admin' AND id <> $1",
+        )
+        .bind(last_admin_id)
+        .execute(&mut *tx)
+        .await
+        .expect("disable other admins");
+
+        let err = PgAuthzRepository::ensure_not_last_admin(&mut tx, last_admin_id)
+            .await
+            .expect_err("last admin guard should reject");
+        assert!(matches!(err, AuthzError::Forbidden(_)));
+
+        tx.rollback().await.expect("rollback");
     }
 }

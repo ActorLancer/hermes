@@ -1,4 +1,8 @@
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Instant};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_nats::jetstream::{AckKind, consumer};
 use domain_events::EventEnvelope;
@@ -45,6 +49,7 @@ pub async fn run_consumer_loop_once(
     let mut messages = consumer
         .fetch()
         .max_messages(cfg.max_messages)
+        .expires(Duration::from_millis(500))
         .messages()
         .await
         .map_err(|e| WorkerError::Nats(e.to_string()))?;

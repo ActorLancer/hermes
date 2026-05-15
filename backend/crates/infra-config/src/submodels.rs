@@ -223,9 +223,9 @@ pub struct AuthzConfig {
     pub cache_user_roles_ttl_seconds: u64,
     pub cache_user_permissions_ttl_seconds: u64,
     pub cache_resource_grants_ttl_seconds: u64,
-    // TODO: not yet implemented
+    // In-process decision cache switch used by DefaultAuthorizationService.
     pub decision_cache_enabled: bool,
-    // TODO: not yet implemented
+    // TTL (seconds) for in-process decision cache entries.
     pub decision_cache_ttl_seconds: u64,
     pub audit_deny_enabled: bool,
     pub audit_admin_action_enabled: bool,

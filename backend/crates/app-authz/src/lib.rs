@@ -7,5 +7,5 @@ pub use ports::{
 };
 pub use service::{
     AuthorizationService, DefaultAuthorizationService, PermissionSnapshot, RoleAssignmentView,
-    StubAssetResourceResolver, TestResourceResolver,
+    TestResourceResolver,
 };

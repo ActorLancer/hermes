@@ -26,6 +26,7 @@ pub struct NewAssetVersionInput {
 
 #[derive(Debug, Clone)]
 pub struct NewAssetFileInput {
+    pub file_id: Uuid,
     pub asset_id: Uuid,
     pub version_id: Uuid,
     pub owner_user_id: Uuid,

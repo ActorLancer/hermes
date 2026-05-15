@@ -192,8 +192,7 @@ impl IntoResponse for ApiError {
         let body = ApiErrorResponse {
             code: self.code().to_string(),
             message: self.message(),
-            // TODO(auth): populate request_id from request extensions once unified API
-            // error handling middleware is introduced for business routes.
+            // Populated as `None` until unified request-id middleware wires it into extensions.
             request_id: None,
             details: self.details(),
         };

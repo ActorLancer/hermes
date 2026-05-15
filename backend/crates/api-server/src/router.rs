@@ -41,13 +41,9 @@ pub fn build_router(state: AppState) -> Router {
     let cors_layer = {
         let frontend = &state.config.http.frontend_base_url;
         tower_http::cors::CorsLayer::new()
-            .allow_origin(AllowOrigin::list([
-                frontend
-                    .parse()
-                    .expect("frontend_base_url should be a valid origin"),
-                // Allow localhost:3000 for development convenience
-                "http://localhost:3000".parse().expect("valid origin"),
-            ]))
+            .allow_origin(AllowOrigin::list([frontend
+                .parse()
+                .expect("frontend_base_url should be a valid origin")]))
             .allow_methods([
                 axum::http::Method::GET,
                 axum::http::Method::POST,
@@ -572,7 +568,7 @@ mod tests {
     async fn seller_profile_returns_501() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
-        seed_user(&state, user_id, "buyer_test", "buyer").await;
+        seed_user(&state, user_id, "seller_test", "seller").await;
         let session_id = Uuid::now_v7();
         let jti = Uuid::now_v7();
         let (token, _) = state
@@ -580,8 +576,8 @@ mod tests {
             .token_issuer
             .issue_access_token(
                 user_id,
-                "buyer_test",
-                "buyer",
+                "seller_test",
+                "seller",
                 session_id,
                 jti,
                 "active",

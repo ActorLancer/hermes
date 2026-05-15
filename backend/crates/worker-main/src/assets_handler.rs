@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, net::IpAddr, str::FromStr, sync::Arc};
 
 use app_assets::ObjectStorage;
 use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
@@ -37,9 +37,14 @@ impl DataAssetFileUploadedHandler {
         }
     }
 
-    fn detect_pii_signal(column_name: &str) -> serde_json::Value {
-        let lower = column_name.to_ascii_lowercase();
-        let signals: Vec<&str> = [
+    fn detect_pii_signal(
+        column_name: &str,
+        canonical_name: &str,
+        sample_values: &[String],
+    ) -> serde_json::Value {
+        let merged_name = format!("{column_name} {canonical_name}");
+        let lower = merged_name.to_ascii_lowercase();
+        let mut name_hits: Vec<&str> = [
             ("email", "email"),
             ("mail", "email"),
             ("phone", "phone"),
@@ -64,7 +69,97 @@ impl DataAssetFileUploadedHandler {
         .into_iter()
         .collect::<Vec<_>>();
 
-        serde_json::json!(signals)
+        let mut sample_hits = std::collections::BTreeSet::new();
+        for sample in sample_values {
+            let trimmed = sample.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('@')
+                && trimmed
+                    .split('@')
+                    .nth(1)
+                    .is_some_and(|domain| domain.contains('.'))
+            {
+                sample_hits.insert("email");
+            }
+            if IpAddr::from_str(trimmed).is_ok() {
+                sample_hits.insert("ip_address");
+            }
+            let digits = trimmed
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>();
+            let digit_len = digits.len();
+            if digit_len == 11 && digits.starts_with('1') {
+                sample_hits.insert("phone");
+            }
+            if (digit_len == 15 || digit_len == 18)
+                && trimmed
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || ch.eq_ignore_ascii_case(&'x'))
+            {
+                sample_hits.insert("id_card");
+            }
+            if (13..=19).contains(&digit_len) {
+                sample_hits.insert("bank_card");
+            }
+        }
+
+        for hit in &sample_hits {
+            if !name_hits.iter().any(|existing| existing == hit) {
+                name_hits.push(hit);
+            }
+        }
+        name_hits.sort_unstable();
+        name_hits.dedup();
+
+        let confidence = if !sample_hits.is_empty() {
+            "high"
+        } else if !name_hits.is_empty() {
+            "medium"
+        } else {
+            "none"
+        };
+
+        serde_json::json!({
+            "signals": name_hits,
+            "confidence": confidence,
+            "sample_count": sample_values.len(),
+            "pattern_hits": sample_hits.into_iter().collect::<Vec<_>>(),
+        })
+    }
+
+    fn collect_column_samples(preview_rows: &serde_json::Value) -> BTreeMap<String, Vec<String>> {
+        let mut by_column: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let rows = preview_rows
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        for row in rows {
+            let Some(obj) = row.as_object() else {
+                continue;
+            };
+            for (column, value) in obj {
+                let text = match value {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(v) => v.clone(),
+                    serde_json::Value::Bool(v) => v.to_string(),
+                    serde_json::Value::Number(v) => v.to_string(),
+                    other => other.to_string(),
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let samples = by_column.entry(column.clone()).or_default();
+                if samples.len() < 16 && !samples.iter().any(|existing| existing == &text) {
+                    samples.push(text);
+                }
+            }
+        }
+        by_column
     }
 
     fn staging_prefix(job_id: Uuid) -> String {
@@ -468,6 +563,16 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 )
                 .await
                 .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+            let preview_rows = self
+                .query_engine
+                .preview_rows(
+                    &iceberg_ref.clickhouse_database,
+                    &iceberg_ref.clickhouse_table_expr,
+                    50,
+                )
+                .await
+                .unwrap_or_default();
+            let column_samples = Self::collect_column_samples(&preview_rows);
 
             let profile_json = serde_json::json!({
                 "ingestion_profile": ingestion.profile.profile_json,
@@ -528,6 +633,10 @@ impl EventHandler for DataAssetFileUploadedHandler {
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
             for col in &table.columns {
+                let sample_values = column_samples
+                    .get(&col.canonical_name)
+                    .cloned()
+                    .unwrap_or_default();
                 sqlx::query(
                     r#"
                     INSERT INTO data_quality_column_profiles (
@@ -553,7 +662,11 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 .bind(table_id)
                 .bind(&col.canonical_name)
                 .bind(&col.arrow_type)
-                .bind(Self::detect_pii_signal(&col.original_name))
+                .bind(Self::detect_pii_signal(
+                    &col.original_name,
+                    &col.canonical_name,
+                    &sample_values,
+                ))
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
@@ -708,5 +821,63 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DataAssetFileUploadedHandler;
+
+    #[test]
+    fn detect_pii_uses_name_and_sample_patterns() {
+        let from_name = DataAssetFileUploadedHandler::detect_pii_signal(
+            "customer_email",
+            "customer_email",
+            &[],
+        );
+        assert_eq!(from_name["confidence"], "medium");
+        assert!(
+            from_name["signals"]
+                .as_array()
+                .expect("signals should be array")
+                .iter()
+                .any(|v| v.as_str() == Some("email"))
+        );
+
+        let from_samples = DataAssetFileUploadedHandler::detect_pii_signal(
+            "raw_value",
+            "raw_value",
+            &[
+                "alice@example.com".to_string(),
+                "13800138000".to_string(),
+                "127.0.0.1".to_string(),
+            ],
+        );
+        assert_eq!(from_samples["confidence"], "high");
+        let signals = from_samples["signals"]
+            .as_array()
+            .expect("signals should be array");
+        assert!(signals.iter().any(|v| v.as_str() == Some("email")));
+        assert!(signals.iter().any(|v| v.as_str() == Some("phone")));
+        assert!(signals.iter().any(|v| v.as_str() == Some("ip_address")));
+    }
+
+    #[test]
+    fn collect_column_samples_deduplicates_and_caps_entries() {
+        let preview = serde_json::json!({
+            "rows": [
+                {"email": "a@example.com", "age": 10},
+                {"email": "a@example.com", "age": 11},
+                {"email": "b@example.com", "age": 12}
+            ]
+        });
+
+        let samples = DataAssetFileUploadedHandler::collect_column_samples(&preview);
+        let email = samples.get("email").expect("email samples");
+        assert_eq!(email.len(), 2);
+        assert!(email.iter().any(|v| v == "a@example.com"));
+        assert!(email.iter().any(|v| v == "b@example.com"));
+        let age = samples.get("age").expect("age samples");
+        assert_eq!(age.len(), 3);
     }
 }

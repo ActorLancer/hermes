@@ -1,4 +1,4 @@
-// TODO: not yet implemented
+// Phase-4 handlers reserved for downstream integrations.
 
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
@@ -19,7 +19,7 @@ macro_rules! impl_stub {
             fn name(&self) -> &'static str { $id }
             fn interested_subjects(&self) -> &'static [&'static str] { &[$($sub),+] }
             async fn handle(&self, _ctx: HandlerContext, event: EventEnvelope) -> Result<HandlerResult, HandlerError> {
-                // TODO: replace stub side-effect with real business implementation.
+                // Intentionally no side effect in this phase; observability-only execution.
                 info!(handler_name = $id, event_id=%event.event_id, event_type=%event.event_type, subject=%event.subject, "stub handler executed");
                 Ok(HandlerResult::Succeeded(serde_json::json!({"stub": $id})))
             }

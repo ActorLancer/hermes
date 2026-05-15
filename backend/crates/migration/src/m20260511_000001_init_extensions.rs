@@ -15,7 +15,7 @@ impl MigrationTrait for Migration {
                 .execute_unprepared("CREATE EXTENSION IF NOT EXISTS pgcrypto;") // 安装 pgcrypto 扩展
                 .await?;
         } else {
-            // TODO: 优化逻辑，支持更多数据库后端（目前只支持 PostgreSQL）
+            // Current migration targets PostgreSQL only.
             return Err(DbErr::Custom("Unsupported database backend".to_string()));
         }
         Ok(())

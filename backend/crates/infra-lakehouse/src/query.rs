@@ -193,14 +193,79 @@ impl QueryEngine for ClickHouseQueryEngine {
         table_expr: &str,
         limit: u64,
     ) -> AppAssetResult<Value> {
-        // Return minimal preview: we avoid streaming full rows for security reasons.
+        if self.allow_experimental {
+            let _ = self
+                .client
+                .query("SET allow_experimental_database_iceberg = 1")
+                .execute()
+                .await;
+        }
+        let effective_limit = limit.clamp(1, 50);
+        let describe = self.describe_table("", table_expr).await?;
+        let columns = describe["columns"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| {
+                c.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(ToString::to_string)
+            })
+            .collect::<Vec<_>>();
+
+        let rows = if columns.is_empty() {
+            Vec::new()
+        } else {
+            #[derive(Debug, Deserialize, clickhouse::Row)]
+            struct PreviewRow {
+                row_json: String,
+            }
+
+            let kv_pairs = columns
+                .iter()
+                .map(|col| {
+                    let safe_key = col.replace('\'', "''");
+                    let safe_col = col.replace('`', "``");
+                    format!("'{safe_key}', toJSONString(`{safe_col}`)")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let sql = format!(
+                "SELECT toJSONString(map({kv_pairs})) AS row_json FROM {table_expr} LIMIT {effective_limit}"
+            );
+            let mut cursor = self
+                .client
+                .query(&sql)
+                .fetch::<PreviewRow>()
+                .map_err(|e| AppAssetError::ServiceUnavailable(e.to_string()))?;
+            let mut parsed = Vec::new();
+            while let Some(row) = cursor
+                .next()
+                .await
+                .map_err(|e| AppAssetError::ServiceUnavailable(e.to_string()))?
+            {
+                let mut obj = serde_json::from_str::<serde_json::Map<String, Value>>(&row.row_json)
+                    .unwrap_or_default();
+                for val in obj.values_mut() {
+                    if let Some(s) = val.as_str()
+                        && let Ok(parsed_value) = serde_json::from_str::<Value>(s)
+                    {
+                        *val = parsed_value;
+                    }
+                }
+                parsed.push(Value::Object(obj));
+            }
+            parsed
+        };
         let count = self.count_rows("", table_expr).await.unwrap_or(0);
         Ok(serde_json::json!({
             "table": table_expr,
-            "limit": limit,
+            "limit": effective_limit,
             "total_rows": count,
-            "rows": [],
-            "note": "row preview disabled for security; use delivery module for authorized downloads"
+            "rows": rows,
+            "note": "preview is capped and intended for metadata review only"
         }))
     }
 }

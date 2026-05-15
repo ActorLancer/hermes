@@ -1087,6 +1087,13 @@ impl AppConfig {
             "auth.bootstrap_admin_password",
             self.auth.bootstrap_admin_password.expose_secret(),
         )?;
+        if self.app.app_env != AppEnv::Local && !self.auth.access_token_blacklist_enabled {
+            return Err(ConfigError::Validation {
+                field: "auth.access_token_blacklist_enabled",
+                reason: "must be true outside local environment to enforce token revocation"
+                    .to_string(),
+            });
+        }
 
         require_non_empty("mail.provider", &self.mail.provider)?;
         require_non_empty("mail.host", &self.mail.host)?;

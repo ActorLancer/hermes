@@ -11,3 +11,24 @@ pub enum InfraNatsError {
     #[error("consume failed: {0}")]
     Consume(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::InfraNatsError;
+
+    #[test]
+    fn display_messages_include_error_kind() {
+        let cases = [
+            InfraNatsError::Connect("x".to_string()),
+            InfraNatsError::JetStream("x".to_string()),
+            InfraNatsError::Publish("x".to_string()),
+            InfraNatsError::Serialize("x".to_string()),
+            InfraNatsError::Consume("x".to_string()),
+        ];
+        for err in cases {
+            let rendered = err.to_string();
+            assert!(rendered.contains("failed"));
+            assert!(rendered.ends_with(": x"));
+        }
+    }
+}

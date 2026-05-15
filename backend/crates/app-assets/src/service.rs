@@ -148,6 +148,7 @@ impl AssetService {
         let file = self
             .repo
             .create_file_for_upload(NewAssetFileInput {
+                file_id,
                 asset_id,
                 version_id,
                 owner_user_id,

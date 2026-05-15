@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    extractors::current_user::{AdminUser, AuthenticatedUser},
+    extractors::current_user::{AdminUser, AuthenticatedUser, SellerUser},
     state::AppState,
 };
 
@@ -349,11 +349,10 @@ pub struct SellerProfileRequest {
     )
 )]
 pub async fn seller_profile(
-    AuthenticatedUser(_user): AuthenticatedUser,
+    SellerUser(_user): SellerUser,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
     Ok((
         axum::http::StatusCode::NOT_IMPLEMENTED,
-        // TODO: not yet implemented
         Json(serde_json::json!({
             "message": "seller profile is not yet available",
             "status": "not_implemented"
