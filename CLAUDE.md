@@ -40,13 +40,29 @@ hermes/
 └── scripts/                  # check-dev-stack.sh
 ```
 
-## Backend Crates
+## Rust Backend Crates
 
-### Domain layer (pure types, no infra deps)
+### Domain & Application Layer
+
+```
+api-server (HTTP: routes, middleware, OpenAPI, extractors, state assembly)
+  ├─> app-auth (auth use cases, 18 port traits in ports.rs, AuthService)
+  ├─> app-outbox (outbox event model + OutboxWriter trait)
+  └─> app-worker (relay, consumer, DLQ orchestration; HandlerRegistry)
+        ├─> domain-user (User, Username, EmailAddress, UserRole, UserStatus)
+        ├─> domain-events (EventEnvelope — canonical wire format)
+        └─> domain-kernel (TypedUuid, Timestamp, DomainError, pagination)
+              <── infra-* (concrete implementations, injected via Arc<dyn Trait>)
+```
+
+**All crates:**
 
 | Crate | Purpose |
 |-------|---------|
-| `domain-kernel` | `TypedUuid<T>`, `Timestamp`, `DomainError`, pagination, validation helpers |
+| `api-server` | Axum HTTP server: routes (`/api/v1/auth`, `/health`), OpenAPI docs via utoipa, Swagger UI, `CurrentUser` extractor, `AppState` assembly |
+| `app-auth` | **Central auth crate**. Defines ALL port traits (18 traits in `ports.rs`), `AuthService` struct, request/response models, error types. No infrastructure dependencies. |
+| `app-outbox` | Outbox event model: `OutboxEvent`, `NewOutboxEvent`, `OutboxEventStatus`, `OutboxWriter` trait (sqlx tx), `OutboxSeaOrmWriter` trait (SeaORM tx) |
+| `app-worker` | Worker orchestration: `run_relay_loop_once` (outbox→NATS), `run_consumer_loop_once` (NATS→handlers), `run_dlq_watcher_once` (advisory→DLQ). `EventHandler` trait, `HandlerRegistry` with NATS-style subject matching, `WorkerMetrics` (atomic counters for Prometheus) |
 | `domain-user` | `User`, `Username`, `EmailAddress`, `UserRole` (buyer/seller/admin), `UserStatus` |
 | `domain-events` | `EventEnvelope` — canonical CloudEvents-style event envelope (event_id, event_type, subject, actor, aggregate, payload, metadata, causation_id) for all NATS messages |
 | `domain-authz` | `AuthzRequest`/`AuthzDecision`, `PermissionCode` (resource:action), `RoleCode`, `Actor`, `ResourceRef`/`ResourceContext` (with sensitivity levels), `AuthzError` — pure authorization types |
@@ -75,8 +91,8 @@ hermes/
 | `infra-outbox-pg` | PostgreSQL outbox: `SELECT FOR UPDATE SKIP LOCKED` claim semantics, publish/fail/discard lifecycle, dead-letter insertion, exponential backoff retry |
 | `infra-persistence` | SeaORM entities + single `SqlxAuthRepositories` implementing ALL auth port traits via SQLx (5 auth tables + asset repository extension) |
 | `infra-db` | PostgreSQL connection pool (SQLx), health check, migration runner |
-| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops, cleanup |
-| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models, env var overrides, validation |
+| `infra-redis` | Redis connection pool (deadpool-redis), health check, key prefix, typed ops |
+| `infra-config` | Layered TOML config loading (`config` crate), typed sub-models (Database, Redis, Auth, Mail, Captcha, Nats, OutboxRelay, Worker, DlqWatcher), env var overrides |
 | `infra-observability` | Tracing init, JSON stdout logging, request-id/trace-id, HTTP trace layer, panic hook |
 | `infra-storage` | `S3ObjectStorage` — presigned PUT URL generation (15min TTL) and object metadata retrieval via `aws-sdk-s3` against MinIO/S3 |
 | `infra-ingestion` | `IngestionService` — file format detection (MIME + binary sniffing), CSV/JSON/NDJSON/YAML/Excel/Parquet parsing, Arrow schema inference with type promotion, schema fingerprinting (SHA-256), built-in quality scoring engine (completeness, uniqueness, validity, consistency) |
@@ -207,18 +223,60 @@ cargo test -p api-server router::tests::health_live_returns_200
 cargo test -p app-authz service::tests::deny_by_default_when_permission_missing
 ```
 
-### CLI Commands
+The CLI binary is `hermes-backend` (run via `cargo run -- <subcommand>` from `backend/`):
 
 ```bash
-cargo run -p cli -- serve                          # Start API server (auto-migrate)
-cargo run -p cli -- serve --with-workers           # Start API + embedded workers
-cargo run -p cli -- db migrate                     # Run pending migrations
-cargo run -p cli -- db status                      # Show migration status
-cargo run -p cli -- nats init                      # Initialize JetStream streams/consumers
-cargo run -p cli -- worker --role all              # Start standalone worker
-cargo run -p cli -- outbox list                    # List outbox events
-cargo run -p cli -- dlq list                       # List dead letter events
-cargo run -p cli -- openapi export                 # Dump OpenAPI JSON to files
+# ── API Server ──────────────────────────────────────────
+cargo run -- serve                          # Start API server
+cargo run -- serve --host 0.0.0.0           # Override bind host
+cargo run -- serve --port 9090              # Override bind port
+cargo run -- serve --with-workers           # Start API server with embedded async workers
+cargo run -- serve --help                   # Show all serve options
+
+# ── Database ────────────────────────────────────────────
+cargo run -- db migrate up                  # Apply pending migrations
+cargo run -- db migrate down                # Rollback last migration
+cargo run -- db migrate status              # Check migration status
+cargo run -- db migrate fresh               # Drop all tables + reapply all migrations
+cargo run -- db migrate refresh             # Rollback all + reapply all migrations
+cargo run -- db migrate reset               # Rollback all migrations
+cargo run -- db migrate -v up               # Run with verbose debug output
+cargo run -- db status                      # Shortcut for `db migrate status`
+# Bootstrap admin is seeded automatically during `db migrate up` via migration
+# m20260512_000003_seed_bootstrap_admin. Credentials come from config/env.
+
+# ── OpenAPI ─────────────────────────────────────────────
+cargo run -- openapi export                         # Dump OpenAPI JSON to openapi/ dir
+cargo run -- openapi export --format yaml           # Export as YAML
+cargo run -- openapi export --output-dir /tmp/api   # Custom output directory
+
+# ── NATS / JetStream ────────────────────────────────────
+cargo run -- nats init                      # Idempotently create streams + consumers
+                                            # Requires NATS running (docker compose up -d)
+
+# ── Outbox Operations ───────────────────────────────────
+cargo run -- outbox list --status pending   # List pending outbox events
+cargo run -- outbox list --status publish-failed  # List failed events
+cargo run -- outbox list --limit 50         # Limit results (default: 100)
+cargo run -- outbox show <event-uuid>       # Show full event details
+cargo run -- outbox replay <event-uuid>     # Re-publish an outbox event to NATS
+
+# ── Dead Letter Queue ───────────────────────────────────
+cargo run -- dlq list --status open         # List open DLQ entries
+cargo run -- dlq list --status replayed     # Filter by status
+cargo run -- dlq list --limit 50            # Limit results (default: 100)
+cargo run -- dlq show <dlq-uuid>            # Show DLQ entry details
+cargo run -- dlq replay <dlq-uuid>          # Replay a DLQ event (re‑publish to NATS)
+cargo run -- dlq replay <dlq-uuid> --subject hermes.dev.custom.v1  # Override subject
+cargo run -- dlq ignore <dlq-uuid> --reason "legacy payload format"  # Ignore a DLQ entry
+
+# ── Worker Runtime (standalone) ─────────────────────────
+cargo run -- worker --role all              # Run relay + consumer + DLQ watcher
+cargo run -- worker --role relay            # Run only outbox relay
+cargo run -- worker --role consumer         # Run only consumer (uses default consumer name)
+cargo run -- worker --role consumer --consumer email-worker  # Run specific consumer
+cargo run -- worker --role dlq              # Run only DLQ advisory watcher
+cargo run -- worker --help                  # Show all worker options
 ```
 
 ### Integration Test Scripts
@@ -233,7 +291,7 @@ Bash scripts in `backend/tests/scripts/`:
 
 ### Email Templates
 
-Handlebars templates in `backend/templates/mail/`. Naming convention: `{purpose}_{lang}.hbs` (e.g., `register_code.html.hbs`, `register_code.subject.hbs`). The `MemoryMailer` in tests stores rendered emails; production uses SMTP via `lettre` + `SmtpMailer`.
+Handlebars templates in `backend/templates/mail/`. Naming: `{purpose}_{lang}.hbs` (e.g., `register_zh.hbs`). `MemoryMailer` in tests stores rendered emails; production will use SMTP via `lettre`.
 
 ## Rust Edition & Tooling
 

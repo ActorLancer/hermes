@@ -1,7 +1,8 @@
 use axum::{Router, routing::get};
 use infra_observability::http::{make_http_span, on_http_failure, on_http_response};
 use tower_http::{
-    cors::{AllowHeaders, AllowMethods, AllowOrigin, ExposeHeaders},
+    // cors::{AllowHeaders, AllowMethods, AllowOrigin, ExposeHeaders},
+    cors::{AllowOrigin, ExposeHeaders},
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
 };
@@ -47,8 +48,19 @@ pub fn build_router(state: AppState) -> Router {
                 // Allow localhost:3000 for development convenience
                 "http://localhost:3000".parse().expect("valid origin"),
             ]))
-            .allow_methods(AllowMethods::any())
-            .allow_headers(AllowHeaders::any())
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::PUT,
+                axum::http::Method::PATCH,
+                axum::http::Method::DELETE,
+                axum::http::Method::OPTIONS,
+            ])
+            .allow_headers([
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::AUTHORIZATION,
+                axum::http::HeaderName::from_static("x-request-id"),
+            ])
             .expose_headers(ExposeHeaders::list([axum::http::HeaderName::from_static(
                 "x-request-id",
             )]))

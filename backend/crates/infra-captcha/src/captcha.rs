@@ -11,6 +11,7 @@ use infra_redis::RedisState;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -130,15 +131,28 @@ impl RedisCaptchaService {
             &mac.finalize().into_bytes(),
         ))
     }
+
+    fn fallback_png_data_uri() -> &'static str {
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aMsAAAAASUVORK5CYII="
+    }
 }
 
 #[async_trait]
 impl CaptchaVerifier for RedisCaptchaService {
     async fn create_captcha(&self) -> AppAuthResult<CaptchaResponse> {
         if !self.config.enabled {
+            warn!(
+                "CAPTCHA is disabled — all CAPTCHA challenges will be bypassed. This weakens security against automated attacks."
+            );
+            let answer = self
+                .generate_answer()
+                .unwrap_or_else(|_| "1".repeat(self.config.length.max(1)));
+            let image_base64 = self
+                .render_image_base64(&answer)
+                .unwrap_or_else(|_| Self::fallback_png_data_uri().to_string());
             return Ok(CaptchaResponse {
                 captcha_id: Uuid::now_v7(),
-                image_base64: "data:image/png;base64,".to_string(),
+                image_base64,
                 expires_in: 0,
             });
         }
@@ -173,6 +187,7 @@ impl CaptchaVerifier for RedisCaptchaService {
 
     async fn verify_captcha(&self, captcha_id: Uuid, answer: &str) -> AppAuthResult<()> {
         if !self.config.enabled {
+            warn!("CAPTCHA verification bypassed (captcha.enabled=false)");
             return Ok(());
         }
         let key = Self::key(captcha_id);
@@ -365,7 +380,8 @@ mod tests {
         );
         let cap = svc.create_captcha().await.expect("create captcha");
         assert_eq!(cap.expires_in, 0);
-        assert_eq!(cap.image_base64, "data:image/png;base64,");
+        assert!(cap.image_base64.starts_with("data:image/png;base64,"));
+        assert!(cap.image_base64.len() > "data:image/png;base64,".len());
         svc.verify_captcha(cap.captcha_id, "anything")
             .await
             .expect("disabled captcha should bypass verification");

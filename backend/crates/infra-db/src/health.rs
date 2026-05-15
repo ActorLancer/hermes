@@ -45,13 +45,12 @@ pub async fn check_database_health(db_state: &DbState) -> HealthCheckResult {
         return HealthCheckResult::error(format!("seaorm ping failed: {err}"));
     }
 
-    if let Some(pool) = &db_state.sqlx {
-        if let Err(err) = sqlx::query_scalar::<_, i32>("SELECT 1")
+    if let Some(pool) = &db_state.sqlx
+        && let Err(err) = sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(pool)
             .await
-        {
-            return HealthCheckResult::error(format!("sqlx select failed: {err}"));
-        }
+    {
+        return HealthCheckResult::error(format!("sqlx select failed: {err}"));
     }
 
     HealthCheckResult::ok()

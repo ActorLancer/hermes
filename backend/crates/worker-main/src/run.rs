@@ -250,12 +250,12 @@ pub async fn run_embedded(
     };
 
     loop {
-        if role.includes_relay() && config.outbox_relay.enabled {
-            if let Err(e) =
+        if role.includes_relay()
+            && config.outbox_relay.enabled
+            && let Err(e) =
                 run_relay_loop_once(&relay_repo, &relay_nats, &relay_metrics, &relay_cfg).await
-            {
-                error!(error=%e, "relay loop failed");
-            }
+        {
+            error!(error=%e, "relay loop failed");
         }
 
         if role.includes_consumer() && config.worker.enabled {

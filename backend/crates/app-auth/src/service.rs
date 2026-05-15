@@ -789,11 +789,15 @@ impl AuthService {
         )
         .await;
 
-        let user = self
-            .users
-            .find_by_account(&req.account)
-            .await?
-            .ok_or(AppAuthError::AccountNotFound)?;
+        let user = match self.users.find_by_account(&req.account).await? {
+            Some(user) => user,
+            None => {
+                // Return success to prevent account enumeration.
+                return Ok(MessageResponse {
+                    message: "如果该账号已注册，验证码已发送".to_string(),
+                });
+            }
+        };
 
         let code = self
             .code_generator
@@ -2073,9 +2077,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forgot_password_nonexistent_account_returns_error() {
+    async fn forgot_password_nonexistent_account_returns_success_to_prevent_enumeration() {
         let service = service();
-        let err = service
+        let resp = service
             .send_forgot_password_email_code(
                 ForgotPasswordEmailCodeRequest {
                     account: "no_such_user".to_string(),
@@ -2085,8 +2089,8 @@ mod tests {
                 ctx(),
             )
             .await
-            .expect_err("should fail for nonexistent account");
-        assert!(matches!(err, AppAuthError::AccountNotFound));
+            .expect("should return success for nonexistent account to prevent enumeration");
+        assert!(!resp.message.is_empty());
     }
 
     #[tokio::test]
