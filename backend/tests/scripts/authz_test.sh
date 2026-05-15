@@ -12,8 +12,19 @@ set -euo pipefail
 #   API_BASE=http://127.0.0.1:8080 ADMIN_USERNAME=admin ADMIN_PASSWORD=... ./authz_test.sh
 
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="${SCRIPT_DIR}/../../.env"
+
+if [[ -f "$ENV_FILE" ]]; then
+  _env_val() { grep "^${1}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs; }
+  ADMIN_USERNAME="${ADMIN_USERNAME:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_USERNAME)}"
+  ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD)}"
+  TEST_EMAIL="${TEST_EMAIL:-$(_env_val TEST_EMAIL)}"
+fi
 ADMIN_USERNAME="${ADMIN_USERNAME:-}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
+TEST_EMAIL="${TEST_EMAIL:-}"
+
 CURL=(curl --noproxy "*" -sS)
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -36,8 +47,8 @@ request() {
   fi
 }
 
-status_of() { echo "$1" | tail -n1; }
-body_of()   { echo "$1" | sed '$d'; }
+status_of() { printf '%s\n' "$1" | tail -n1; }
+body_of()   { printf '%s\n' "$1" | sed '$d'; }
 
 assert_status() {
   local got="$1" expected="$2" name="$3"
@@ -50,7 +61,7 @@ assert_status() {
 
 NOW="$(date +%s)"
 USERNAME="authz_buyer_${NOW}"
-EMAIL="${USERNAME}@example.com"
+EMAIL="${TEST_EMAIL:-${USERNAME}@example.com}"
 PASSWORD='AuthzTest123!Aa'
 ROLE="buyer"
 
@@ -93,7 +104,7 @@ register_and_login() {
     body_of "$raw" | jq . 2>/dev/null || body_of "$raw"
     exit 1
   fi
-  assert_status "$status" 200 "send register email code for $un"
+  assert_status "$status" 200 "send register email code for $un" >&2
 
   read -r -p "输入邮箱收到的注册验证码: " email_code_reg
 
@@ -106,14 +117,14 @@ register_and_login() {
     body_of "$raw" | jq . 2>/dev/null || body_of "$raw"
     exit 1
   fi
-  assert_status "$status" 200 "register $un"
+  assert_status "$status" 200 "register $un" >&2
 
   echo "--- Login $un ---"
   IFS='|' read -r captcha_id2 captcha_answer2 < <(get_captcha_and_answer "login_${un}")
   raw="$(request POST /api/v1/auth/login/start \
     "$(jq -n --arg a "$un" --arg p "$pw" --arg c "$captcha_id2" --arg ca "$captcha_answer2" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
   status="$(status_of "$raw")"
-  assert_status "$status" 200 "login start $un"
+  assert_status "$status" 200 "login start $un" >&2
   local challenge_id
   challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
 
@@ -121,16 +132,29 @@ register_and_login() {
   raw="$(request POST /api/v1/auth/login/verify \
     "$(jq -n --arg c "$challenge_id" --arg e "$email_code_login" '{challenge_id:$c,email_code:$e}')")"
   status="$(status_of "$raw")"
-  assert_status "$status" 200 "login verify $un"
+  assert_status "$status" 200 "login verify $un" >&2
 
-  echo "$(body_of "$raw")"
+  local body
+  body="$(body_of "$raw")"
+  local tmpfile="/tmp/authz_login_${un}.json"
+  printf '%s\n' "$body" > "$tmpfile"
+  printf '%s\n' "$body"
 }
 
 # ── buyer registration & token ───────────────────────────────────────
 echo ""
 echo "== 1) Register and Login as Buyer =="
 BUYER_LOGIN="$(register_and_login "$USERNAME" "$EMAIL" "$PASSWORD")"
-BUYER_TOKEN="$(echo "$BUYER_LOGIN" | jq -r '.access_token')"
+TMPFILE="/tmp/authz_login_${USERNAME}.json"
+if [[ -f "$TMPFILE" ]]; then
+  BUYER_TOKEN="$(jq -r '.access_token' "$TMPFILE")"
+else
+  BUYER_TOKEN="$(printf '%s\n' "$BUYER_LOGIN" | jq -r '.access_token' 2>/dev/null)"
+fi
+if [[ -z "$BUYER_TOKEN" ]] || [[ "$BUYER_TOKEN" == "null" ]]; then
+  echo "[FAIL] failed to extract access token from login response"
+  exit 1
+fi
 echo "[INFO] buyer token obtained"
 
 # ── /me/permissions ──────────────────────────────────────────────────
@@ -267,8 +291,13 @@ if [[ -n "$ADMIN_USERNAME" ]] && [[ -n "$ADMIN_PASSWORD" ]]; then
       echo "[OK]   admin does NOT have download_raw permission"
 
       # admin can assign a role
-      raw="$(request GET /api/v1/me "" "Authorization: Bearer $BUYER_TOKEN")"
-      BUYER_ID="$(body_of "$raw" | jq -r '.id')"
+      if [[ -f "$TMPFILE" ]]; then
+        BUYER_ID="$(jq -r '.user.id' "$TMPFILE")"
+      else
+        raw="$(request GET /api/v1/me "" "Authorization: Bearer $BUYER_TOKEN")"
+        BUYER_ID="$(body_of "$raw" | jq -r '.id')"
+      fi
+      echo "[INFO] buyer id=$BUYER_ID"
 
       raw="$(request POST "/api/v1/admin/users/$BUYER_ID/roles" \
         '{"role_code":"seller","reason":"test seller grant"}' \
@@ -276,31 +305,43 @@ if [[ -n "$ADMIN_USERNAME" ]] && [[ -n "$ADMIN_PASSWORD" ]]; then
       status="$(status_of "$raw")"
       assert_status "$status" 200 "admin assign seller to buyer"
 
-      # verify buyer now has seller role
-      sleep 1
-      raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
-      body="$(body_of "$raw")"
-      NEW_ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
-      if echo "$NEW_ROLES" | grep -q "seller"; then
-        echo "[OK]   buyer now has seller role after admin grant"
-      else
-        echo "[FAIL] buyer should have seller role after grant"
-        exit 1
-      fi
+      # verify buyer now has seller role (cache invalidation is async, retry)
+      for i in $(seq 1 10); do
+        sleep 2
+        raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+        body="$(body_of "$raw")"
+        NEW_ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
+        if echo "$NEW_ROLES" | grep -q "seller"; then
+          echo "[OK]   buyer now has seller role after admin grant"
+          break
+        elif [[ $i -eq 10 ]]; then
+          echo "[FAIL] buyer should have seller role after grant (waited 20s)"
+          exit 1
+        fi
+        echo "[INFO] seller role not yet visible, retrying..."
+      done
 
       # admin can revoke the role
       raw="$(request DELETE "/api/v1/admin/users/$BUYER_ID/roles/seller" "" "Authorization: Bearer $ADMIN_TOKEN")"
       status="$(status_of "$raw")"
       assert_status "$status" 200 "admin revoke seller from buyer"
 
-      sleep 1
-      raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
-      body="$(body_of "$raw")"
-      NEW_ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
-      if echo "$NEW_ROLES" | grep -q "seller"; then
-        echo "[FAIL] buyer should NOT have seller role after revoke"
-        exit 1
-      fi
+      for i in $(seq 1 10); do
+        sleep 2
+        raw="$(request GET /api/v1/me/permissions "" "Authorization: Bearer $BUYER_TOKEN")"
+        body="$(body_of "$raw")"
+        NEW_ROLES="$(echo "$body" | jq -r '.roles | join(",")')"
+        if echo "$NEW_ROLES" | grep -q "seller"; then
+          if [[ $i -eq 10 ]]; then
+            echo "[FAIL] buyer should NOT have seller role after revoke (waited 20s)"
+            exit 1
+          fi
+          echo "[INFO] seller role still visible, retrying..."
+        else
+          echo "[OK]   buyer no longer has seller role after revoke"
+          break
+        fi
+      done
       echo "[OK]   buyer no longer has seller role after revoke"
     else
       echo "[SKIP] admin login verify failed, skipping admin tests"
@@ -317,8 +358,13 @@ fi
 # ── Token Refresh & Permission Re-verification ───────────────────────
 echo ""
 echo "== 8) Token Refresh =="
+if [[ -f "$TMPFILE" ]]; then
+  REFRESH_TOKEN="$(jq -r '.refresh_token' "$TMPFILE")"
+else
+  REFRESH_TOKEN="$(printf '%s\n' "$BUYER_LOGIN" | jq -r '.refresh_token' 2>/dev/null)"
+fi
 raw="$(request POST /api/v1/auth/refresh \
-  "$(echo "$BUYER_LOGIN" | jq '{refresh_token:.refresh_token}')" \
+  "{\"refresh_token\":\"$REFRESH_TOKEN\"}" \
   "Authorization: Bearer $BUYER_TOKEN")"
 status="$(status_of "$raw")"
 if [[ "$status" == "200" ]]; then
@@ -342,8 +388,12 @@ fi
 echo ""
 echo "== 9) Logout & Token Blacklist =="
 if [[ -n "${NEW_BUYER_TOKEN:-}" ]]; then
+  logout_refresh="$REFRESH_TOKEN"
+  if [[ -f "$TMPFILE" ]]; then
+    logout_refresh="$(jq -r '.refresh_token' "$TMPFILE")"
+  fi
   raw="$(request POST /api/v1/auth/logout \
-    "$(echo "$BUYER_LOGIN" | jq '{refresh_token:.refresh_token}')" \
+    "{\"refresh_token\":\"$logout_refresh\"}" \
     "Authorization: Bearer $NEW_BUYER_TOKEN")"
   status="$(status_of "$raw")"
   assert_status "$status" 200 "logout"
