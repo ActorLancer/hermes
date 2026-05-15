@@ -217,6 +217,7 @@ pub trait ObjectStorage: Send + Sync {
         expires_in_secs: u64,
     ) -> AppAssetResult<PresignedUpload>;
     async fn head_object(&self, bucket: &str, key: &str) -> AppAssetResult<StorageObjectHead>;
+    async fn get_object(&self, bucket: &str, key: &str) -> AppAssetResult<Vec<u8>>;
 }
 
 #[async_trait]

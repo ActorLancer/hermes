@@ -97,6 +97,7 @@ api-server (HTTP: routes, middleware, OpenAPI, extractors, state assembly)
 | `infra-storage` | `S3ObjectStorage` — presigned PUT URL generation (15min TTL) and object metadata retrieval via `aws-sdk-s3` against MinIO/S3 |
 | `infra-ingestion` | `IngestionService` — file format detection (MIME + binary sniffing), CSV/JSON/NDJSON/YAML/Excel/Parquet parsing, Arrow schema inference with type promotion, schema fingerprinting (SHA-256), built-in quality scoring engine (completeness, uniqueness, validity, consistency) |
 | `infra-lakehouse` | `IcebergRegistrar` trait + `NoopIcebergRegistrar` (stub for LakeKeeper), `QueryEngine` trait + `ClickHouseQueryEngine` (table_exists, count_rows, describe — profile/preview stubbed for phase 3.2) |
+| `migration` | SeaORM migrations: auth tables, async infra (outbox, DLQ, event handler runs), authz baseline, data asset + lakehouse tables, indexes. Bootstrap admin seeded in `m20260512_000003` |
 
 ### Binaries
 
@@ -295,7 +296,7 @@ Handlebars templates in `backend/templates/mail/`. Naming: `{purpose}_{lang}.hbs
 
 ## Rust Edition & Tooling
 
-- **Rust 1.85.0** (pinned in `rust-toolchain.toml`)
+- **Rust 1.95.0** (pinned in repo-root `rust-toolchain.toml`)
 - **Edition 2024** (all crates)
 - Workspace resolver v3
 - Default-members: `cli` only

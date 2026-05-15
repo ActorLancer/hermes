@@ -65,15 +65,26 @@ where
             return Err(ApiError::unauthorized("token blacklisted"));
         }
 
+        let user = app_state
+            .auth_service
+            .users
+            .find_by_id(claims.sub)
+            .await
+            .map_err(|_| ApiError::InternalServerError)?
+            .ok_or_else(|| ApiError::unauthorized("user not found"))?;
+        if user.status != "active" {
+            return Err(ApiError::unauthorized("user is not active"));
+        }
+
         Ok(Self(CurrentUser {
-            user_id: claims.sub,
-            username: claims.username,
-            role: claims.role,
+            user_id: user.id,
+            username: user.username,
+            role: user.role,
             session_id: claims.sid,
             jti: claims.jti,
             exp: claims.exp,
-            status: claims.status,
-            email_verified: claims.email_verified,
+            status: user.status,
+            email_verified: user.email_verified_at.is_some(),
         }))
     }
 }

@@ -9,7 +9,21 @@ use secrecy::SecretString;
 
 use crate::cli::{DbArgs, DbCommands, DbMigrateArgs, DbStatusArgs};
 
-fn inject_bootstrap_admin_env(config: &AppConfig) {
+struct BootstrapAdminEnvGuard;
+
+impl Drop for BootstrapAdminEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: CLI command owns the process while migrations run.
+        unsafe {
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_USERNAME");
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_EMAIL");
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME");
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD");
+        }
+    }
+}
+
+fn inject_bootstrap_admin_env(config: &AppConfig) -> BootstrapAdminEnvGuard {
     // SAFETY: CLI command mutates env before migration execution and without concurrent workers.
     unsafe {
         std::env::set_var(
@@ -29,6 +43,7 @@ fn inject_bootstrap_admin_env(config: &AppConfig) {
             config.auth.bootstrap_admin_password.expose_secret(),
         );
     }
+    BootstrapAdminEnvGuard
 }
 
 pub async fn run(args: DbArgs) -> anyhow::Result<()> {
@@ -73,7 +88,7 @@ async fn run_migrate(args: DbMigrateArgs) -> anyhow::Result<()> {
                 db_config.url = SecretString::from(database_url);
             }
 
-            inject_bootstrap_admin_env(&app_config);
+            let _env_guard = inject_bootstrap_admin_env(&app_config);
 
             let schema = args.database_schema.unwrap_or_else(|| "public".to_string());
 

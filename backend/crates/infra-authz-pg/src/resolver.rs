@@ -70,6 +70,7 @@ impl DatabaseResourceResolver {
             FROM data_asset_files daf
             JOIN data_assets da ON da.id = daf.asset_id
             WHERE daf.id = $1
+              AND da.deleted_at IS NULL
             "#,
         )
         .bind(id)
@@ -106,6 +107,7 @@ impl DatabaseResourceResolver {
             FROM data_quality_profiles dqp
             JOIN data_assets da ON da.id = dqp.asset_id
             WHERE dqp.id = $1
+              AND da.deleted_at IS NULL
             "#,
         )
         .bind(id)
@@ -135,14 +137,47 @@ impl DatabaseResourceResolver {
         })
     }
 
-    /// Fallback resolver for resource kinds that don't have dedicated tables yet.
-    /// Returns ResourceNotFoundOrHidden — the caller should pass explicit context
-    /// for these resource kinds until their DB tables are implemented.
     async fn resolve_generic(
         &self,
-        _kind: ResourceKind,
-        _id: Uuid,
+        kind: ResourceKind,
+        id: Uuid,
     ) -> Result<ResourceContext, AuthzError> {
-        Err(AuthzError::ResourceNotFoundOrHidden)
+        match kind {
+            ResourceKind::ReviewTask => {
+                let row = sqlx::query(
+                    r#"
+                    SELECT da.owner_user_id, rr.review_status AS status
+                    FROM data_asset_review_records rr
+                    JOIN data_assets da ON da.id = rr.asset_id
+                    WHERE rr.id = $1
+                      AND da.deleted_at IS NULL
+                    "#,
+                )
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AuthzError::RepositoryError(e.to_string()))?
+                .ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+                Ok(ResourceContext {
+                    kind,
+                    id: Some(id),
+                    owner_user_id: Some(row.get("owner_user_id")),
+                    status: Some(row.get("status")),
+                    sensitivity: ResourceSensitivity::PrivateMetadata,
+                    metadata: serde_json::json!({}),
+                })
+            }
+            ResourceKind::Admin | ResourceKind::Authz | ResourceKind::Audit => {
+                Ok(ResourceContext {
+                    kind,
+                    id: Some(id),
+                    owner_user_id: None,
+                    status: Some("active".to_string()),
+                    sensitivity: ResourceSensitivity::AdminOnly,
+                    metadata: serde_json::json!({"scope": "system"}),
+                })
+            }
+            _ => Err(AuthzError::ResourceNotFoundOrHidden),
+        }
     }
 }

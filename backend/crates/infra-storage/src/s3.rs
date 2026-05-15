@@ -101,4 +101,25 @@ impl ObjectStorage for S3ObjectStorage {
             }
         }
     }
+
+    async fn get_object(&self, bucket: &str, key: &str) -> AppAssetResult<Vec<u8>> {
+        let resp = self
+            .client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|err| {
+                warn!(bucket, key, endpoint=%self.endpoint, error=%err, "get object failed");
+                AppAssetError::ServiceUnavailable(err.to_string())
+            })?;
+
+        let body = resp
+            .body
+            .collect()
+            .await
+            .map_err(|err| AppAssetError::ServiceUnavailable(err.to_string()))?;
+        Ok(body.into_bytes().to_vec())
+    }
 }

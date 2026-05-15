@@ -5,12 +5,15 @@ edition.workspace = true
 
 [dependencies]
 app-worker = { path = "../app-worker" }
+app-assets = { path = "../app-assets" }
 infra-config = { path = "../infra-config" }
 infra-db = { path = "../infra-db" }
 infra-nats = { path = "../infra-nats" }
 infra-outbox-pg = { path = "../infra-outbox-pg" }
 infra-authz-redis = { path = "../infra-authz-redis" }
 infra-redis = { path = "../infra-redis" }
+infra-storage = { path = "../infra-storage" }
+infra-lakehouse = { path = "../infra-lakehouse" }
 domain-authz = { path = "../domain-authz" }
 domain-events = { path = "../domain-events" }
 app-authz = { path = "../app-authz" }
@@ -28,6 +31,7 @@ async-trait.workspace = true
 hex.workspace = true
 sha2.workspace = true
 chrono.workspace = true
+secrecy.workspace = true
 
 [lib]
 name = "worker_main"

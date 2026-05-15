@@ -6,19 +6,14 @@ use tracing::warn;
 
 use app_assets::{AppAssetError, AppAssetResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PartitionStrategy {
     NoPartition,
+    #[default]
     IngestDate,
     AutoDetect,
     UserDefined,
-}
-
-impl Default for PartitionStrategy {
-    fn default() -> Self {
-        Self::IngestDate
-    }
 }
 
 impl PartitionStrategy {
@@ -263,23 +258,8 @@ impl IcebergRegistrar for LakekeeperIcebergRegistrar {
         let (namespace, table_name, table_identifier) =
             Self::build_table_identifier(owner_user_id, asset_id, version_no, logical_table_name);
 
-        // Ensure namespace exists, then create the table.
-        // Soft-fail: if Lakekeeper is unreachable, log and fall through with a noop-style
-        // reference so that business flows (DB writes, profile generation) are not blocked.
-        match self.ensure_namespace(&namespace).await {
-            Ok(()) => {}
-            Err(e) => {
-                warn!(error = %e, namespace, "lakekeeper namespace ensure failed; falling back to noop registration");
-            }
-        }
-
-        let _ = self
-            .create_table_via_rest(&namespace, &table_name)
-            .await
-            .map_err(|e| {
-                warn!(error = %e, table_identifier, "lakekeeper table create failed, proceeding with noop ref");
-                e
-            });
+        self.ensure_namespace(&namespace).await?;
+        self.create_table_via_rest(&namespace, &table_name).await?;
 
         Ok(IcebergTableRef {
             catalog_name: "lakekeeper".to_string(),

@@ -45,20 +45,24 @@ use crate::{
     assets_handler::DataAssetFileUploadedHandler, authz_handler::AuthzCacheInvalidationHandler,
 };
 use anyhow::Context;
+use app_assets::ObjectStorage;
 use app_worker::{
-    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
-    EmailSendRequestedHandler, FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT,
-    OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once,
-    run_dlq_watcher_once, run_relay_loop_once,
+    ConsumerRuntimeConfig, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig, WorkerMetrics,
+    run_consumer_loop_once, run_dlq_watcher_once, run_relay_loop_once,
 };
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
 use infra_authz_redis::RedisAuthzCache;
 use infra_config::AppConfig;
 use infra_db::connect_database;
+use infra_lakehouse::{
+    ClickHouseQueryEngine, IcebergRegistrar, LakekeeperIcebergRegistrar, NoopIcebergRegistrar,
+};
 use infra_nats::{ConsumerSpec, JetStreamAdmin, NatsRuntime, StreamSpec};
 use infra_outbox_pg::PgOutboxRepository;
 use infra_redis::connect_redis;
+use infra_storage::S3ObjectStorage;
+use secrecy::ExposeSecret;
 use tokio::{net::TcpListener, time};
 use tracing::error;
 
@@ -143,27 +147,42 @@ pub async fn run_embedded(
 
     let repo = PgOutboxRepository::new(pool.clone());
     let metrics = Arc::new(WorkerMetrics::default());
+    let storage: Arc<dyn ObjectStorage> = Arc::new(
+        S3ObjectStorage::from_config(&config)
+            .await
+            .context("worker init storage adapter failed")?,
+    );
+    let iceberg: Arc<dyn IcebergRegistrar> = if config.lakehouse.enabled {
+        Arc::new(LakekeeperIcebergRegistrar::new(
+            config.lakehouse.lakekeeper_catalog_url.clone(),
+            config.lakehouse.warehouse_name.clone(),
+            config.lakehouse.clickhouse_database.clone(),
+        ))
+    } else {
+        Arc::new(NoopIcebergRegistrar {
+            catalog_name: config.lakehouse.catalog_name.clone(),
+            warehouse_name: config.lakehouse.warehouse_name.clone(),
+            clickhouse_database: config.lakehouse.clickhouse_database.clone(),
+        })
+    };
+    let query_engine = Arc::new(
+        ClickHouseQueryEngine::new(
+            &config.lakehouse.clickhouse_url,
+            &config.lakehouse.clickhouse_database,
+            &config.lakehouse.clickhouse_user,
+            config.lakehouse.clickhouse_password.expose_secret(),
+        )
+        .with_experimental(),
+    );
 
     let mut registry = HandlerRegistry::default();
-    registry
-        .register(Arc::new(EmailSendRequestedHandler))
-        .map_err(anyhow::Error::msg)?;
-    registry
-        .register(Arc::new(AuditAppendRequestedHandler))
-        .map_err(anyhow::Error::msg)?;
-    registry
-        .register(Arc::new(ChainAnchorRequestedHandler))
-        .map_err(anyhow::Error::msg)?;
-    registry
-        .register(Arc::new(QualityProfileRequestedHandler))
-        .map_err(anyhow::Error::msg)?;
-    registry
-        .register(Arc::new(FileScanRequestedHandler))
-        .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(DataAssetFileUploadedHandler::new(
             pool.clone(),
             env.clone(),
+            storage,
+            iceberg,
+            query_engine,
         )))
         .map_err(anyhow::Error::msg)?;
 

@@ -103,11 +103,12 @@ mod tests {
     use infra_authz_redis::RedisAuthzCache;
     use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
     use infra_config::AppConfig;
-    use infra_db::connect_database;
+    use infra_db::{connect_database, run_migrations};
     use infra_mail::MemoryMailer;
     use infra_persistence::SqlxAuthRepositories;
     use infra_redis::connect_redis;
     use secrecy::ExposeSecret;
+    use tokio::sync::OnceCell;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -124,11 +125,20 @@ mod tests {
 
     use super::build_router;
 
+    static TEST_DB_MIGRATIONS: OnceCell<()> = OnceCell::const_new();
+
     async fn test_state() -> AppState {
         let app_config = AppConfig::load().expect("config should load");
         let db = connect_database(&app_config.database)
             .await
             .expect("db should connect");
+        TEST_DB_MIGRATIONS
+            .get_or_init(|| async {
+                run_migrations(&db.orm)
+                    .await
+                    .expect("migrations should run");
+            })
+            .await;
         let redis = connect_redis(&app_config.redis)
             .await
             .expect("redis connection should succeed");
@@ -212,6 +222,26 @@ mod tests {
             auth_service,
             authz_service,
         )
+    }
+
+    async fn seed_user(state: &AppState, user_id: Uuid, username: &str, role: &str) {
+        let pool = state.db.sqlx.clone().expect("sqlx enabled");
+        let unique_username = format!("{username}_{user_id}");
+        let unique_email = format!("{unique_username}@example.com");
+        sqlx::query(
+            "INSERT INTO users (id, username, email, email_normalized, display_name, role, status, email_verified_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', now(), now(), now())
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(&unique_username)
+        .bind(&unique_email)
+        .bind(&unique_email)
+        .bind(username)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .expect("insert test user");
     }
 
     #[tokio::test]
@@ -358,6 +388,7 @@ mod tests {
     async fn admin_audit_non_admin_returns_403() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_user", "buyer").await;
         let session_id = Uuid::now_v7();
         let jti = Uuid::now_v7();
         let (token, _) = state
@@ -394,6 +425,7 @@ mod tests {
     async fn admin_authz_roles_non_admin_returns_403() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_user", "buyer").await;
         let session_id = Uuid::now_v7();
         let jti = Uuid::now_v7();
         let (token, _) = state
@@ -503,6 +535,7 @@ mod tests {
     async fn me_permissions_with_token_returns_200() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_test", "buyer").await;
         let session_id = Uuid::now_v7();
         let jti = Uuid::now_v7();
         let (token, _) = state
@@ -539,6 +572,7 @@ mod tests {
     async fn seller_profile_returns_501() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_test", "buyer").await;
         let session_id = Uuid::now_v7();
         let jti = Uuid::now_v7();
         let (token, _) = state

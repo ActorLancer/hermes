@@ -36,7 +36,21 @@ pub(crate) fn effective_captcha_config(config: &AppConfig) -> CaptchaConfig {
     captcha
 }
 
-fn inject_bootstrap_admin_env(config: &AppConfig) {
+struct BootstrapAdminEnvGuard;
+
+impl Drop for BootstrapAdminEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: called during shutdown of the migration scope while process is still single-threaded.
+        unsafe {
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_USERNAME");
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_EMAIL");
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_DISPLAY_NAME");
+            std::env::remove_var("APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD");
+        }
+    }
+}
+
+fn inject_bootstrap_admin_env(config: &AppConfig) -> BootstrapAdminEnvGuard {
     // The migration crate reads bootstrap admin credentials from environment variables
     // because SeaORM migrations don't support direct parameter injection. We bridge the
     // gap by setting env vars from AppConfig during startup, before the migration runs.
@@ -68,6 +82,7 @@ fn inject_bootstrap_admin_env(config: &AppConfig) {
             config.auth.bootstrap_admin_password.expose_secret(),
         );
     }
+    BootstrapAdminEnvGuard
 }
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
@@ -82,7 +97,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         .context("failed to connect database")?;
 
     if config.database.auto_migrate {
-        inject_bootstrap_admin_env(&config);
+        let _env_guard = inject_bootstrap_admin_env(&config);
         run_migrations(&db.orm)
             .await
             .context("failed to run database migrations")?;

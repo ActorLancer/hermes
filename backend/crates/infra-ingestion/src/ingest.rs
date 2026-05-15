@@ -201,7 +201,7 @@ impl IngestionService {
     }
 
     fn ingest_yaml(&self, bytes: &[u8]) -> AppAssetResult<IngestionOutput> {
-        let value: serde_yaml::Value = serde_yaml::from_slice(bytes)
+        let value: yaml_serde::Value = yaml_serde::from_slice(bytes)
             .map_err(|e| AppAssetError::Unprocessable(e.to_string()))?;
         let json_value =
             serde_json::to_value(value).map_err(|e| AppAssetError::Unprocessable(e.to_string()))?;

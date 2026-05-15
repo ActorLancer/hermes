@@ -1743,6 +1743,7 @@ impl AssetRepository for SqlxAuthRepositories {
         owner_user_id: Uuid,
         input: CompleteAssetFileInput,
     ) -> AppAssetResult<Option<AssetFileSummary>> {
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let row = sqlx::query(
             r#"
             UPDATE data_asset_files f
@@ -1771,10 +1772,45 @@ impl AssetRepository for SqlxAuthRepositories {
         .bind(input.detected_mime)
         .bind(input.detected_format)
         .bind(owner_user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_asset_error)?;
-        row.as_ref().map(row_to_file_summary).transpose()
+        let file = row.as_ref().map(row_to_file_summary).transpose()?;
+        if let Some(updated) = &file {
+            let subject = format!("hermes.{}.file.uploaded.v1", self.nats_environment);
+            let payload = serde_json::json!({
+                "file_id": updated.id,
+                "asset_id": updated.asset_id,
+                "version_id": updated.version_id,
+                "owner_user_id": updated.owner_user_id,
+                "minio_bucket": updated.minio_bucket,
+                "minio_object_key": updated.minio_object_key,
+                "minio_etag": updated.minio_etag,
+                "sha256": updated.sha256,
+            });
+            sqlx::query(
+                r#"
+                INSERT INTO outbox_events (
+                    id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                    payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                )
+                VALUES (
+                    $1, 'DataAssetFileUploaded', 1, $2, 'data_asset', $3, $4,
+                    $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(subject)
+            .bind(updated.asset_id)
+            .bind(updated.owner_user_id)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+        }
+        tx.commit().await.map_err(map_asset_error)?;
+        Ok(file)
     }
 
     async fn list_files(
@@ -1967,6 +2003,33 @@ impl AssetRepository for SqlxAuthRepositories {
         .await
         .map_err(map_asset_error)?;
 
+        let subject = format!("hermes.{}.asset.review.submitted.v1", self.nats_environment);
+        let payload = serde_json::json!({
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "actor_user_id": owner_user_id,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+            )
+            VALUES (
+                $1, 'DataAssetReviewSubmitted', 1, $2, 'data_asset', $3, $4,
+                $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(subject)
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
         tx.commit().await.map_err(map_asset_error)?;
         row_to_review_summary(&row)
     }
@@ -2034,6 +2097,32 @@ impl AssetRepository for SqlxAuthRepositories {
                 .execute(&mut *tx)
                 .await
                 .map_err(map_asset_error)?;
+            let subject = format!("hermes.{}.asset.review.approved.v1", self.nats_environment);
+            let payload = serde_json::json!({
+                "asset_id": asset_id,
+                "version_id": version_id,
+                "actor_user_id": reviewer_user_id,
+            });
+            sqlx::query(
+                r#"
+                INSERT INTO outbox_events (
+                    id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                    payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                )
+                VALUES (
+                    $1, 'DataAssetReviewApproved', 1, $2, 'data_asset', $3, $4,
+                    $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(subject)
+            .bind(asset_id)
+            .bind(reviewer_user_id)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
         }
 
         tx.commit().await.map_err(map_asset_error)?;
@@ -2079,6 +2168,32 @@ impl AssetRepository for SqlxAuthRepositories {
                 .execute(&mut *tx)
                 .await
                 .map_err(map_asset_error)?;
+            let subject = format!("hermes.{}.asset.review.rejected.v1", self.nats_environment);
+            let payload = serde_json::json!({
+                "asset_id": asset_id,
+                "version_id": version_id,
+                "actor_user_id": reviewer_user_id,
+            });
+            sqlx::query(
+                r#"
+                INSERT INTO outbox_events (
+                    id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                    payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                )
+                VALUES (
+                    $1, 'DataAssetReviewRejected', 1, $2, 'data_asset', $3, $4,
+                    $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(subject)
+            .bind(asset_id)
+            .bind(reviewer_user_id)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
         }
 
         tx.commit().await.map_err(map_asset_error)?;
@@ -2087,17 +2202,40 @@ impl AssetRepository for SqlxAuthRepositories {
 
     async fn suspend_asset(
         &self,
-        _reviewer_user_id: Uuid,
+        reviewer_user_id: Uuid,
         asset_id: Uuid,
     ) -> AppAssetResult<Option<AssetSummary>> {
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let row = sqlx::query(
             "UPDATE data_assets SET status='suspended', updated_at=NOW() WHERE id=$1 RETURNING *",
         )
         .bind(asset_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_asset_error)?;
-        row.as_ref().map(row_to_asset_summary).transpose()
+        let out = row.as_ref().map(row_to_asset_summary).transpose()?;
+        if out.is_some() {
+            let meta = serde_json::json!({
+                "action": "suspend_asset",
+                "asset_id": asset_id,
+                "reviewer_user_id": reviewer_user_id,
+            });
+            sqlx::query(
+                r#"
+                INSERT INTO auth_audit_logs (
+                    id, user_id, event_type, success, metadata, created_at
+                ) VALUES ($1, $2, 'asset.suspend', true, $3, NOW())
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(reviewer_user_id)
+            .bind(meta)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+        }
+        tx.commit().await.map_err(map_asset_error)?;
+        Ok(out)
     }
 
     async fn list_public_assets(&self) -> AppAssetResult<Vec<PublicAssetSummary>> {
