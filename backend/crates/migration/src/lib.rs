@@ -10,6 +10,7 @@ mod m20260515_000007_add_outbox_max_attempts_enum;
 mod m20260515_000008_add_data_asset_indexes;
 mod m20260515_000009_fix_asset_conflict_constraints;
 mod m20260515_000010_harden_lakehouse_constraints;
+mod m20260515_000011_tighten_asset_column_constraints;
 
 pub struct Migrator;
 
@@ -27,6 +28,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260515_000008_add_data_asset_indexes::Migration),
             Box::new(m20260515_000009_fix_asset_conflict_constraints::Migration),
             Box::new(m20260515_000010_harden_lakehouse_constraints::Migration),
+            Box::new(m20260515_000011_tighten_asset_column_constraints::Migration),
         ]
     }
 }

@@ -1,63 +1,23 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, StringBuilder};
+use arrow::array::{
+    Array, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder,
+};
 use arrow::record_batch::RecordBatch;
 use arrow_json::ReaderBuilder;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 use futures::{StreamExt, stream};
 
 use crate::{
     DetectedFormat,
-    traits::{ColumnInfo, FormatReader, RecordBatchStream, SchemaInference},
+    traits::{
+        ColumnInfo, FormatReader, RecordBatchStream, ScalarKind, SchemaInference,
+        infer_scalar_kind, kind_matches, promote_kind, scalar_kind_to_arrow,
+    },
 };
 
 pub struct JsonReader;
 pub struct NdjsonReader;
-
-fn json_schema_from_batch(batch: &RecordBatch) -> Vec<ColumnInfo> {
-    batch
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| {
-            let canonical = super::super::traits::canonicalize_name(field.name());
-            ColumnInfo {
-                original_name: field.name().clone(),
-                canonical_name: canonical.clone(),
-                arrow_type: format!("{:?}", field.data_type()),
-                nullable: field.is_nullable(),
-            }
-        })
-        .collect()
-}
-
-fn read_json_batches_impl(input: &[u8]) -> Result<(Vec<RecordBatch>, Vec<ColumnInfo>), String> {
-    // Try JSON array first (serde_json), fall back to NDJSON (arrow-json).
-    if let Ok(records) = parse_json_array(input) {
-        if records.is_empty() {
-            return Err("no json records found".to_string());
-        }
-        let (batch, columns) = records_to_batch(&records)?;
-        return Ok((vec![batch], columns));
-    }
-
-    // Fallback: NDJSON parsing via arrow-json.
-    let mut rdr = ReaderBuilder::new(Arc::new(arrow_schema::Schema::empty()))
-        .build(std::io::Cursor::new(input))
-        .map_err(|e| e.to_string())?;
-
-    let mut batches: Vec<RecordBatch> = Vec::new();
-    while let Some(Ok(batch)) = rdr.next() {
-        batches.push(batch);
-    }
-
-    if batches.is_empty() {
-        return Err("no json records found".to_string());
-    }
-
-    let columns = json_schema_from_batch(&batches[0]);
-    Ok((batches, columns))
-}
 
 fn parse_json_array(
     input: &[u8],
@@ -76,63 +36,171 @@ fn parse_json_array(
     }
 }
 
-fn records_to_batch(
-    records: &[serde_json::Map<String, serde_json::Value>],
-) -> Result<(RecordBatch, Vec<ColumnInfo>), String> {
-    // Collect all unique keys.
-    let keys: Vec<String> = records
+fn collect_keys(records: &[serde_json::Map<String, serde_json::Value>]) -> Vec<String> {
+    records
         .iter()
         .flat_map(|r| r.keys().cloned())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .collect();
+        .collect()
+}
 
-    if keys.is_empty() {
-        return Err("no columns in json records".to_string());
+fn json_records_to_batches_typed(
+    records: &[serde_json::Map<String, serde_json::Value>],
+    keys: &[String],
+    kinds: &[ScalarKind],
+    nullable_flags: &[bool],
+) -> Result<(Vec<RecordBatch>, Vec<ColumnInfo>), String> {
+    if records.is_empty() || keys.is_empty() {
+        return Err("no json records or columns".to_string());
     }
 
-    let mut cols: Vec<StringBuilder> = keys.iter().map(|_| StringBuilder::new()).collect();
-    for rec in records {
-        for (i, key) in keys.iter().enumerate() {
-            if let Some(builder) = cols.get_mut(i) {
-                match rec.get(key) {
-                    Some(serde_json::Value::String(s)) => builder.append_value(s),
-                    Some(v) => builder.append_value(v.to_string()),
-                    None => builder.append_null(),
-                }
-            }
-        }
+    let mut typed_arrays: Vec<Arc<dyn Array>> = Vec::new();
+    for (idx, key) in keys.iter().enumerate() {
+        let kind = kinds.get(idx).copied().unwrap_or(ScalarKind::Utf8);
+        let nullable = nullable_flags.get(idx).copied().unwrap_or(true);
+        let array = build_typed_array(records, key, kind, nullable)?;
+        typed_arrays.push(Arc::from(array));
     }
-
-    let arrays: Vec<Arc<dyn Array>> = cols
-        .into_iter()
-        .map(|mut b| Arc::new(b.finish()) as Arc<dyn Array>)
-        .collect();
 
     let fields: Vec<Field> = keys
         .iter()
-        .map(|k| {
+        .enumerate()
+        .map(|(idx, k)| {
             let canonical = super::super::traits::canonicalize_name(k);
-            Field::new(&canonical, DataType::Utf8, true)
+            let kind = kinds.get(idx).copied().unwrap_or(ScalarKind::Utf8);
+            let nullable = nullable_flags.get(idx).copied().unwrap_or(true);
+            Field::new(&canonical, scalar_kind_to_arrow(kind), nullable)
         })
         .collect();
 
-    let columns: Vec<ColumnInfo> = keys
+    let columns: Vec<ColumnInfo> = fields
         .iter()
-        .map(|k| {
-            let canonical = super::super::traits::canonicalize_name(k);
-            ColumnInfo {
-                original_name: k.clone(),
-                canonical_name: canonical,
-                arrow_type: "Utf8".to_string(),
-                nullable: true,
-            }
+        .enumerate()
+        .map(|(i, f)| ColumnInfo {
+            original_name: keys[i].clone(),
+            canonical_name: f.name().clone(),
+            arrow_type: format!("{:?}", f.data_type()),
+            nullable: f.is_nullable(),
         })
         .collect();
 
     let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(schema, arrays).map_err(|e| e.to_string())?;
-    Ok((batch, columns))
+    let batch = RecordBatch::try_new(schema, typed_arrays).map_err(|e| e.to_string())?;
+    Ok((vec![batch], columns))
+}
+
+fn build_typed_array(
+    records: &[serde_json::Map<String, serde_json::Value>],
+    key: &str,
+    kind: ScalarKind,
+    nullable: bool,
+) -> Result<Box<dyn Array>, String> {
+    match kind {
+        ScalarKind::Null | ScalarKind::Utf8 => {
+            let mut builder = StringBuilder::new();
+            for rec in records {
+                match rec.get(key) {
+                    Some(serde_json::Value::String(s)) => builder.append_value(s),
+                    Some(v) => builder.append_value(v.to_string()),
+                    None => {
+                        if nullable {
+                            builder.append_null();
+                        } else {
+                            builder.append_value("");
+                        }
+                    }
+                }
+            }
+            Ok(Box::new(builder.finish()))
+        }
+        ScalarKind::Boolean => {
+            let mut builder = BooleanBuilder::new();
+            for rec in records {
+                match rec.get(key).and_then(|v| v.as_bool()) {
+                    Some(b) => builder.append_value(b),
+                    _ => {
+                        if nullable {
+                            builder.append_null();
+                        } else {
+                            builder.append_value(false);
+                        }
+                    }
+                }
+            }
+            Ok(Box::new(builder.finish()))
+        }
+        ScalarKind::Int64 => {
+            let mut builder = Int64Builder::new();
+            for rec in records {
+                match rec.get(key).and_then(|v| v.as_i64()) {
+                    Some(n) => builder.append_value(n),
+                    _ => {
+                        if nullable {
+                            builder.append_null();
+                        } else {
+                            builder.append_value(0);
+                        }
+                    }
+                }
+            }
+            Ok(Box::new(builder.finish()))
+        }
+        ScalarKind::Float64 => {
+            let mut builder = Float64Builder::new();
+            for rec in records {
+                match rec.get(key).and_then(|v| v.as_f64()) {
+                    Some(n) => builder.append_value(n),
+                    _ => {
+                        if nullable {
+                            builder.append_null();
+                        } else {
+                            builder.append_value(0.0);
+                        }
+                    }
+                }
+            }
+            Ok(Box::new(builder.finish()))
+        }
+        ScalarKind::Timestamp => {
+            let mut builder = TimestampMillisecondBuilder::new();
+            for rec in records {
+                match rec.get(key).and_then(|v| v.as_str()) {
+                    Some(s) => {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                            builder.append_value(dt.timestamp_millis());
+                        } else if let Ok(dt) =
+                            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                        {
+                            builder.append_value(dt.and_utc().timestamp_millis());
+                        } else {
+                            if nullable {
+                                builder.append_null();
+                            } else {
+                                builder.append_value(0);
+                            }
+                        }
+                    }
+                    _ => {
+                        if nullable {
+                            builder.append_null();
+                        } else {
+                            builder.append_value(0);
+                        }
+                    }
+                }
+            }
+            Ok(Box::new(builder.finish()))
+        }
+    }
+}
+
+fn json_value_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 impl FormatReader for JsonReader {
@@ -145,7 +213,53 @@ impl FormatReader for JsonReader {
         input: &[u8],
         _filename: Option<&str>,
     ) -> Result<SchemaInference, String> {
-        let (batches, columns) = read_json_batches_impl(input)?;
+        let records = parse_json_array(input)?;
+        if records.is_empty() {
+            return Err("no json records found".to_string());
+        }
+
+        let keys = collect_keys(&records);
+        if keys.is_empty() {
+            return Err("no columns in json records".to_string());
+        }
+
+        // Two-phase inference: sample then full validation
+        let sample_limit = 512usize;
+        let mut kinds = vec![ScalarKind::Null; keys.len()];
+        let mut nullable = vec![false; keys.len()];
+
+        for rec in records.iter().take(sample_limit) {
+            for (idx, key) in keys.iter().enumerate() {
+                let raw = rec
+                    .get(key)
+                    .map(json_value_to_string)
+                    .unwrap_or_default();
+                let detected = infer_scalar_kind(&raw);
+                if detected == ScalarKind::Null {
+                    nullable[idx] = true;
+                }
+                kinds[idx] = promote_kind(kinds[idx], detected);
+            }
+        }
+
+        // Full validation pass
+        for rec in &records {
+            for (idx, key) in keys.iter().enumerate() {
+                let raw = rec
+                    .get(key)
+                    .map(json_value_to_string)
+                    .unwrap_or_default();
+                if raw.is_empty() {
+                    nullable[idx] = true;
+                    continue;
+                }
+                if !kind_matches(&raw, kinds[idx]) {
+                    kinds[idx] = ScalarKind::Utf8;
+                }
+            }
+        }
+
+        let (batches, columns) = json_records_to_batches_typed(&records, &keys, &kinds, &nullable)?;
         let merged = if batches.len() > 1 {
             arrow::compute::concat_batches(&batches[0].schema(), &batches)
                 .map_err(|e| e.to_string())?
@@ -168,36 +282,62 @@ impl FormatReader for JsonReader {
                 return futures::future::ready(None);
             }
             let result: Result<Option<RecordBatch>, String> = (|| {
-                // Try JSON array first.
                 if let Ok(records) = parse_json_array(data.as_slice()) {
                     if records.is_empty() {
                         return Ok(None);
                     }
-                    let (batch, _) = records_to_batch(&records)?;
-                    return Ok(Some(batch));
-                }
-                // Fallback: NDJSON.
-                let mut rdr = ReaderBuilder::new(Arc::new(arrow_schema::Schema::empty()))
-                    .build(std::io::Cursor::new(data.as_slice()))
-                    .map_err(|e| e.to_string())?;
-                let mut batches: Vec<RecordBatch> = Vec::new();
-                while let Some(Ok(b)) = rdr.next() {
-                    batches.push(b);
-                }
-                if batches.is_empty() {
-                    Ok(None)
-                } else if batches.len() == 1 {
-                    Ok(Some(batches.into_iter().next().unwrap()))
+                    let keys = collect_keys(&records);
+                    let kinds = vec![ScalarKind::Utf8; keys.len()];
+                    let nullable = vec![true; keys.len()];
+                    let (mut batches, _) =
+                        json_records_to_batches_typed(&records, &keys, &kinds, &nullable)?;
+                    Ok(Some(batches.remove(0)))
                 } else {
-                    arrow::compute::concat_batches(&batches[0].schema(), &batches)
-                        .map_err(|e| e.to_string())
-                        .map(Some)
+                    // NDJSON fallback
+                    let mut rdr = ReaderBuilder::new(Arc::new(arrow_schema::Schema::empty()))
+                        .build(std::io::Cursor::new(data.as_slice()))
+                        .map_err(|e| e.to_string())?;
+                    let mut batches: Vec<RecordBatch> = Vec::new();
+                    while let Some(Ok(b)) = rdr.next() {
+                        batches.push(b);
+                    }
+                    if batches.is_empty() {
+                        Ok(None)
+                    } else if batches.len() == 1 {
+                        Ok(Some(batches.into_iter().next().unwrap()))
+                    } else {
+                        arrow::compute::concat_batches(&batches[0].schema(), &batches)
+                            .map_err(|e| e.to_string())
+                            .map(Some)
+                    }
                 }
             })();
             futures::future::ready(Some((result, (data, true))))
         });
         Ok(stream.boxed())
     }
+}
+
+fn parse_ndjson_records(
+    input: &[u8],
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, String> {
+    let text = std::str::from_utf8(input).map_err(|e| e.to_string())?;
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+        match value {
+            serde_json::Value::Object(m) => records.push(m),
+            _ => return Err("ndjson line is not an object".to_string()),
+        }
+    }
+    if records.is_empty() {
+        return Err("no ndjson records found".to_string());
+    }
+    Ok(records)
 }
 
 impl FormatReader for NdjsonReader {
@@ -210,13 +350,133 @@ impl FormatReader for NdjsonReader {
         input: &[u8],
         _filename: Option<&str>,
     ) -> Result<SchemaInference, String> {
-        JsonReader.infer_schema(input, _filename).map(|mut s| {
-            s.detected_format = DetectedFormat::Ndjson;
-            s
+        let records = parse_ndjson_records(input)?;
+        let keys = collect_keys(&records);
+        if keys.is_empty() {
+            return Err("no columns in ndjson records".to_string());
+        }
+
+        // Two-phase inference: sample then full validation
+        let sample_limit = 512usize;
+        let mut kinds = vec![ScalarKind::Null; keys.len()];
+        let mut nullable = vec![false; keys.len()];
+
+        for rec in records.iter().take(sample_limit) {
+            for (idx, key) in keys.iter().enumerate() {
+                let raw = rec
+                    .get(key)
+                    .map(json_value_to_string)
+                    .unwrap_or_default();
+                let detected = infer_scalar_kind(&raw);
+                if detected == ScalarKind::Null {
+                    nullable[idx] = true;
+                }
+                kinds[idx] = promote_kind(kinds[idx], detected);
+            }
+        }
+
+        // Full validation pass
+        for rec in &records {
+            for (idx, key) in keys.iter().enumerate() {
+                let raw = rec
+                    .get(key)
+                    .map(json_value_to_string)
+                    .unwrap_or_default();
+                if raw.is_empty() {
+                    nullable[idx] = true;
+                    continue;
+                }
+                if !kind_matches(&raw, kinds[idx]) {
+                    kinds[idx] = ScalarKind::Utf8;
+                }
+            }
+        }
+
+        let (batches, columns) = json_records_to_batches_typed(&records, &keys, &kinds, &nullable)?;
+        let merged = if batches.len() > 1 {
+            arrow::compute::concat_batches(&batches[0].schema(), &batches)
+                .map_err(|e| e.to_string())?
+        } else {
+            batches.into_iter().next().unwrap()
+        };
+
+        Ok(SchemaInference {
+            schema: merged.schema(),
+            row_count_estimate: merged.num_rows(),
+            detected_format: DetectedFormat::Ndjson,
+            sample_columns: columns,
         })
     }
 
     fn read_batches(&self, input: &[u8], schema: SchemaRef) -> Result<RecordBatchStream, String> {
         JsonReader.read_batches(input, schema)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_array_infers_types() {
+        let reader = JsonReader;
+        let input = br#"[
+            {"id": 1, "score": 98.5, "active": true, "created": "2026-01-01T01:02:03Z", "name": "Alice"},
+            {"id": 2, "score": 70.1, "active": false, "created": "2026-01-02T08:00:00Z", "name": "Bob"},
+            {"id": 3, "score": 55.0, "active": true, "created": "2026-01-03T12:00:00Z", "name": "Carol"}
+        ]"#;
+
+        let inferred = reader
+            .infer_schema(input, Some("data.json"))
+            .expect("schema");
+
+        let field_types = inferred
+            .schema
+            .fields()
+            .iter()
+            .map(|f| format!("{:?}", f.data_type()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            field_types.iter().filter(|t| t.contains("Int64")).count(),
+            1
+        );
+        assert_eq!(
+            field_types.iter().filter(|t| t.contains("Float64")).count(),
+            1
+        );
+        assert_eq!(field_types.iter().filter(|t| t == &"Boolean").count(), 1);
+        assert!(field_types.iter().any(|t| t.contains("Timestamp")));
+        assert_eq!(field_types.iter().filter(|t| t == &"Utf8").count(), 1);
+    }
+
+    #[test]
+    fn json_infers_utf8_for_mixed_column() {
+        let reader = JsonReader;
+        let input = br#"[
+            {"mixed": 1},
+            {"mixed": "hello"}
+        ]"#;
+
+        let inferred = reader.infer_schema(input, None).expect("schema");
+        let first = inferred.schema.field(0);
+        assert_eq!(format!("{:?}", first.data_type()), "Utf8");
+        // Not nullable: no null values in the data
+        assert!(!first.is_nullable());
+    }
+
+    #[test]
+    fn json_nullable_detection() {
+        let reader = JsonReader;
+        let input = br#"[
+            {"val": 10},
+            {"val": null},
+            {"val": 30}
+        ]"#;
+
+        let inferred = reader.infer_schema(input, None).expect("schema");
+        let field = inferred.schema.field(0);
+        assert_eq!(format!("{:?}", field.data_type()), "Int64");
+        assert!(field.is_nullable());
     }
 }

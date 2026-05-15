@@ -9,7 +9,8 @@ pub use ingest::{
 };
 pub use readers::{CsvReader, ExcelReader, JsonReader, NdjsonReader, ParquetReader, YamlReader};
 pub use traits::{
-    ColumnInfo, FormatReader, ParquetWriteResult, RecordBatchStream, SchemaInference,
-    StandardizedWriter, TableContext, canonicalize_name, columns_from_schema,
+    ColumnInfo, FormatReader, ParquetWriteResult, RecordBatchStream, ScalarKind, SchemaInference,
+    StandardizedWriter, TableContext, canonicalize_name, columns_from_schema, infer_scalar_kind,
+    kind_matches, promote_kind, scalar_kind_to_arrow,
 };
 pub use writer::InMemoryParquetWriter;

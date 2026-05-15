@@ -2,13 +2,16 @@ use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
 use arrow_csv::ReaderBuilder;
+use arrow_schema::Field;
 use arrow_schema::SchemaRef;
-use arrow_schema::{DataType, Field};
 use futures::{StreamExt, stream};
 
 use crate::{
     DetectedFormat,
-    traits::{FormatReader, RecordBatchStream, SchemaInference},
+    traits::{
+        FormatReader, RecordBatchStream, ScalarKind, SchemaInference, infer_scalar_kind,
+        kind_matches, promote_kind, scalar_kind_to_arrow,
+    },
 };
 
 pub struct CsvReader {
@@ -24,86 +27,6 @@ impl Default for CsvReader {
             delimiter: b',',
             batch_size: 8096,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScalarKind {
-    Null,
-    Boolean,
-    Int64,
-    Float64,
-    Timestamp,
-    Utf8,
-}
-
-fn infer_scalar_kind(value: &str) -> ScalarKind {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return ScalarKind::Null;
-    }
-    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
-        return ScalarKind::Boolean;
-    }
-    if trimmed.parse::<i64>().is_ok() {
-        return ScalarKind::Int64;
-    }
-    if trimmed.parse::<f64>().is_ok() {
-        return ScalarKind::Float64;
-    }
-    if chrono::DateTime::parse_from_rfc3339(trimmed).is_ok()
-        || chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").is_ok()
-        || chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
-    {
-        return ScalarKind::Timestamp;
-    }
-    ScalarKind::Utf8
-}
-
-fn promote_kind(left: ScalarKind, right: ScalarKind) -> ScalarKind {
-    use ScalarKind::*;
-    match (left, right) {
-        (Null, v) | (v, Null) => v,
-        (a, b) if a == b => a,
-        (Int64, Float64) | (Float64, Int64) => Float64,
-        (Int64, Timestamp) | (Timestamp, Int64) => Utf8,
-        (Float64, Timestamp) | (Timestamp, Float64) => Utf8,
-        (Boolean, Utf8) | (Utf8, Boolean) => Utf8,
-        (Boolean, Int64) | (Int64, Boolean) => Utf8,
-        (Boolean, Float64) | (Float64, Boolean) => Utf8,
-        (Timestamp, Utf8) | (Utf8, Timestamp) => Utf8,
-        _ => Utf8,
-    }
-}
-
-fn kind_matches(value: &str, expected: ScalarKind) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    match expected {
-        ScalarKind::Null => trimmed.is_empty(),
-        ScalarKind::Boolean => {
-            trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false")
-        }
-        ScalarKind::Int64 => trimmed.parse::<i64>().is_ok(),
-        ScalarKind::Float64 => trimmed.parse::<f64>().is_ok(),
-        ScalarKind::Timestamp => {
-            chrono::DateTime::parse_from_rfc3339(trimmed).is_ok()
-                || chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").is_ok()
-                || chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
-        }
-        ScalarKind::Utf8 => true,
-    }
-}
-
-fn scalar_kind_to_arrow(kind: ScalarKind) -> DataType {
-    match kind {
-        ScalarKind::Null | ScalarKind::Utf8 => DataType::Utf8,
-        ScalarKind::Boolean => DataType::Boolean,
-        ScalarKind::Int64 => DataType::Int64,
-        ScalarKind::Float64 => DataType::Float64,
-        ScalarKind::Timestamp => DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
     }
 }
 
