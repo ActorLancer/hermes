@@ -1,28 +1,37 @@
 package client
 
 import (
-	"context"
+	"bytes"
+	"crypto/tls"
 	"fmt"
+	"io"
+	stdmail "net/mail"
 	"strings"
 	"time"
 
-	"github.com/antihax/optional"
-	mailslurp "github.com/mailslurp/mailslurp-client-go"
+	"github.com/emersion/go-imap"
+	imapclient "github.com/emersion/go-imap/client"
+	gomail "github.com/emersion/go-message/mail"
 
 	"hermes/services-go/tbox/internal/config"
 )
 
-// Client wraps the MailSlurp SDK for our operations.
+const (
+	qqIMAPAddr = "imap.qq.com:993"
+)
+
+// Client wraps QQ IMAP operations.
 type Client struct {
-	api *mailslurp.APIClient
+	cfg    *config.Config
+	dialer func(addr string, tlsConfig *tls.Config) (imapConn, error)
+	sleep  func(d time.Duration)
 }
 
-// InboxInfo is the public representation of a MailSlurp inbox.
-type InboxInfo struct {
-	ID           string `json:"id" yaml:"id"`
-	EmailAddress string `json:"email_address" yaml:"email_address"`
-	Name         string `json:"name,omitempty" yaml:"name,omitempty"`
-	CreatedAt    string `json:"created_at,omitempty" yaml:"created_at,omitempty"`
+type imapConn interface {
+	Login(username, password string) error
+	Select(mailbox string, readOnly bool) (*imap.MailboxStatus, error)
+	Fetch(seqset *imap.SeqSet, items []imap.FetchItem, ch chan *imap.Message) error
+	Logout() error
 }
 
 // EmailInfo is the public representation of an email.
@@ -36,211 +45,186 @@ type EmailInfo struct {
 }
 
 func New(cfg *config.Config) *Client {
-	apiCfg := mailslurp.NewConfiguration()
-	apiCfg.AddDefaultHeader("x-api-key", cfg.MailSlurpAPIKey)
-	return &Client{api: mailslurp.NewAPIClient(apiCfg)}
-}
-
-func (c *Client) ctx() context.Context {
-	return context.Background()
-}
-
-func strPtr(s *string) string {
-	if s == nil {
-		return ""
+	return &Client{
+		cfg: cfg,
+		dialer: func(addr string, tlsConfig *tls.Config) (imapConn, error) {
+			return imapclient.DialTLS(addr, tlsConfig)
+		},
+		sleep: time.Sleep,
 	}
-	return *s
 }
 
-func timeStr(t time.Time) string {
-	return t.Format(time.RFC3339)
-}
+// GetLatestEmail returns the most recent email in the QQ inbox.
+func (c *Client) GetLatestEmail(qqEmail string) (*EmailInfo, error) {
+	if c.cfg == nil {
+		return nil, fmt.Errorf("config is not initialized")
+	}
 
-// CreateInbox creates a random permanent inbox.
-func (c *Client) CreateInbox() (*InboxInfo, error) {
-	inbox, _, err := c.api.InboxControllerApi.CreateInboxWithDefaults(c.ctx())
+	account, err := c.cfg.FindQQAccount(qqEmail)
 	if err != nil {
-		return nil, fmt.Errorf("create inbox: %w", err)
+		return nil, err
 	}
-	return &InboxInfo{
-		ID:           inbox.Id,
-		EmailAddress: inbox.EmailAddress,
-		Name:         strPtr(inbox.Name),
-		CreatedAt:    timeStr(inbox.CreatedAt),
-	}, nil
-}
 
-// ListInboxes returns all inboxes.
-func (c *Client) ListInboxes() ([]InboxInfo, error) {
-	page, _, err := c.api.InboxControllerApi.GetAllInboxes(c.ctx(), &mailslurp.GetAllInboxesOpts{
-		Size: optional.NewInt32(1000),
-	})
+	if c.sleep != nil {
+		c.sleep(time.Duration(c.cfg.RequestDelaySeconds) * time.Second)
+	}
+
+	conn, err := c.dialer(qqIMAPAddr, &tls.Config{ServerName: "imap.qq.com"})
 	if err != nil {
-		return nil, fmt.Errorf("list inboxes: %w", err)
+		return nil, fmt.Errorf("connect qq imap: %w", err)
 	}
-	var inboxes []InboxInfo
-	for _, inbox := range page.Content {
-		inboxes = append(inboxes, InboxInfo{
-			ID:           inbox.Id,
-			EmailAddress: strPtr(inbox.EmailAddress),
-			Name:         strPtr(inbox.Name),
-			CreatedAt:    timeStr(inbox.CreatedAt),
-		})
-	}
-	return inboxes, nil
-}
+	defer conn.Logout()
 
-// DeleteInbox deletes an inbox by ID.
-func (c *Client) DeleteInbox(inboxID string) error {
-	_, err := c.api.InboxControllerApi.DeleteInbox(c.ctx(), inboxID)
+	if err := conn.Login(account.Email, account.AuthCode); err != nil {
+		return nil, fmt.Errorf("imap login failed for %s: %w", account.Email, err)
+	}
+
+	mbox, err := conn.Select("INBOX", true)
 	if err != nil {
-		return fmt.Errorf("delete inbox: %w", err)
+		return nil, fmt.Errorf("select inbox: %w", err)
 	}
-	return nil
-}
+	if mbox.Messages == 0 {
+		return nil, fmt.Errorf("no emails found in qq inbox %s", account.Email)
+	}
 
-// CleanInbox removes all emails from an inbox (keeps the inbox).
-func (c *Client) CleanInbox(inboxID string) error {
-	_, err := c.api.InboxControllerApi.DeleteAllInboxEmails(c.ctx(), inboxID)
+	seqset := new(imap.SeqSet)
+	seqset.AddNum(mbox.Messages)
+
+	section := &imap.BodySectionName{}
+	items := []imap.FetchItem{imap.FetchEnvelope, imap.FetchInternalDate, imap.FetchUid, section.FetchItem()}
+
+	messages := make(chan *imap.Message, 1)
+	if err := conn.Fetch(seqset, items, messages); err != nil {
+		return nil, fmt.Errorf("fetch latest email: %w", err)
+	}
+
+	msg := <-messages
+	if msg == nil {
+		return nil, fmt.Errorf("latest email not found for %s", account.Email)
+	}
+
+	body, err := parseBody(msg, section)
 	if err != nil {
-		return fmt.Errorf("clean inbox: %w", err)
-	}
-	return nil
-}
-
-// GetLatestEmail returns the most recent email in the inbox.
-func (c *Client) GetLatestEmail(inboxID string) (*EmailInfo, error) {
-	page, _, err := c.api.InboxControllerApi.GetInboxEmailsPaginated(c.ctx(), inboxID, &mailslurp.GetInboxEmailsPaginatedOpts{
-		Size: optional.NewInt32(1),
-		Sort: optional.NewString("DESC"),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("get latest email: %w", err)
-	}
-	if len(page.Content) == 0 {
-		return nil, fmt.Errorf("no emails found in inbox %s", inboxID)
+		return nil, fmt.Errorf("parse latest email body: %w", err)
 	}
 
-	emailPreview := page.Content[0]
-	full, _, err := c.api.EmailControllerApi.GetEmail(c.ctx(), emailPreview.Id)
-	if err != nil {
-		return nil, fmt.Errorf("get full email: %w", err)
-	}
-
+	subject := ""
+	from := ""
 	to := ""
-	if len(full.To) > 0 {
-		to = full.To[0]
+	createdAt := msg.InternalDate.Format(time.RFC3339)
+	uid := fmt.Sprintf("%d", msg.Uid)
+
+	if msg.Envelope != nil {
+		subject = strings.TrimSpace(msg.Envelope.Subject)
+		from = firstAddress(msg.Envelope.From)
+		to = firstAddress(msg.Envelope.To)
+		if !msg.Envelope.Date.IsZero() {
+			createdAt = msg.Envelope.Date.Format(time.RFC3339)
+		}
 	}
 
 	return &EmailInfo{
-		ID:        full.Id,
-		Subject:   strPtr(full.Subject),
-		Body:      strPtr(full.Body),
-		From:      strPtr(full.From),
+		ID:        uid,
+		Subject:   subject,
+		Body:      body,
+		From:      from,
 		To:        to,
-		CreatedAt: timeStr(full.CreatedAt),
+		CreatedAt: createdAt,
 	}, nil
 }
 
-// ExtractCodeFromLatestEmail uses MailSlurp's built-in code extraction on the latest email.
-func (c *Client) ExtractCodeFromLatestEmail(inboxID string) (*string, *EmailInfo, error) {
-	page, _, err := c.api.InboxControllerApi.GetInboxEmailsPaginated(c.ctx(), inboxID, &mailslurp.GetInboxEmailsPaginatedOpts{
-		Size: optional.NewInt32(1),
-		Sort: optional.NewString("DESC"),
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("get latest email: %w", err)
+func firstAddress(addrs []*imap.Address) string {
+	if len(addrs) == 0 || addrs[0] == nil {
+		return ""
 	}
-	if len(page.Content) == 0 {
-		return nil, nil, fmt.Errorf("no emails found in inbox %s", inboxID)
+	mailbox := strings.TrimSpace(addrs[0].MailboxName)
+	host := strings.TrimSpace(addrs[0].HostName)
+	if mailbox == "" || host == "" {
+		return ""
 	}
-
-	emailPreview := page.Content[0]
-	emailID := emailPreview.Id
-
-	// Use MailSlurp's built-in code extraction.
-	codes, _, err := c.api.EmailControllerApi.GetEmailCodes(c.ctx(), emailID, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("extract codes: %w", err)
-	}
-
-	full, _, err := c.api.EmailControllerApi.GetEmail(c.ctx(), emailID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("get full email: %w", err)
-	}
-
-	to := ""
-	if len(full.To) > 0 {
-		to = full.To[0]
-	}
-
-	info := &EmailInfo{
-		ID:        full.Id,
-		Subject:   strPtr(full.Subject),
-		Body:      strPtr(full.Body),
-		From:      strPtr(full.From),
-		To:        to,
-		CreatedAt: timeStr(full.CreatedAt),
-	}
-
-	if codes.Found && codes.Code != nil {
-		return codes.Code, info, nil
-	}
-	return nil, info, nil
+	return mailbox + "@" + host
 }
 
-// ExtractCodeFromInboxFiltered scans recent emails in DESC order and returns the first code
-// that matches optional subject keyword and created-at lower bound (unix seconds).
-func (c *Client) ExtractCodeFromInboxFiltered(
-	inboxID string,
-	subjectContains string,
-	sinceUnix int64,
-) (*string, *EmailInfo, error) {
-	page, _, err := c.api.InboxControllerApi.GetInboxEmailsPaginated(c.ctx(), inboxID, &mailslurp.GetInboxEmailsPaginatedOpts{
-		Size: optional.NewInt32(20),
-		Sort: optional.NewString("DESC"),
-	})
+func parseBody(msg *imap.Message, section *imap.BodySectionName) (string, error) {
+	literal := msg.GetBody(section)
+	if literal == nil {
+		return "", fmt.Errorf("email body is empty")
+	}
+
+	raw, err := io.ReadAll(literal)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list inbox emails: %w", err)
+		return "", fmt.Errorf("read body literal: %w", err)
 	}
-	if len(page.Content) == 0 {
-		return nil, nil, fmt.Errorf("no emails found in inbox %s", inboxID)
+	if len(raw) == 0 {
+		return "", fmt.Errorf("email body is empty")
 	}
 
-	needle := strings.TrimSpace(strings.ToLower(subjectContains))
-	for _, preview := range page.Content {
-		if sinceUnix > 0 && preview.CreatedAt.Unix() < sinceUnix {
-			continue
+	parsedBody, err := parseBodyWithMime(raw)
+	if err == nil && strings.TrimSpace(parsedBody) != "" {
+		return strings.TrimSpace(parsedBody), nil
+	}
+
+	msgRaw, err := stdmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return strings.TrimSpace(string(raw)), nil
+	}
+	fallbackBody, err := io.ReadAll(msgRaw.Body)
+	if err != nil {
+		return strings.TrimSpace(string(raw)), nil
+	}
+	if strings.TrimSpace(string(fallbackBody)) == "" {
+		return strings.TrimSpace(string(raw)), nil
+	}
+	return strings.TrimSpace(string(fallbackBody)), nil
+}
+
+func parseBodyWithMime(raw []byte) (string, error) {
+	mr, err := gomail.CreateReader(bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+
+	var plainTextBody string
+	var htmlBody string
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
 		}
-
-		full, _, err := c.api.EmailControllerApi.GetEmail(c.ctx(), preview.Id)
 		if err != nil {
-			continue
+			return "", err
 		}
-		subject := strings.TrimSpace(strPtr(full.Subject))
-		if needle != "" && !strings.Contains(strings.ToLower(subject), needle) {
+
+		h, ok := part.Header.(*gomail.InlineHeader)
+		if !ok {
 			continue
 		}
 
-		to := ""
-		if len(full.To) > 0 {
-			to = full.To[0]
+		contentType, _, _ := h.ContentType()
+		partBytes, err := io.ReadAll(part.Body)
+		if err != nil {
+			return "", err
 		}
-		info := &EmailInfo{
-			ID:        full.Id,
-			Subject:   subject,
-			Body:      strPtr(full.Body),
-			From:      strPtr(full.From),
-			To:        to,
-			CreatedAt: timeStr(full.CreatedAt),
+		text := strings.TrimSpace(string(partBytes))
+		if text == "" {
+			continue
 		}
 
-		codes, _, err := c.api.EmailControllerApi.GetEmailCodes(c.ctx(), preview.Id, nil)
-		if err == nil && codes.Found && codes.Code != nil {
-			return codes.Code, info, nil
+		if strings.HasPrefix(contentType, "text/plain") && plainTextBody == "" {
+			plainTextBody = text
+			continue
 		}
-		return nil, info, nil
+		if strings.HasPrefix(contentType, "text/html") && htmlBody == "" {
+			htmlBody = text
+		}
 	}
 
-	return nil, nil, fmt.Errorf("no emails matched filter in inbox %s", inboxID)
+	if plainTextBody != "" {
+		return plainTextBody, nil
+	}
+	if htmlBody != "" {
+		return htmlBody, nil
+	}
+	return "", nil
 }

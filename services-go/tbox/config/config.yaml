@@ -1,3 +1,6 @@
 # tbox configuration
 output_format: json
-inbox_prefix: tbox
+request_delay_seconds: 10
+qq_accounts:
+    - email: "1507964109@qq.com"
+      auth_code: "rmmijwjqpkmggegg"

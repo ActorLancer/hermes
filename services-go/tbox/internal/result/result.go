@@ -29,13 +29,6 @@ func Errorf(format string, args ...interface{}) Result {
 
 // ——— Command-specific output types ———
 
-type InboxOutput struct {
-	ID           string `json:"id" yaml:"id"`
-	EmailAddress string `json:"email_address" yaml:"email_address"`
-	Name         string `json:"name,omitempty" yaml:"name,omitempty"`
-	CreatedAt    string `json:"created_at,omitempty" yaml:"created_at,omitempty"`
-}
-
 type EmailOutput struct {
 	ID        string `json:"id" yaml:"id"`
 	Subject   string `json:"subject" yaml:"subject"`

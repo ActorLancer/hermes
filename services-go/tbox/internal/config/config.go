@@ -4,28 +4,34 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/viper"
 )
 
+type QQAccount struct {
+	Email    string `mapstructure:"email"`
+	AuthCode string `mapstructure:"auth_code"`
+}
+
 type Config struct {
-	MailSlurpAPIKey string `mapstructure:"mailslurp_api_key"`
-	OutputFormat    string `mapstructure:"output_format"`
-	InboxPrefix     string `mapstructure:"inbox_prefix"`
+	OutputFormat        string      `mapstructure:"output_format"`
+	RequestDelaySeconds int         `mapstructure:"request_delay_seconds"`
+	QQAccounts          []QQAccount `mapstructure:"qq_accounts"`
 }
 
 func Load(cfgFile string) (*Config, error) {
 	v := viper.New()
 
 	v.SetDefault("output_format", "json")
-	v.SetDefault("inbox_prefix", "tbox")
+	v.SetDefault("request_delay_seconds", 10)
 
 	// Env vars must be registered BEFORE reading config files so they take
 	// precedence. BindEnv + AutomaticEnv give env vars the highest priority.
 	v.AutomaticEnv()
 	v.SetEnvPrefix("")
-	v.BindEnv("mailslurp_api_key", "MAILSLURP_API_KEY")
 	v.BindEnv("output_format", "TBOX_OUTPUT_FORMAT")
+	v.BindEnv("request_delay_seconds", "TBOX_REQUEST_DELAY_SECONDS")
 
 	// Read config.yaml (lowest file priority)
 	if cfgFile != "" {
@@ -80,9 +86,33 @@ func Load(cfgFile string) (*Config, error) {
 		return nil, fmt.Errorf("unmarshal config: %w", err)
 	}
 
-	if cfg.MailSlurpAPIKey == "" {
-		return nil, fmt.Errorf("MAILSLURP_API_KEY is required (set via env var MAILSLURP_API_KEY or config/.env)")
+	if cfg.RequestDelaySeconds <= 0 {
+		cfg.RequestDelaySeconds = 10
+	}
+
+	for i := range cfg.QQAccounts {
+		cfg.QQAccounts[i].Email = strings.ToLower(strings.TrimSpace(cfg.QQAccounts[i].Email))
+		cfg.QQAccounts[i].AuthCode = strings.TrimSpace(cfg.QQAccounts[i].AuthCode)
 	}
 
 	return &cfg, nil
+}
+
+func (c *Config) FindQQAccount(email string) (*QQAccount, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil, fmt.Errorf("qq email address is required")
+	}
+
+	for i := range c.QQAccounts {
+		account := &c.QQAccounts[i]
+		if account.Email == email {
+			if account.AuthCode == "" {
+				return nil, fmt.Errorf("qq account %s has empty auth_code", email)
+			}
+			return account, nil
+		}
+	}
+
+	return nil, fmt.Errorf("qq account %s not found in config", email)
 }

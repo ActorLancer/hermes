@@ -64,7 +64,7 @@ func TestResultErrorf(t *testing.T) {
 }
 
 func TestResultYAML(t *testing.T) {
-	r := Success(InboxOutput{ID: "test-id", EmailAddress: "test@test.com"})
+	r := Success(EmailOutput{ID: "test-id", Subject: "hello"})
 	out, err := captureStdout(func() error { return r.Format("yaml") })
 	if err != nil {
 		t.Fatalf("format: %v", err)
@@ -82,21 +82,6 @@ func TestResultUnsupportedFormat(t *testing.T) {
 	err := r.Format("toml")
 	if err == nil {
 		t.Error("expected error for unsupported format")
-	}
-}
-
-func TestInboxOutputJSON(t *testing.T) {
-	io := InboxOutput{ID: "123", EmailAddress: "a@b.com", Name: "test", CreatedAt: "2026-01-01"}
-	r := Success(io)
-	out, err := captureStdout(func() error { return r.Format("json") })
-	if err != nil {
-		t.Fatalf("format: %v", err)
-	}
-	var parsed Result
-	json.Unmarshal([]byte(out), &parsed)
-	data, _ := json.Marshal(parsed.Data)
-	if !strings.Contains(string(data), "a@b.com") {
-		t.Error("expected email address in output")
 	}
 }
 

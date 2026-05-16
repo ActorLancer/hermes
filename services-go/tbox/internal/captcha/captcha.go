@@ -20,12 +20,11 @@ type Solver struct {
 	scriptPath string
 }
 
-// NewSolver finds the Python venv and OCR script.
+// NewSolver resolves absolute paths for the Python venv and OCR script.
 func NewSolver() (*Solver, error) {
-	// Search for the captcha_ocr directory relative to CWD.
-	scriptPath := findScript()
+	scriptPath := resolveScriptPath()
 	if scriptPath == "" {
-		return nil, fmt.Errorf("captcha_ocr/main.py not found (search from CWD upward)")
+		return nil, fmt.Errorf("captcha_ocr/main.py not found")
 	}
 
 	// The venv is at captcha_ocr/.venv/bin/python
@@ -40,11 +39,37 @@ func NewSolver() (*Solver, error) {
 	}, nil
 }
 
-func findScript() string {
-	dir, err := os.Getwd()
-	if err != nil {
-		return ""
+func resolveScriptPath() string {
+	var candidates []string
+
+	if exePath, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exePath)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "captcha_ocr", "main.py"),
+			filepath.Join(exeDir, "..", "captcha_ocr", "main.py"),
+		)
 	}
+
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, walkUpForScript(wd))
+	}
+
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		absPath, err := filepath.Abs(candidate)
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(absPath); err == nil {
+			return absPath
+		}
+	}
+	return ""
+}
+
+func walkUpForScript(dir string) string {
 	for {
 		candidate := filepath.Join(dir, "captcha_ocr", "main.py")
 		if _, err := os.Stat(candidate); err == nil {

@@ -17,8 +17,8 @@ var (
 // RootCmd is the base command for tbox.
 var RootCmd = &cobra.Command{
 	Use:   "tbox",
-	Short: "Test automation toolbox for MailSlurp email operations",
-	Long: `tbox is a CLI tool for test automation that manages MailSlurp inboxes
+	Short: "Test automation toolbox for QQ email operations",
+	Long: `tbox is a CLI tool for test automation that reads QQ inbox emails
 and extracts email verification codes. Used by integration test scripts
 to automate registration/login flows requiring email verification.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -26,6 +26,9 @@ to automate registration/login flows requiring email verification.`,
 		cfg, err = config.Load(cfgFile)
 		if err != nil {
 			return err
+		}
+		if !cmd.Flags().Changed("output") && cfg.OutputFormat != "" {
+			outputFmt = cfg.OutputFormat
 		}
 		mailClient = client.New(cfg)
 		return nil
@@ -35,6 +38,5 @@ to automate registration/login flows requiring email verification.`,
 func init() {
 	RootCmd.PersistentFlags().StringVarP(&outputFmt, "output", "o", "json", "Output format: json, yaml")
 	RootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "Config file path")
-	RootCmd.AddCommand(inboxCmd)
 	RootCmd.AddCommand(emailCmd)
 }
