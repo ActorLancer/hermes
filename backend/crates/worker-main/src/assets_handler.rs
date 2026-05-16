@@ -979,6 +979,25 @@ mod tests {
     }
 
     #[test]
+    fn build_reader_supports_all_known_formats() {
+        let known = [
+            DetectedFormat::Csv,
+            DetectedFormat::Json,
+            DetectedFormat::Ndjson,
+            DetectedFormat::Yaml,
+            DetectedFormat::Excel,
+            DetectedFormat::Parquet,
+        ];
+        for format in known {
+            let reader = DataAssetFileUploadedHandler::build_reader(format);
+            assert!(reader.is_ok(), "reader should exist for {format:?}");
+        }
+
+        let unknown = DataAssetFileUploadedHandler::build_reader(DetectedFormat::Unknown);
+        assert!(unknown.is_err(), "unknown format must be rejected");
+    }
+
+    #[test]
     fn reader_builder_supports_all_known_formats() {
         let formats = [
             DetectedFormat::Csv,

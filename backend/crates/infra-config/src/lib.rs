@@ -91,6 +91,8 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("http.frontend_base_url", "http://localhost:3000")
             .map_err(ConfigError::Build)?
+            .set_default("http.cors_allowed_origins", vec!["http://localhost:3000"])
+            .map_err(ConfigError::Build)?
             .set_default("http.openapi_auto_export", true)
             .map_err(ConfigError::Build)?
             .set_default("http.openapi_output_dir", "openapi")
@@ -468,6 +470,19 @@ impl AppConfig {
         builder = override_if_set(builder, "APP_PORT", "http.port")?;
         builder = override_if_set(builder, "API_BASE_URL", "http.api_base_url")?;
         builder = override_if_set(builder, "FRONTEND_BASE_URL", "http.frontend_base_url")?;
+        if let Ok(v) = env::var("CORS_ALLOWED_ORIGINS") {
+            let origins: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if !origins.is_empty() {
+                builder = builder
+                    .set_override("http.cors_allowed_origins", origins)
+                    .map_err(ConfigError::Build)?;
+            }
+        }
         builder = override_if_set(builder, "OPENAPI_AUTO_EXPORT", "http.openapi_auto_export")?;
         builder = override_if_set(builder, "OPENAPI_OUTPUT_DIR", "http.openapi_output_dir")?;
 
@@ -987,6 +1002,20 @@ impl AppConfig {
         require_port("http.port", self.http.port)?;
         require_non_empty("http.api_base_url", &self.http.api_base_url)?;
         require_non_empty("http.frontend_base_url", &self.http.frontend_base_url)?;
+        if self.http.cors_allowed_origins.is_empty() {
+            return Err(ConfigError::Validation {
+                field: "http.cors_allowed_origins",
+                reason: "must not be empty".to_string(),
+            });
+        }
+        for (idx, origin) in self.http.cors_allowed_origins.iter().enumerate() {
+            if origin.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "http.cors_allowed_origins",
+                    reason: format!("origin at index {idx} is empty"),
+                });
+            }
+        }
         require_non_empty("http.openapi_output_dir", &self.http.openapi_output_dir)?;
 
         require_non_empty("database.url", self.database.url.expose_secret())?;

@@ -1571,7 +1571,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 a.id, a.slug, a.title, a.description, a.category, a.tags,
                 v.version_no,
                 r.reviewed_at AS approved_at,
-                qp.overall_score AS quality_overall_score
+                qp.overall_score::double precision AS quality_overall_score
             FROM data_assets a
             LEFT JOIN data_asset_versions v ON v.id = a.current_version_id
             LEFT JOIN data_asset_review_records r ON r.asset_id = a.id AND r.version_id = v.id
@@ -1960,7 +1960,21 @@ impl AssetRepository for SqlxAuthRepositories {
     ) -> AppAssetResult<Option<QualityProfileSummary>> {
         let row = sqlx::query(
             r#"
-            SELECT qp.*
+            SELECT
+                qp.id,
+                qp.table_id,
+                qp.row_count,
+                qp.column_count,
+                qp.file_count,
+                qp.parquet_size_bytes,
+                qp.raw_size_bytes,
+                qp.completeness_score::double precision AS completeness_score,
+                qp.uniqueness_score::double precision AS uniqueness_score,
+                qp.validity_score::double precision AS validity_score,
+                qp.consistency_score::double precision AS consistency_score,
+                qp.overall_score::double precision AS overall_score,
+                qp.profile_json,
+                qp.generated_at
             FROM data_quality_profiles qp
             JOIN data_assets a ON a.id = qp.asset_id
             WHERE qp.asset_id=$1 AND qp.version_id=$2
@@ -2285,7 +2299,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 a.id, a.slug, a.title, a.description, a.category, a.tags,
                 v.version_no,
                 r.reviewed_at AS approved_at,
-                qp.overall_score AS quality_overall_score
+                qp.overall_score::double precision AS quality_overall_score
             FROM data_assets a
             LEFT JOIN data_asset_versions v ON v.id = a.current_version_id
             LEFT JOIN data_asset_review_records r ON r.asset_id = a.id AND r.version_id = v.id
@@ -2307,7 +2321,21 @@ impl AssetRepository for SqlxAuthRepositories {
     ) -> AppAssetResult<Option<QualityProfileSummary>> {
         let row = sqlx::query(
             r#"
-            SELECT qp.*
+            SELECT
+                qp.id,
+                qp.table_id,
+                qp.row_count,
+                qp.column_count,
+                qp.file_count,
+                qp.parquet_size_bytes,
+                qp.raw_size_bytes,
+                qp.completeness_score::double precision AS completeness_score,
+                qp.uniqueness_score::double precision AS uniqueness_score,
+                qp.validity_score::double precision AS validity_score,
+                qp.consistency_score::double precision AS consistency_score,
+                qp.overall_score::double precision AS overall_score,
+                qp.profile_json,
+                qp.generated_at
             FROM data_quality_profiles qp
             JOIN data_assets a ON a.id = qp.asset_id
             JOIN data_asset_versions v ON v.id = a.current_version_id

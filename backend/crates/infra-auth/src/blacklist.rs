@@ -10,6 +10,7 @@ pub struct RedisAccessTokenBlacklist {
     redis: RedisState,
 }
 
+// is_blacklisted 接口的默认实现，不做任何操作
 #[derive(Clone, Default)]
 pub struct NoopAccessTokenBlacklist;
 
@@ -47,10 +48,12 @@ impl AccessTokenBlacklist for RedisAccessTokenBlacklist {
 #[async_trait]
 impl AccessTokenBlacklist for NoopAccessTokenBlacklist {
     async fn add_to_blacklist(&self, _jti: Uuid, _ttl_seconds: u64) -> AppAuthResult<()> {
+        // 占位实现，后续可拓展功能
         Ok(())
     }
 
     async fn is_blacklisted(&self, _jti: Uuid) -> AppAuthResult<bool> {
+        // 占位实现，后续可拓展功能
         Ok(false)
     }
 }

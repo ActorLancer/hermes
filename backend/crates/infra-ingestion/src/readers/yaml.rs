@@ -1,31 +1,64 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, StringBuilder};
+use arrow::array::{
+    Array, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder,
+};
 use arrow::record_batch::RecordBatch;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 use futures::StreamExt;
 
 use crate::{
     DetectedFormat,
-    traits::{ColumnInfo, FormatReader, RecordBatchStream, SchemaInference},
+    traits::{
+        ColumnInfo, FormatReader, RecordBatchStream, ScalarKind, SchemaInference,
+        infer_scalar_kind, kind_matches, promote_kind, scalar_kind_to_arrow,
+    },
 };
 
 pub struct YamlReader;
 
-fn canonical_schema(keys: &[String]) -> (SchemaRef, Vec<ColumnInfo>) {
+fn canonical_schema(
+    keys: &[String],
+    kinds: &[ScalarKind],
+    nullable: &[bool],
+) -> (SchemaRef, Vec<ColumnInfo>) {
     let mut fields = Vec::with_capacity(keys.len());
     let mut columns = Vec::with_capacity(keys.len());
-    for key in keys {
+    for (idx, key) in keys.iter().enumerate() {
         let canonical = super::super::traits::canonicalize_name(key);
+        let kind = kinds.get(idx).copied().unwrap_or(ScalarKind::Utf8);
+        let is_nullable = nullable.get(idx).copied().unwrap_or(true);
         columns.push(ColumnInfo {
             original_name: key.clone(),
             canonical_name: canonical.clone(),
-            arrow_type: "Utf8".to_string(),
-            nullable: true,
+            arrow_type: format!("{:?}", scalar_kind_to_arrow(kind)),
+            nullable: is_nullable,
         });
-        fields.push(Field::new(&canonical, DataType::Utf8, true));
+        fields.push(Field::new(
+            &canonical,
+            scalar_kind_to_arrow(kind),
+            is_nullable,
+        ));
     }
     (Arc::new(Schema::new(fields)), columns)
+}
+
+fn yaml_value_to_raw(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::Null) | None => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn parse_timestamp_millis(raw: &str) -> Option<i64> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.and_utc().timestamp_millis());
+    }
+    None
 }
 
 fn parse_yaml_to_records(
@@ -96,7 +129,35 @@ impl FormatReader for YamlReader {
             }
         }
         let keys: Vec<String> = seen.into_iter().collect();
-        let (schema, columns) = canonical_schema(&keys);
+        let sample_limit = 512usize;
+        let mut kinds = vec![ScalarKind::Null; keys.len()];
+        let mut nullable = vec![false; keys.len()];
+
+        for rec in records.iter().take(sample_limit) {
+            for (idx, key) in keys.iter().enumerate() {
+                let raw = yaml_value_to_raw(rec.get(key));
+                let detected = infer_scalar_kind(&raw);
+                if detected == ScalarKind::Null {
+                    nullable[idx] = true;
+                }
+                kinds[idx] = promote_kind(kinds[idx], detected);
+            }
+        }
+
+        for rec in &records {
+            for (idx, key) in keys.iter().enumerate() {
+                let raw = yaml_value_to_raw(rec.get(key));
+                if raw.trim().is_empty() {
+                    nullable[idx] = true;
+                    continue;
+                }
+                if !kind_matches(&raw, kinds[idx]) {
+                    kinds[idx] = ScalarKind::Utf8;
+                }
+            }
+        }
+
+        let (schema, columns) = canonical_schema(&keys, &kinds, &nullable);
 
         Ok(SchemaInference {
             schema,
@@ -110,24 +171,127 @@ impl FormatReader for YamlReader {
         let records = parse_yaml_to_records(input)?;
         let keys: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
 
-        let mut builders: Vec<StringBuilder> = keys.iter().map(|_| StringBuilder::new()).collect();
-
-        for rec in &records {
-            for (i, key) in keys.iter().enumerate() {
-                if let Some(builder) = builders.get_mut(i) {
-                    match rec.get(key) {
-                        Some(serde_json::Value::String(s)) => builder.append_value(s),
-                        Some(v) => builder.append_value(v.to_string()),
-                        None => builder.append_null(),
+        let mut arrays: Vec<Arc<dyn Array>> = Vec::with_capacity(keys.len());
+        for (idx, key) in keys.iter().enumerate() {
+            let field = schema.field(idx);
+            let dt = field.data_type();
+            let nullable = field.is_nullable();
+            let array: Arc<dyn Array> = match dt {
+                arrow_schema::DataType::Boolean => {
+                    let mut b = BooleanBuilder::new();
+                    for rec in &records {
+                        let raw = yaml_value_to_raw(rec.get(key));
+                        if raw.trim().is_empty() {
+                            if nullable {
+                                b.append_null();
+                            } else {
+                                b.append_value(false);
+                            }
+                            continue;
+                        }
+                        match raw.parse::<bool>() {
+                            Ok(v) => b.append_value(v),
+                            Err(_) => {
+                                if nullable {
+                                    b.append_null();
+                                } else {
+                                    b.append_value(false);
+                                }
+                            }
+                        }
                     }
+                    Arc::new(b.finish())
                 }
-            }
+                arrow_schema::DataType::Int64 => {
+                    let mut b = Int64Builder::new();
+                    for rec in &records {
+                        let raw = yaml_value_to_raw(rec.get(key));
+                        if raw.trim().is_empty() {
+                            if nullable {
+                                b.append_null();
+                            } else {
+                                b.append_value(0);
+                            }
+                            continue;
+                        }
+                        match raw.parse::<i64>() {
+                            Ok(v) => b.append_value(v),
+                            Err(_) => {
+                                if nullable {
+                                    b.append_null();
+                                } else {
+                                    b.append_value(0);
+                                }
+                            }
+                        }
+                    }
+                    Arc::new(b.finish())
+                }
+                arrow_schema::DataType::Float64 => {
+                    let mut b = Float64Builder::new();
+                    for rec in &records {
+                        let raw = yaml_value_to_raw(rec.get(key));
+                        if raw.trim().is_empty() {
+                            if nullable {
+                                b.append_null();
+                            } else {
+                                b.append_value(0.0);
+                            }
+                            continue;
+                        }
+                        match raw.parse::<f64>() {
+                            Ok(v) => b.append_value(v),
+                            Err(_) => {
+                                if nullable {
+                                    b.append_null();
+                                } else {
+                                    b.append_value(0.0);
+                                }
+                            }
+                        }
+                    }
+                    Arc::new(b.finish())
+                }
+                arrow_schema::DataType::Timestamp(_, _) => {
+                    let mut b = TimestampMillisecondBuilder::new();
+                    for rec in &records {
+                        let raw = yaml_value_to_raw(rec.get(key));
+                        if raw.trim().is_empty() {
+                            if nullable {
+                                b.append_null();
+                            } else {
+                                b.append_value(0);
+                            }
+                            continue;
+                        }
+                        match parse_timestamp_millis(&raw) {
+                            Some(v) => b.append_value(v),
+                            None => {
+                                if nullable {
+                                    b.append_null();
+                                } else {
+                                    b.append_value(0);
+                                }
+                            }
+                        }
+                    }
+                    Arc::new(b.finish())
+                }
+                _ => {
+                    let mut b = StringBuilder::new();
+                    for rec in &records {
+                        let raw = yaml_value_to_raw(rec.get(key));
+                        if raw.is_empty() && nullable {
+                            b.append_null();
+                        } else {
+                            b.append_value(raw);
+                        }
+                    }
+                    Arc::new(b.finish())
+                }
+            };
+            arrays.push(array);
         }
-
-        let arrays: Vec<Arc<dyn Array>> = builders
-            .into_iter()
-            .map(|mut b| Arc::new(b.finish()) as Arc<dyn Array>)
-            .collect();
 
         let batch = RecordBatch::try_new(schema, arrays).map_err(|e| e.to_string())?;
         let stream = futures::stream::iter(vec![Ok(Some(batch))]);

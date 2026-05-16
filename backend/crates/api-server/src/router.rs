@@ -39,11 +39,18 @@ pub fn build_router(state: AppState) -> Router {
         .on_failure(on_http_failure); // 在请求失败时记录错误日志
 
     let cors_layer = {
-        let frontend = &state.config.http.frontend_base_url;
+        let origins = state
+            .config
+            .http
+            .cors_allowed_origins
+            .iter()
+            .map(|s| {
+                s.parse()
+                    .expect("http.cors_allowed_origins should contain valid origins")
+            })
+            .collect::<Vec<_>>();
         tower_http::cors::CorsLayer::new()
-            .allow_origin(AllowOrigin::list([frontend
-                .parse()
-                .expect("frontend_base_url should be a valid origin")]))
+            .allow_origin(AllowOrigin::list(origins))
             .allow_methods([
                 axum::http::Method::GET,
                 axum::http::Method::POST,

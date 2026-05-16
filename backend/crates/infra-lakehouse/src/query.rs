@@ -351,3 +351,46 @@ impl ClickHouseQueryEngine {
             .map_err(|e| AppAssetError::ServiceUnavailable(e.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ClickHouseQueryEngine;
+
+    #[test]
+    fn as_query_target_converts_s3_uri_to_clickhouse_s3_function() {
+        let engine = ClickHouseQueryEngine::new(
+            "http://localhost:8123",
+            "default",
+            "default",
+            "",
+            "http://minio:9000",
+            "ak",
+            "sk",
+        );
+
+        let target = engine
+            .as_query_target("s3://bucket/path/to/data.parquet")
+            .expect("s3 target");
+        assert!(target.starts_with("s3('http://minio:9000/bucket/path/to/data.parquet'"));
+        assert!(target.contains("'Parquet'"));
+    }
+
+    #[test]
+    fn as_query_target_rejects_invalid_s3_expression() {
+        let engine = ClickHouseQueryEngine::new(
+            "http://localhost:8123",
+            "default",
+            "default",
+            "",
+            "http://minio:9000",
+            "ak",
+            "sk",
+        );
+
+        let err = engine
+            .as_query_target("s3://bucket-only")
+            .expect_err("invalid s3 uri should fail");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("invalid s3 uri expression"));
+    }
+}

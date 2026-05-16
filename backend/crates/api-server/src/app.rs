@@ -40,6 +40,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     info!(
         api_base_url = %config.http.api_base_url,
         frontend_base_url = %config.http.frontend_base_url,
+        cors_allowed_origins = ?config.http.cors_allowed_origins,
         "http endpoint bases configured"
     );
 

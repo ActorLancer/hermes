@@ -558,7 +558,7 @@ CREATE TABLE data_quality_profiles (
   profile_json JSONB NOT NULL,
   generated_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
-  UNIQUE(table_id)
+  UNIQUE(version_id, table_id)
 );
 ```
 

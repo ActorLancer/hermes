@@ -319,6 +319,16 @@ async fn excel_e2e_infer_and_read() {
         "expected >=3 columns, got {}",
         inference.sample_columns.len()
     );
+    let excel_types = inference
+        .schema
+        .fields()
+        .iter()
+        .map(|f| format!("{:?}", f.data_type()))
+        .collect::<Vec<_>>();
+    assert!(
+        excel_types.iter().any(|t| t == "Int64" || t == "Float64"),
+        "excel inferred types should include numeric columns"
+    );
 
     let mut stream = reader
         .read_batches(&xlsx, inference.schema.clone())
@@ -329,4 +339,28 @@ async fn excel_e2e_infer_and_read() {
     }
     assert!(!batches.is_empty());
     assert!(batches[0].num_rows() > 0);
+}
+
+#[tokio::test]
+async fn yaml_e2e_infers_typed_columns() {
+    let data = fixture("sample.yaml");
+    let reader = YamlReader;
+    let inference = reader
+        .infer_schema(&data, Some("sample.yaml"))
+        .expect("yaml infer schema");
+
+    let fields = inference.schema.fields();
+    let field_map = fields
+        .iter()
+        .map(|f| (f.name().clone(), format!("{:?}", f.data_type())))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    assert_eq!(
+        field_map.get("population").map(String::as_str),
+        Some("Int64")
+    );
+    assert_eq!(
+        field_map.get("is_capital").map(String::as_str),
+        Some("Boolean")
+    );
 }

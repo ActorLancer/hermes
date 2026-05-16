@@ -230,10 +230,7 @@ impl FormatReader for JsonReader {
 
         for rec in records.iter().take(sample_limit) {
             for (idx, key) in keys.iter().enumerate() {
-                let raw = rec
-                    .get(key)
-                    .map(json_value_to_string)
-                    .unwrap_or_default();
+                let raw = rec.get(key).map(json_value_to_string).unwrap_or_default();
                 let detected = infer_scalar_kind(&raw);
                 if detected == ScalarKind::Null {
                     nullable[idx] = true;
@@ -245,10 +242,7 @@ impl FormatReader for JsonReader {
         // Full validation pass
         for rec in &records {
             for (idx, key) in keys.iter().enumerate() {
-                let raw = rec
-                    .get(key)
-                    .map(json_value_to_string)
-                    .unwrap_or_default();
+                let raw = rec.get(key).map(json_value_to_string).unwrap_or_default();
                 if raw.is_empty() {
                     nullable[idx] = true;
                     continue;
@@ -363,10 +357,7 @@ impl FormatReader for NdjsonReader {
 
         for rec in records.iter().take(sample_limit) {
             for (idx, key) in keys.iter().enumerate() {
-                let raw = rec
-                    .get(key)
-                    .map(json_value_to_string)
-                    .unwrap_or_default();
+                let raw = rec.get(key).map(json_value_to_string).unwrap_or_default();
                 let detected = infer_scalar_kind(&raw);
                 if detected == ScalarKind::Null {
                     nullable[idx] = true;
@@ -378,10 +369,7 @@ impl FormatReader for NdjsonReader {
         // Full validation pass
         for rec in &records {
             for (idx, key) in keys.iter().enumerate() {
-                let raw = rec
-                    .get(key)
-                    .map(json_value_to_string)
-                    .unwrap_or_default();
+                let raw = rec.get(key).map(json_value_to_string).unwrap_or_default();
                 if raw.is_empty() {
                     nullable[idx] = true;
                     continue;
