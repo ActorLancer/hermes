@@ -169,6 +169,7 @@ pub trait AssetRepository: Send + Sync {
         owner_user_id: Uuid,
         asset_id: Uuid,
         version_id: Uuid,
+        idempotency_key: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary>;
     async fn list_review_queue(&self) -> AppAssetResult<Vec<ReviewRecordSummary>>;
     async fn get_review_record(
@@ -190,6 +191,14 @@ pub trait AssetRepository: Send + Sync {
         version_id: Uuid,
         comment: Option<String>,
         rejection_reason: String,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>>;
+    async fn request_changes_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        comment: Option<String>,
+        change_requirements: String,
     ) -> AppAssetResult<Option<ReviewRecordSummary>>;
     async fn suspend_asset(
         &self,

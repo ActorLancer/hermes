@@ -7,8 +7,8 @@ use crate::{
     AssetSummary, AssetVersionSummary, CompleteAssetFileInput, CompleteUploadRequest,
     CreateAssetRequest, CreateAssetVersionRequest, CreateUploadUrlRequest, IngestionJobSummary,
     NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage, PiiMode,
-    PublicAssetSummary, QualityProfileSummary, RejectReviewRequest, ReviewRecordSummary,
-    TableSummary, UpdateAssetRequest, UploadUrlResponse,
+    PublicAssetSummary, QualityProfileSummary, RejectReviewRequest, RequestChangesReviewRequest,
+    ReviewRecordSummary, TableSummary, UpdateAssetRequest, UploadUrlResponse,
 };
 
 #[derive(Clone)]
@@ -300,6 +300,7 @@ impl AssetService {
         owner_user_id: Uuid,
         asset_id: Uuid,
         version_id: Uuid,
+        idempotency_key: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
         // Pre-check validations required before submission (§13.2 of design doc):
         // 1. At least one source file.
@@ -389,7 +390,7 @@ impl AssetService {
 
         let review = self
             .repo
-            .submit_review(owner_user_id, asset_id, version_id)
+            .submit_review(owner_user_id, asset_id, version_id, idempotency_key)
             .await?;
         Ok(review)
     }
@@ -443,6 +444,32 @@ impl AssetService {
                 version_id,
                 req.review_comment,
                 req.rejection_reason,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)?;
+        Ok(out)
+    }
+
+    pub async fn request_changes_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        req: RequestChangesReviewRequest,
+    ) -> AppAssetResult<ReviewRecordSummary> {
+        if req.change_requirements.trim().is_empty() {
+            return Err(AppAssetError::InvalidInput(
+                "change_requirements is required".to_string(),
+            ));
+        }
+        let out = self
+            .repo
+            .request_changes_review(
+                reviewer_user_id,
+                asset_id,
+                version_id,
+                req.review_comment,
+                req.change_requirements,
             )
             .await?
             .ok_or(AppAssetError::NotFound)?;
@@ -844,13 +871,14 @@ mod tests {
             owner_user_id: Uuid,
             asset_id: Uuid,
             version_id: Uuid,
+            _idempotency_key: Option<String>,
         ) -> AppAssetResult<ReviewRecordSummary> {
             Ok(ReviewRecordSummary {
                 id: Uuid::now_v7(),
                 asset_id,
                 version_id,
                 reviewer_user_id: owner_user_id,
-                review_status: "submitted".to_string(),
+                review_status: "pending_review".to_string(),
                 review_comment: None,
                 rejection_reason: None,
                 submitted_at: Some(now()),
@@ -871,7 +899,7 @@ mod tests {
                 asset_id,
                 version_id,
                 reviewer_user_id: Uuid::now_v7(),
-                review_status: "submitted".to_string(),
+                review_status: "pending_review".to_string(),
                 review_comment: None,
                 rejection_reason: None,
                 submitted_at: Some(now()),
@@ -923,6 +951,27 @@ mod tests {
                 review_status: "rejected".to_string(),
                 review_comment: comment,
                 rejection_reason: Some(rejection_reason),
+                submitted_at: Some(now()),
+                reviewed_at: Some(now()),
+                created_at: now(),
+            }))
+        }
+        async fn request_changes_review(
+            &self,
+            reviewer_user_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
+            comment: Option<String>,
+            change_requirements: String,
+        ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id,
+                version_id,
+                reviewer_user_id,
+                review_status: "changes_requested".to_string(),
+                review_comment: comment.or(Some(change_requirements)),
+                rejection_reason: None,
                 submitted_at: Some(now()),
                 reviewed_at: Some(now()),
                 created_at: now(),
@@ -1258,12 +1307,12 @@ mod tests {
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
         let out = svc
-            .submit_review(owner, asset, version)
+            .submit_review(owner, asset, version, None)
             .await
             .expect("submit review");
         assert_eq!(out.asset_id, asset);
         assert_eq!(out.version_id, version);
-        assert_eq!(out.review_status, "submitted");
+        assert_eq!(out.review_status, "pending_review");
         let quality_call = repo
             .quality_profile_call
             .lock()
@@ -1301,7 +1350,7 @@ mod tests {
         let mut service = svc(repo);
         service.pii_mode = PiiMode::BlockHighRisk;
         let err = service
-            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), None)
             .await
             .expect_err("high risk pii should be blocked");
         assert!(matches!(err, AppAssetError::Unprocessable(_)));
@@ -1316,7 +1365,7 @@ mod tests {
             .replace(vec![]);
         let svc = svc(repo);
         let err = svc
-            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), None)
             .await
             .expect_err("no source files should fail");
         assert!(matches!(err, AppAssetError::Unprocessable(_)));
@@ -1390,6 +1439,42 @@ mod tests {
             .take()
             .expect("called");
         assert_eq!(call.3, "incomplete data");
+    }
+
+    #[tokio::test]
+    async fn request_changes_requires_non_empty_requirements() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .request_changes_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                RequestChangesReviewRequest {
+                    review_comment: None,
+                    change_requirements: "  ".to_string(),
+                },
+            )
+            .await
+            .expect_err("blank requirements should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn request_changes_returns_changes_requested_status() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let out = svc
+            .request_changes_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                RequestChangesReviewRequest {
+                    review_comment: Some("please revise".to_string()),
+                    change_requirements: "missing null policy".to_string(),
+                },
+            )
+            .await
+            .expect("request changes");
+        assert_eq!(out.review_status, "changes_requested");
     }
 
     #[tokio::test]
@@ -1648,7 +1733,7 @@ mod tests {
             .replace(vec![]);
         let svc = svc(repo);
         let err = svc
-            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), None)
             .await
             .expect_err("no tables should fail submit_review");
         assert!(matches!(err, AppAssetError::Unprocessable(_)));

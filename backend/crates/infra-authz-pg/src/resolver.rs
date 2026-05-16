@@ -25,6 +25,7 @@ impl ResourceResolver for DatabaseResourceResolver {
             ResourceKind::QualityProfile => self.resolve_quality_profile(resource_id).await,
             ResourceKind::Admin
             | ResourceKind::ReviewTask
+            | ResourceKind::Notification
             | ResourceKind::Authz
             | ResourceKind::Audit => self.resolve_generic(resource.kind, resource_id).await,
         }
@@ -146,8 +147,8 @@ impl DatabaseResourceResolver {
             ResourceKind::ReviewTask => {
                 let row = sqlx::query(
                     r#"
-                    SELECT da.owner_user_id, rr.review_status AS status
-                    FROM data_asset_review_records rr
+                    SELECT da.owner_user_id, rr.status
+                    FROM asset_review_requests rr
                     JOIN data_assets da ON da.id = rr.asset_id
                     WHERE rr.id = $1
                       AND da.deleted_at IS NULL
@@ -167,16 +168,17 @@ impl DatabaseResourceResolver {
                     metadata: serde_json::json!({}),
                 })
             }
-            ResourceKind::Admin | ResourceKind::Authz | ResourceKind::Audit => {
-                Ok(ResourceContext {
-                    kind,
-                    id: Some(id),
-                    owner_user_id: None,
-                    status: Some("active".to_string()),
-                    sensitivity: ResourceSensitivity::AdminOnly,
-                    metadata: serde_json::json!({"scope": "system"}),
-                })
-            }
+            ResourceKind::Admin
+            | ResourceKind::Notification
+            | ResourceKind::Authz
+            | ResourceKind::Audit => Ok(ResourceContext {
+                kind,
+                id: Some(id),
+                owner_user_id: None,
+                status: Some("active".to_string()),
+                sensitivity: ResourceSensitivity::AdminOnly,
+                metadata: serde_json::json!({"scope": "system"}),
+            }),
             _ => Err(AuthzError::ResourceNotFoundOrHidden),
         }
     }

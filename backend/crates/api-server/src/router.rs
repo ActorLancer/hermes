@@ -15,6 +15,7 @@ use crate::{
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
         health::{live, ready},
+        notifications::notification_router,
     },
     state::AppState,
 };
@@ -76,6 +77,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/seller", seller_assets_router(state.clone()))
         .nest("/api/v1/admin", admin_assets_router(state.clone()))
         .nest("/api/v1/public", public_assets_router(state.clone()))
+        .nest("/api/v1", notification_router(state.clone()))
         .nest("/api/v1/me", me_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .nest("/api/v1/admin", admin_authz_router(state.clone()))

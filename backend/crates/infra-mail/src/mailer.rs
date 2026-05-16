@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
 use app_auth::{AppAuthError, AppAuthResult, Mailer};
 use async_trait::async_trait;
@@ -57,12 +57,24 @@ impl SmtpMailer {
 }
 
 fn register_templates(handlebars: &mut Handlebars<'static>, dir: &str) -> AppAuthResult<()> {
-    let prefixes = [
-        "register_code",
-        "login_code",
-        "password_reset",
-        "password_change",
-    ];
+    let mut prefixes = BTreeSet::new();
+    let entries =
+        fs::read_dir(dir).map_err(|err| AppAuthError::ServiceUnavailable(err.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| AppAuthError::ServiceUnavailable(err.to_string()))?;
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if let Some(prefix) = file_name.strip_suffix(".subject.hbs") {
+            prefixes.insert(prefix.to_string());
+        }
+    }
+
+    if prefixes.is_empty() {
+        return Err(AppAuthError::ServiceUnavailable(format!(
+            "no templates found in {}",
+            dir
+        )));
+    }
 
     for prefix in prefixes {
         let subject_path = Path::new(dir).join(format!("{prefix}.subject.hbs"));
@@ -226,6 +238,32 @@ mod tests {
 
         let result = SmtpMailer::new(cfg);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn dynamic_template_loader_picks_new_prefixes() {
+        let template_dir = format!("{}/../../templates/mail", env!("CARGO_MANIFEST_DIR"));
+        let cfg = infra_config::MailConfig {
+            enabled: true,
+            provider: "mailpit".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1025,
+            security: MailSecurity::Smtp,
+            username: String::new(),
+            password: secrecy::SecretString::from(""),
+            from_email: "no-reply@example.com".to_string(),
+            from_name: "from".to_string(),
+            template_dir,
+            timeout_seconds: 10,
+        };
+
+        let mailer = SmtpMailer::new(cfg).expect("smtp mailer");
+        // Phase 4 template key should be registered by directory scan.
+        let rendered = mailer.templates.render(
+            "asset_review_approved.seller.zh-CN.subject",
+            &serde_json::json!({"asset_id": "a"}),
+        );
+        assert!(rendered.is_ok());
     }
 
     #[test]

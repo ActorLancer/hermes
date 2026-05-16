@@ -10,6 +10,7 @@ pub enum ResourceKind {
     AssetFile,
     QualityProfile,
     ReviewTask,
+    Notification,
     Authz,
     Audit,
 }
@@ -22,6 +23,7 @@ impl ResourceKind {
             Self::AssetFile => "asset_file",
             Self::QualityProfile => "quality_profile",
             Self::ReviewTask => "review_task",
+            Self::Notification => "notification",
             Self::Authz => "authz",
             Self::Audit => "audit",
         }

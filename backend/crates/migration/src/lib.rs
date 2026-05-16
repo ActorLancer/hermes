@@ -12,6 +12,7 @@ mod m20260515_000009_fix_asset_conflict_constraints;
 mod m20260515_000010_harden_lakehouse_constraints;
 mod m20260515_000011_tighten_asset_column_constraints;
 mod m20260516_000012_align_quality_score_precision;
+mod m20260517_000013_phase4_review_notification;
 
 pub struct Migrator;
 
@@ -31,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260515_000010_harden_lakehouse_constraints::Migration),
             Box::new(m20260515_000011_tighten_asset_column_constraints::Migration),
             Box::new(m20260516_000012_align_quality_score_precision::Migration),
+            Box::new(m20260517_000013_phase4_review_notification::Migration),
         ]
     }
 }

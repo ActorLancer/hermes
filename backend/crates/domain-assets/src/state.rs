@@ -37,7 +37,8 @@ impl_enum_str!(AssetStatus {
     IngestPending => "ingest_pending",
     Ingesting => "ingesting",
     ProfileReady => "profile_ready",
-    SubmittedForReview => "submitted_for_review",
+    PendingReview => "pending_review",
+    ChangesRequested => "changes_requested",
     Approved => "approved",
     Rejected => "rejected",
     Suspended => "suspended",
@@ -56,16 +57,18 @@ impl AssetStatus {
                 | (Self::IngestPending, Self::Failed)
                 | (Self::Ingesting, Self::ProfileReady)
                 | (Self::Ingesting, Self::Failed)
-                | (Self::ProfileReady, Self::SubmittedForReview)
+                | (Self::ProfileReady, Self::PendingReview)
                 | (Self::ProfileReady, Self::Draft)
                 | (Self::ProfileReady, Self::Failed)
-                | (Self::SubmittedForReview, Self::Approved)
-                | (Self::SubmittedForReview, Self::Rejected)
+                | (Self::PendingReview, Self::Approved)
+                | (Self::PendingReview, Self::Rejected)
+                | (Self::PendingReview, Self::ChangesRequested)
                 | (Self::Approved, Self::Suspended)
                 | (Self::Approved, Self::Archived)
                 | (Self::Suspended, Self::Approved)
                 | (Self::Rejected, Self::Draft)
-                | (Self::Rejected, Self::SubmittedForReview)
+                | (Self::Rejected, Self::PendingReview)
+                | (Self::ChangesRequested, Self::PendingReview)
                 | (Self::Rejected, Self::Archived)
                 | (Self::Suspended, Self::Archived)
                 | (Self::Failed, Self::Draft)
@@ -87,7 +90,8 @@ impl_enum_str!(VersionStatus {
     IngestPending => "ingest_pending",
     Ingesting => "ingesting",
     ProfileReady => "profile_ready",
-    SubmittedForReview => "submitted_for_review",
+    PendingReview => "pending_review",
+    ChangesRequested => "changes_requested",
     Approved => "approved",
     Rejected => "rejected",
     Suspended => "suspended",
@@ -106,16 +110,18 @@ impl VersionStatus {
                 | (Self::IngestPending, Self::Failed)
                 | (Self::Ingesting, Self::ProfileReady)
                 | (Self::Ingesting, Self::Failed)
-                | (Self::ProfileReady, Self::SubmittedForReview)
+                | (Self::ProfileReady, Self::PendingReview)
                 | (Self::ProfileReady, Self::Draft)
                 | (Self::ProfileReady, Self::Failed)
-                | (Self::SubmittedForReview, Self::Approved)
-                | (Self::SubmittedForReview, Self::Rejected)
+                | (Self::PendingReview, Self::Approved)
+                | (Self::PendingReview, Self::Rejected)
+                | (Self::PendingReview, Self::ChangesRequested)
                 | (Self::Approved, Self::Suspended)
                 | (Self::Approved, Self::Archived)
                 | (Self::Suspended, Self::Approved)
                 | (Self::Rejected, Self::Draft)
-                | (Self::Rejected, Self::SubmittedForReview)
+                | (Self::Rejected, Self::PendingReview)
+                | (Self::ChangesRequested, Self::PendingReview)
                 | (Self::Rejected, Self::Archived)
                 | (Self::Suspended, Self::Archived)
                 | (Self::Failed, Self::Draft)
@@ -203,22 +209,29 @@ impl IngestionStatus {
 }
 
 impl_enum_str!(ReviewStatus {
-    Submitted => "submitted",
-    Reviewing => "reviewing",
+    PendingReview => "pending_review",
+    InReview => "in_review",
     Approved => "approved",
     Rejected => "rejected",
+    ChangesRequested => "changes_requested",
+    Cancelled => "cancelled",
 });
 
 impl ReviewStatus {
     pub fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Submitted, Self::Reviewing)
-                | (Self::Submitted, Self::Approved)
-                | (Self::Submitted, Self::Rejected)
-                | (Self::Reviewing, Self::Approved)
-                | (Self::Reviewing, Self::Rejected)
-                | (Self::Rejected, Self::Submitted)
+            (Self::PendingReview, Self::InReview)
+                | (Self::PendingReview, Self::Approved)
+                | (Self::PendingReview, Self::Rejected)
+                | (Self::PendingReview, Self::ChangesRequested)
+                | (Self::PendingReview, Self::Cancelled)
+                | (Self::InReview, Self::Approved)
+                | (Self::InReview, Self::Rejected)
+                | (Self::InReview, Self::ChangesRequested)
+                | (Self::InReview, Self::Cancelled)
+                | (Self::Rejected, Self::PendingReview)
+                | (Self::ChangesRequested, Self::PendingReview)
         )
     }
 
@@ -248,11 +261,13 @@ mod tests {
         assert!(AssetStatus::Uploading.can_transition_to(AssetStatus::IngestPending));
         assert!(AssetStatus::IngestPending.can_transition_to(AssetStatus::Ingesting));
         assert!(AssetStatus::Ingesting.can_transition_to(AssetStatus::ProfileReady));
-        assert!(AssetStatus::ProfileReady.can_transition_to(AssetStatus::SubmittedForReview));
-        assert!(AssetStatus::SubmittedForReview.can_transition_to(AssetStatus::Approved));
-        assert!(AssetStatus::SubmittedForReview.can_transition_to(AssetStatus::Rejected));
+        assert!(AssetStatus::ProfileReady.can_transition_to(AssetStatus::PendingReview));
+        assert!(AssetStatus::PendingReview.can_transition_to(AssetStatus::Approved));
+        assert!(AssetStatus::PendingReview.can_transition_to(AssetStatus::Rejected));
+        assert!(AssetStatus::PendingReview.can_transition_to(AssetStatus::ChangesRequested));
         assert!(AssetStatus::Rejected.can_transition_to(AssetStatus::Draft));
-        assert!(AssetStatus::Rejected.can_transition_to(AssetStatus::SubmittedForReview));
+        assert!(AssetStatus::Rejected.can_transition_to(AssetStatus::PendingReview));
+        assert!(AssetStatus::ChangesRequested.can_transition_to(AssetStatus::PendingReview));
         assert!(AssetStatus::Approved.can_transition_to(AssetStatus::Suspended));
         assert!(AssetStatus::Suspended.can_transition_to(AssetStatus::Approved));
         assert!(AssetStatus::Failed.can_transition_to(AssetStatus::Draft));
@@ -262,7 +277,9 @@ mod tests {
     fn asset_status_invalid_transitions() {
         assert!(!AssetStatus::Draft.can_transition_to(AssetStatus::Approved));
         assert!(!AssetStatus::Approved.can_transition_to(AssetStatus::Draft));
-        assert!(!AssetStatus::Uploading.can_transition_to(AssetStatus::SubmittedForReview));
+        assert!(!AssetStatus::Uploading.can_transition_to(AssetStatus::PendingReview));
+        assert!(!AssetStatus::PendingReview.can_transition_to(AssetStatus::PendingReview));
+        assert!(!AssetStatus::Approved.can_transition_to(AssetStatus::PendingReview));
         assert!(!AssetStatus::Suspended.can_transition_to(AssetStatus::Rejected));
         assert!(!AssetStatus::Archived.can_transition_to(AssetStatus::Draft));
     }
@@ -318,17 +335,20 @@ mod tests {
 
     #[test]
     fn review_status_valid_transitions() {
-        assert!(ReviewStatus::Submitted.can_transition_to(ReviewStatus::Reviewing));
-        assert!(ReviewStatus::Submitted.can_transition_to(ReviewStatus::Approved));
-        assert!(ReviewStatus::Submitted.can_transition_to(ReviewStatus::Rejected));
-        assert!(ReviewStatus::Reviewing.can_transition_to(ReviewStatus::Approved));
-        assert!(ReviewStatus::Rejected.can_transition_to(ReviewStatus::Submitted));
+        assert!(ReviewStatus::PendingReview.can_transition_to(ReviewStatus::InReview));
+        assert!(ReviewStatus::PendingReview.can_transition_to(ReviewStatus::Approved));
+        assert!(ReviewStatus::PendingReview.can_transition_to(ReviewStatus::Rejected));
+        assert!(ReviewStatus::PendingReview.can_transition_to(ReviewStatus::ChangesRequested));
+        assert!(ReviewStatus::InReview.can_transition_to(ReviewStatus::Approved));
+        assert!(ReviewStatus::Rejected.can_transition_to(ReviewStatus::PendingReview));
+        assert!(ReviewStatus::ChangesRequested.can_transition_to(ReviewStatus::PendingReview));
     }
 
     #[test]
     fn review_status_invalid_transitions() {
-        assert!(!ReviewStatus::Approved.can_transition_to(ReviewStatus::Submitted));
+        assert!(!ReviewStatus::Approved.can_transition_to(ReviewStatus::PendingReview));
         assert!(!ReviewStatus::Approved.can_transition_to(ReviewStatus::Rejected));
         assert!(!ReviewStatus::Rejected.can_transition_to(ReviewStatus::Approved));
+        assert!(!ReviewStatus::PendingReview.can_transition_to(ReviewStatus::PendingReview));
     }
 }

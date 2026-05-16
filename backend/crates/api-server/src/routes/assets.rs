@@ -1,12 +1,14 @@
 use app_assets::{
     AppAssetError, AssetSummary, AssetVersionSummary, CreateAssetRequest,
     CreateAssetVersionRequest, CreateUploadUrlRequest, IngestionJobSummary, PublicAssetSummary,
-    QualityProfileSummary, RejectReviewRequest, TableSummary, UpdateAssetRequest,
+    QualityProfileSummary, RejectReviewRequest, RequestChangesReviewRequest, TableSummary,
+    UpdateAssetRequest,
 };
 use app_authz::AuthorizationService;
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::HeaderMap,
     routing::{get, post},
 };
 use domain_authz::{Actor, AuthzError, AuthzRequest, ResourceKind, ResourceRef, RoleCode};
@@ -78,6 +80,10 @@ pub fn admin_assets_router(state: AppState) -> Router<AppState> {
             "/assets/{asset_id}/versions/{version_id}/reject",
             post(reject_review),
         )
+        .route(
+            "/assets/{asset_id}/versions/{version_id}/request-changes",
+            post(request_changes_review),
+        )
         .route("/assets/{asset_id}/suspend", post(suspend_asset))
         .with_state(state)
 }
@@ -116,6 +122,14 @@ fn map_asset_error(err: AppAssetError) -> ApiError {
     }
 }
 
+fn review_summary_cache_key(asset_id: Uuid) -> String {
+    format!("review:asset:{asset_id}:summary")
+}
+
+fn review_queue_cache_key() -> String {
+    "review:queue:pending_review:page:1:size:100:filter:default".to_string()
+}
+
 fn asset_service(state: &AppState) -> Result<&app_assets::AssetService, ApiError> {
     state
         .asset_service
@@ -150,7 +164,7 @@ fn map_authz_error(err: AuthzError) -> ApiError {
     }
 }
 
-async fn require_permission(
+pub(crate) async fn require_permission(
     state: &AppState,
     user: &app_auth::CurrentUser,
     action: &str,
@@ -481,22 +495,44 @@ pub async fn get_quality_profile(
 pub async fn submit_review(
     State(state): State<AppState>,
     SellerUser(user): SellerUser,
+    headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
     require_permission(
         &state,
         &user,
-        "asset:submit_review_own",
+        "asset:review.submit",
         ResourceKind::Asset,
         Some(asset_id),
     )
     .await?;
-    let svc = asset_service(&state)?;
-    Ok(Json(
-        svc.submit_review(user.user_id, asset_id, version_id)
+    if let Some(redis) = &state.redis {
+        let rate_key = format!("review:rate:submit:{}:{}", user.user_id, asset_id);
+        let current = redis
+            .incr_with_ttl(&rate_key, std::time::Duration::from_secs(60))
             .await
-            .map_err(map_asset_error)?,
-    ))
+            .map_err(|_| ApiError::InternalServerError)?;
+        if current > 5 {
+            return Err(ApiError::too_many_requests(
+                "submit review is rate limited, retry later",
+            ));
+        }
+    }
+    let idempotency_key = headers
+        .get("Idempotency-Key")
+        .or_else(|| headers.get("idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let svc = asset_service(&state)?;
+    let out = svc
+        .submit_review(user.user_id, asset_id, version_id, idempotency_key)
+        .await
+        .map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis {
+        let _ = redis.del(&review_summary_cache_key(asset_id)).await;
+        let _ = redis.del(&review_queue_cache_key()).await;
+    }
+    Ok(Json(out))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/assets/review-queue", tag = "assets", security(("bearerAuth" = [])), responses((status = 200, body = [app_assets::ReviewRecordSummary])))]
@@ -507,15 +543,32 @@ pub async fn review_queue(
     require_permission(
         &state,
         &admin,
-        "asset:read_review_metadata",
-        ResourceKind::Asset,
+        "admin:review.asset.list",
+        ResourceKind::Admin,
         None,
     )
     .await?;
+    let cache_key = review_queue_cache_key();
+    if let Some(redis) = &state.redis
+        && let Some(cached) = redis
+            .get_string(&cache_key)
+            .await
+            .map_err(|_| ApiError::InternalServerError)?
+    {
+        let parsed: Vec<app_assets::ReviewRecordSummary> =
+            serde_json::from_str(&cached).map_err(|_| ApiError::InternalServerError)?;
+        return Ok(Json(parsed));
+    }
     let svc = asset_service(&state)?;
-    Ok(Json(
-        svc.list_review_queue().await.map_err(map_asset_error)?,
-    ))
+    let out = svc.list_review_queue().await.map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis
+        && let Ok(data) = serde_json::to_string(&out)
+    {
+        let _ = redis
+            .set_string_ex(&cache_key, &data, std::time::Duration::from_secs(30))
+            .await;
+    }
+    Ok(Json(out))
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/review", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), responses((status = 200, body = app_assets::ReviewRecordSummary)))]
@@ -527,17 +580,37 @@ pub async fn get_review(
     require_permission(
         &state,
         &admin,
-        "asset:read_review_metadata",
-        ResourceKind::Asset,
+        "admin:review.asset.read",
+        ResourceKind::Admin,
         Some(asset_id),
     )
     .await?;
-    let svc = asset_service(&state)?;
-    Ok(Json(
-        svc.get_review(asset_id, version_id)
+    let cache_key = review_summary_cache_key(asset_id);
+    if let Some(redis) = &state.redis
+        && let Some(cached) = redis
+            .get_string(&cache_key)
             .await
-            .map_err(map_asset_error)?,
-    ))
+            .map_err(|_| ApiError::InternalServerError)?
+    {
+        let parsed: app_assets::ReviewRecordSummary =
+            serde_json::from_str(&cached).map_err(|_| ApiError::InternalServerError)?;
+        if parsed.version_id == version_id {
+            return Ok(Json(parsed));
+        }
+    }
+    let svc = asset_service(&state)?;
+    let out = svc
+        .get_review(asset_id, version_id)
+        .await
+        .map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis
+        && let Ok(data) = serde_json::to_string(&out)
+    {
+        let _ = redis
+            .set_string_ex(&cache_key, &data, std::time::Duration::from_secs(60))
+            .await;
+    }
+    Ok(Json(out))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/approve", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), responses((status = 200, body = app_assets::ReviewRecordSummary)))]
@@ -549,17 +622,21 @@ pub async fn approve_review(
     require_permission(
         &state,
         &admin,
-        "asset:approve",
-        ResourceKind::Asset,
+        "admin:review.asset.decide",
+        ResourceKind::Admin,
         Some(asset_id),
     )
     .await?;
     let svc = asset_service(&state)?;
-    Ok(Json(
-        svc.approve_review(admin.user_id, asset_id, version_id)
-            .await
-            .map_err(map_asset_error)?,
-    ))
+    let out = svc
+        .approve_review(admin.user_id, asset_id, version_id)
+        .await
+        .map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis {
+        let _ = redis.del(&review_summary_cache_key(asset_id)).await;
+        let _ = redis.del(&review_queue_cache_key()).await;
+    }
+    Ok(Json(out))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/reject", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), request_body = RejectReviewRequest, responses((status = 200, body = app_assets::ReviewRecordSummary)))]
@@ -572,17 +649,48 @@ pub async fn reject_review(
     require_permission(
         &state,
         &admin,
-        "asset:reject",
-        ResourceKind::Asset,
+        "admin:review.asset.decide",
+        ResourceKind::Admin,
         Some(asset_id),
     )
     .await?;
     let svc = asset_service(&state)?;
-    Ok(Json(
-        svc.reject_review(admin.user_id, asset_id, version_id, req)
-            .await
-            .map_err(map_asset_error)?,
-    ))
+    let out = svc
+        .reject_review(admin.user_id, asset_id, version_id, req)
+        .await
+        .map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis {
+        let _ = redis.del(&review_summary_cache_key(asset_id)).await;
+        let _ = redis.del(&review_queue_cache_key()).await;
+    }
+    Ok(Json(out))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/request-changes", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), request_body = RequestChangesReviewRequest, responses((status = 200, body = app_assets::ReviewRecordSummary)))]
+pub async fn request_changes_review(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<RequestChangesReviewRequest>,
+) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+    require_permission(
+        &state,
+        &admin,
+        "admin:review.asset.decide",
+        ResourceKind::Admin,
+        Some(asset_id),
+    )
+    .await?;
+    let svc = asset_service(&state)?;
+    let out = svc
+        .request_changes_review(admin.user_id, asset_id, version_id, req)
+        .await
+        .map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis {
+        let _ = redis.del(&review_summary_cache_key(asset_id)).await;
+        let _ = redis.del(&review_queue_cache_key()).await;
+    }
+    Ok(Json(out))
 }
 
 #[utoipa::path(post, path = "/api/v1/admin/assets/{asset_id}/suspend", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path)), responses((status = 200, body = AssetSummary)))]

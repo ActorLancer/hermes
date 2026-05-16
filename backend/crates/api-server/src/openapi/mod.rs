@@ -12,11 +12,13 @@ mod assets;
 mod auth;
 mod authz;
 mod health;
+mod notifications;
 
 pub use assets::AssetsApiDoc;
 pub use auth::AuthApiDoc;
 pub use authz::AuthzApiDoc;
 pub use health::HealthApiDoc;
+pub use notifications::NotificationsApiDoc;
 
 type ApiDocRegistry = &'static [&'static (dyn ApiDocProvider + Sync)];
 
@@ -29,7 +31,15 @@ pub trait ApiDocProvider {
 }
 
 pub fn get_api_docs_registry() -> ApiDocRegistry {
-    API_DOCS_REGISTRY.get_or_init(|| &[&HealthApiDoc, &AuthApiDoc, &AuthzApiDoc, &AssetsApiDoc])
+    API_DOCS_REGISTRY.get_or_init(|| {
+        &[
+            &HealthApiDoc,
+            &AuthApiDoc,
+            &AuthzApiDoc,
+            &AssetsApiDoc,
+            &NotificationsApiDoc,
+        ]
+    })
 }
 
 pub fn merged_openapi() -> utoipa::openapi::OpenApi {
@@ -37,6 +47,7 @@ pub fn merged_openapi() -> utoipa::openapi::OpenApi {
     merged.merge(AuthApiDoc::openapi());
     merged.merge(AuthzApiDoc::openapi());
     merged.merge(AssetsApiDoc::openapi());
+    merged.merge(NotificationsApiDoc::openapi());
     merged
 }
 

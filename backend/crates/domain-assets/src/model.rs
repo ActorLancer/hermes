@@ -35,13 +35,19 @@ impl DataAsset {
     }
 
     pub fn submit_for_review(&mut self) -> DomainResult<()> {
-        if self.status != AssetStatus::ProfileReady {
+        if !matches!(
+            self.status,
+            AssetStatus::ProfileReady | AssetStatus::ChangesRequested | AssetStatus::Rejected
+        ) {
             return Err(DomainError::InvalidState {
                 code: "asset.submit.invalid_state",
-                message: format!("expected profile_ready, got {}", self.status),
+                message: format!(
+                    "expected one of [profile_ready, changes_requested, rejected], got {}",
+                    self.status
+                ),
             });
         }
-        self.status = AssetStatus::SubmittedForReview;
+        self.status = AssetStatus::PendingReview;
         Ok(())
     }
 }

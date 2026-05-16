@@ -46,14 +46,18 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use crate::{
     assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
     authz_handler::AuthzCacheInvalidationHandler,
+    review_notification_handler::{
+        EmailOutboxDispatcher, EmailSendRequestedHandler, ReviewNotificationHandler,
+    },
 };
 use anyhow::Context;
 use app_assets::ObjectStorage;
+use app_auth::Mailer;
 use app_worker::{
     AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
-    EmailSendRequestedHandler, FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT,
-    OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once,
-    run_dlq_watcher_once, run_relay_loop_once,
+    FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig,
+    QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once, run_dlq_watcher_once,
+    run_relay_loop_once,
 };
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
@@ -63,6 +67,7 @@ use infra_db::connect_database;
 use infra_lakehouse::{
     ClickHouseQueryEngine, IcebergRegistrar, LakekeeperIcebergRegistrar, NoopIcebergRegistrar,
 };
+use infra_mail::SmtpMailer;
 use infra_nats::{ConsumerSpec, JetStreamAdmin, NatsRuntime, StreamSpec};
 use infra_outbox_pg::PgOutboxRepository;
 use infra_pii::{
@@ -207,7 +212,7 @@ pub async fn run_embedded(
         Arc::new(RegexPiiDetector::new(pii_cfg.high_risk_entities.clone()))
     };
 
-    let mut registry = build_handler_registry(
+    let mut registry = build_handler_registry_state(
         pool.clone(),
         env.clone(),
         storage,
@@ -219,13 +224,16 @@ pub async fn run_embedded(
             mode: pii_cfg.mode,
         },
         config.lakehouse.staging_bucket.clone(),
+        Arc::new(SmtpMailer::new(config.mail.clone()).context("worker smtp init failed")?)
+            as Arc<dyn Mailer>,
+        connect_redis(&config.redis)
+            .await
+            .context("worker redis init failed")?
+            .map(Arc::new),
     )?;
 
-    if let Some(redis) = connect_redis(&config.redis)
-        .await
-        .context("worker authz cache redis init failed")?
-    {
-        let authz_cache = Arc::new(RedisAuthzCache::new(redis, env.clone()));
+    if let Some(redis) = &registry.redis_state {
+        let authz_cache = Arc::new(RedisAuthzCache::new((**redis).clone(), env.clone()));
         registry
             .register(Arc::new(AuthzCacheInvalidationHandler::new(authz_cache)))
             .map_err(anyhow::Error::msg)?;
@@ -345,6 +353,14 @@ pub async fn run_embedded(
             }
         }
 
+        if role.includes_consumer()
+            && config.worker.enabled
+            && let Some(dispatcher) = registry.email_dispatcher.clone()
+            && let Err(e) = dispatcher.process_due_once(20).await
+        {
+            error!(error=?e, "email outbox poller failed");
+        }
+
         if role.includes_dlq() && config.dlq_watcher.enabled {
             if let Some(ref mut sub) = dlq_subscription {
                 if let Err(e) = run_dlq_watcher_once(&pool_dlq, &nats_dlq, &env_dlq, sub, 100).await
@@ -360,7 +376,29 @@ pub async fn run_embedded(
     }
 }
 
-fn build_handler_registry(
+#[derive(Clone)]
+struct HandlerRegistryState {
+    registry: HandlerRegistry,
+    email_dispatcher: Option<EmailOutboxDispatcher>,
+    redis_state: Option<Arc<infra_redis::RedisState>>,
+}
+
+impl std::ops::Deref for HandlerRegistryState {
+    type Target = HandlerRegistry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.registry
+    }
+}
+
+impl std::ops::DerefMut for HandlerRegistryState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.registry
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_handler_registry_state(
     pool: sqlx::PgPool,
     env: String,
     storage: Arc<dyn ObjectStorage>,
@@ -368,10 +406,22 @@ fn build_handler_registry(
     query_engine: Arc<ClickHouseQueryEngine>,
     pii_runtime: PiiRuntime,
     staging_bucket: String,
-) -> anyhow::Result<HandlerRegistry> {
+    mailer: Arc<dyn Mailer>,
+    redis_state: Option<Arc<infra_redis::RedisState>>,
+) -> anyhow::Result<HandlerRegistryState> {
     let mut registry = HandlerRegistry::default();
+    let email_dispatcher = EmailOutboxDispatcher::new(pool.clone(), mailer, redis_state.clone());
     registry
-        .register(Arc::new(EmailSendRequestedHandler))
+        .register(Arc::new(EmailSendRequestedHandler::new(
+            email_dispatcher.clone(),
+        )))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(ReviewNotificationHandler::new(
+            pool.clone(),
+            env.clone(),
+            redis_state.clone(),
+        )))
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(AuditAppendRequestedHandler))
@@ -396,12 +446,17 @@ fn build_handler_registry(
             staging_bucket,
         )))
         .map_err(anyhow::Error::msg)?;
-    Ok(registry)
+    Ok(HandlerRegistryState {
+        registry,
+        email_dispatcher: Some(email_dispatcher),
+        redis_state,
+    })
 }
 
 fn default_event_subjects(env: &str) -> Vec<String> {
     vec![
         format!("hermes.{env}.email.>"),
+        format!("hermes.{env}.asset.review.>"),
         format!("hermes.{env}.audit.>"),
         format!("hermes.{env}.chain.>"),
         format!("hermes.{env}.quality.>"),
@@ -416,6 +471,13 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             stream: stream.to_string(),
             durable_name: "email-worker".to_string(),
             filter_subject: format!("hermes.{env}.email.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(60),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "notification-worker".to_string(),
+            filter_subject: format!("hermes.{env}.asset.review.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(60),
         },
@@ -561,11 +623,11 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let subjects = default_event_subjects(env);
-        assert_eq!(subjects.len(), 6);
+        assert_eq!(subjects.len(), 7);
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);
-        assert_eq!(consumers.len(), 6);
+        assert_eq!(consumers.len(), 7);
         assert!(
             consumers
                 .iter()
@@ -577,7 +639,7 @@ mod tests {
     fn default_registry_contract_subjects_match() {
         let mut registry = HandlerRegistry::default();
         registry
-            .register(std::sync::Arc::new(super::EmailSendRequestedHandler))
+            .register(std::sync::Arc::new(app_worker::EmailSendRequestedHandler))
             .expect("register email");
         registry
             .register(std::sync::Arc::new(super::AuditAppendRequestedHandler))

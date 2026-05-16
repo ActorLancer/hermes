@@ -48,6 +48,12 @@ pub struct RejectReviewRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RequestChangesReviewRequest {
+    pub review_comment: Option<String>,
+    pub change_requirements: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AssetSummary {
     pub id: Uuid,
     pub owner_user_id: Uuid,

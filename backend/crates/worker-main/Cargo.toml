@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 app-worker = { path = "../app-worker" }
 app-assets = { path = "../app-assets" }
+app-auth = { path = "../app-auth" }
 infra-config = { path = "../infra-config" }
 infra-db = { path = "../infra-db" }
 infra-nats = { path = "../infra-nats" }
@@ -13,6 +14,7 @@ infra-outbox-pg = { path = "../infra-outbox-pg" }
 infra-authz-redis = { path = "../infra-authz-redis" }
 infra-redis = { path = "../infra-redis" }
 infra-storage = { path = "../infra-storage" }
+infra-mail = { path = "../infra-mail" }
 infra-lakehouse = { path = "../infra-lakehouse" }
 infra-pii = { path = "../infra-pii" }
 domain-assets = { path = "../domain-assets" }
@@ -25,6 +27,7 @@ axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 uuid.workspace = true
 clap.workspace = true
 sqlx.workspace = true

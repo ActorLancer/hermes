@@ -25,6 +25,7 @@ fn parse_resource_kind(value: &str) -> Option<ResourceKind> {
         "asset_file" => Some(ResourceKind::AssetFile),
         "quality_profile" => Some(ResourceKind::QualityProfile),
         "review_task" => Some(ResourceKind::ReviewTask),
+        "notification" => Some(ResourceKind::Notification),
         "authz" => Some(ResourceKind::Authz),
         "audit" => Some(ResourceKind::Audit),
         _ => None,
