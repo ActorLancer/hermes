@@ -126,6 +126,27 @@ impl RedisState {
             .map_err(InfraRedisError::from)
     }
 
+    // 仅在 key 不存在时设置，并附带过期时间（SET NX EX）
+    pub async fn set_nx_ex(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Duration,
+    ) -> Result<bool, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        let resp: Option<String> = redis::cmd("SET")
+            .arg(k)
+            .arg(value)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl.as_secs())
+            .query_async(&mut conn)
+            .await
+            .map_err(InfraRedisError::from)?;
+        Ok(resp.as_deref() == Some("OK"))
+    }
+
     // 获取 JSON 对象
     pub async fn get_json<T>(&self, key: &str) -> Result<Option<T>, InfraRedisError>
     where
@@ -297,5 +318,31 @@ mod tests {
             .expect("get json should work");
 
         assert_eq!(actual, Some(payload));
+    }
+
+    #[tokio::test]
+    async fn set_nx_ex_sets_only_once() {
+        let redis = redis_state().await;
+        let key = "test:set_nx_ex";
+        let _ = redis.del(key).await;
+
+        let first = redis
+            .set_nx_ex(key, "owner-a", Duration::from_secs(30))
+            .await
+            .expect("first set_nx_ex should work");
+        assert!(first);
+
+        let second = redis
+            .set_nx_ex(key, "owner-b", Duration::from_secs(30))
+            .await
+            .expect("second set_nx_ex should work");
+        assert!(!second);
+
+        let value = redis
+            .get_string(key)
+            .await
+            .expect("get should work")
+            .expect("value should exist");
+        assert_eq!(value, "owner-a");
     }
 }

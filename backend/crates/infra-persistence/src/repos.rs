@@ -1997,6 +1997,8 @@ impl AssetRepository for SqlxAuthRepositories {
         asset_id: Uuid,
         version_id: Uuid,
         idempotency_key: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let asset_row = sqlx::query(
@@ -2032,6 +2034,13 @@ impl AssetRepository for SqlxAuthRepositories {
         let idempotency_key = idempotency_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
         if let Some(ref idempotency_key) = idempotency_key {
             let existing = sqlx::query(
                 r#"
@@ -2234,10 +2243,10 @@ impl AssetRepository for SqlxAuthRepositories {
             r#"
             INSERT INTO asset_review_events (
                 id, review_request_id, asset_id, asset_version_id, actor_id, actor_role, action,
-                from_status, to_status, comment, metadata, event_hash, created_at
+                from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
             ) VALUES (
                 $1, $2, $3, $4, $5, 'seller', $6,
-                $7, 'pending_review', NULL, '{}'::jsonb, $8, NOW()
+                $7, 'pending_review', NULL, '{}'::jsonb, $8, $9, $10, NOW()
             )
             "#,
         )
@@ -2253,6 +2262,8 @@ impl AssetRepository for SqlxAuthRepositories {
         })
         .bind(asset_status.clone())
         .bind(review_event_hash)
+        .bind(correlation_id.clone())
+        .bind(request_id.clone())
         .execute(&mut *tx)
         .await
         .map_err(map_asset_error)?;
@@ -2312,13 +2323,15 @@ impl AssetRepository for SqlxAuthRepositories {
                 request_id, correlation_id, payload, event_hash, created_at
             ) VALUES (
                 $1, $2, 'seller', 'asset.review.submitted', 'asset_review', $3,
-                NULL, NULL, $4, $5, NOW()
+                $4, $5, $6, $7, NOW()
             )
             "#,
         )
         .bind(Uuid::now_v7())
         .bind(owner_user_id)
         .bind(review_request_id)
+        .bind(request_id.clone())
+        .bind(correlation_id.clone())
         .bind(audit_payload)
         .bind(audit_hash)
         .execute(&mut *tx)
@@ -2340,11 +2353,11 @@ impl AssetRepository for SqlxAuthRepositories {
             r#"
             INSERT INTO outbox_events (
                 id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
-                payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                correlation_id, causation_id, payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
             )
             VALUES (
                 $1, 'asset.review.requested.v1', 1, $2, 'asset_review', $3, $4,
-                $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                $5, $6, $7, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
             )
             "#,
         )
@@ -2352,6 +2365,8 @@ impl AssetRepository for SqlxAuthRepositories {
         .bind(subject)
         .bind(review_request_id)
         .bind(owner_user_id)
+        .bind(correlation_id)
+        .bind(request_id)
         .bind(payload)
         .execute(&mut *tx)
         .await
@@ -2424,7 +2439,16 @@ impl AssetRepository for SqlxAuthRepositories {
         asset_id: Uuid,
         version_id: Uuid,
         comment: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let row = sqlx::query(
             r#"
@@ -2487,10 +2511,10 @@ impl AssetRepository for SqlxAuthRepositories {
                 r#"
                 INSERT INTO asset_review_events (
                     id, review_request_id, asset_id, asset_version_id, actor_id, actor_role, action,
-                    from_status, to_status, comment, metadata, event_hash, created_at
+                    from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
                 ) VALUES (
                     $1, $2, $3, $4, $5, 'admin', 'approved',
-                    'pending_review', 'approved', $6, '{}'::jsonb, $7, NOW()
+                    'pending_review', 'approved', $6, '{}'::jsonb, $7, $8, $9, NOW()
                 )
                 "#,
             )
@@ -2501,6 +2525,8 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(reviewer_user_id)
             .bind(comment.clone())
             .bind(event_hash)
+            .bind(correlation_id.clone())
+            .bind(request_id.clone())
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -2533,13 +2559,15 @@ impl AssetRepository for SqlxAuthRepositories {
                     request_id, correlation_id, payload, event_hash, created_at
                 ) VALUES (
                     $1, $2, 'admin', 'asset.review.approved', 'asset_review', $3,
-                    NULL, NULL, $4, $5, NOW()
+                    $4, $5, $6, $7, NOW()
                 )
                 "#,
             )
             .bind(Uuid::now_v7())
             .bind(reviewer_user_id)
             .bind(review_request_id)
+            .bind(request_id.clone())
+            .bind(correlation_id.clone())
             .bind(audit_payload)
             .bind(audit_hash)
             .execute(&mut *tx)
@@ -2561,11 +2589,11 @@ impl AssetRepository for SqlxAuthRepositories {
                 r#"
                 INSERT INTO outbox_events (
                     id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
-                    payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                    correlation_id, causation_id, payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
                 )
                 VALUES (
                     $1, 'asset.review.approved.v1', 1, $2, 'asset_review', $3, $4,
-                    $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                    $5, $6, $7, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
                 )
                 "#,
             )
@@ -2573,6 +2601,8 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(subject)
             .bind(review_request_id)
             .bind(reviewer_user_id)
+            .bind(correlation_id.clone())
+            .bind(request_id.clone())
             .bind(payload)
             .execute(&mut *tx)
             .await
@@ -2589,7 +2619,16 @@ impl AssetRepository for SqlxAuthRepositories {
         version_id: Uuid,
         comment: Option<String>,
         rejection_reason: String,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let row = sqlx::query(
             r#"
@@ -2652,10 +2691,10 @@ impl AssetRepository for SqlxAuthRepositories {
                 r#"
                 INSERT INTO asset_review_events (
                     id, review_request_id, asset_id, asset_version_id, actor_id, actor_role, action,
-                    from_status, to_status, comment, metadata, event_hash, created_at
+                    from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
                 ) VALUES (
                     $1, $2, $3, $4, $5, 'admin', 'rejected',
-                    'pending_review', 'rejected', $6, '{}'::jsonb, $7, NOW()
+                    'pending_review', 'rejected', $6, '{}'::jsonb, $7, $8, $9, NOW()
                 )
                 "#,
             )
@@ -2666,6 +2705,8 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(reviewer_user_id)
             .bind(comment.clone())
             .bind(event_hash)
+            .bind(correlation_id.clone())
+            .bind(request_id.clone())
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -2698,13 +2739,15 @@ impl AssetRepository for SqlxAuthRepositories {
                     request_id, correlation_id, payload, event_hash, created_at
                 ) VALUES (
                     $1, $2, 'admin', 'asset.review.rejected', 'asset_review', $3,
-                    NULL, NULL, $4, $5, NOW()
+                    $4, $5, $6, $7, NOW()
                 )
                 "#,
             )
             .bind(Uuid::now_v7())
             .bind(reviewer_user_id)
             .bind(review_request_id)
+            .bind(request_id.clone())
+            .bind(correlation_id.clone())
             .bind(audit_payload)
             .bind(audit_hash)
             .execute(&mut *tx)
@@ -2726,11 +2769,11 @@ impl AssetRepository for SqlxAuthRepositories {
                 r#"
                 INSERT INTO outbox_events (
                     id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
-                    payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                    correlation_id, causation_id, payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
                 )
                 VALUES (
                     $1, 'asset.review.rejected.v1', 1, $2, 'asset_review', $3, $4,
-                    $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                    $5, $6, $7, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
                 )
                 "#,
             )
@@ -2738,6 +2781,8 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(subject)
             .bind(review_request_id)
             .bind(reviewer_user_id)
+            .bind(correlation_id.clone())
+            .bind(request_id.clone())
             .bind(payload)
             .execute(&mut *tx)
             .await
@@ -2755,7 +2800,16 @@ impl AssetRepository for SqlxAuthRepositories {
         version_id: Uuid,
         comment: Option<String>,
         change_requirements: String,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let row = sqlx::query(
             r#"
@@ -2819,10 +2873,10 @@ impl AssetRepository for SqlxAuthRepositories {
                 r#"
                 INSERT INTO asset_review_events (
                     id, review_request_id, asset_id, asset_version_id, actor_id, actor_role, action,
-                    from_status, to_status, comment, metadata, event_hash, created_at
+                    from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
                 ) VALUES (
                     $1, $2, $3, $4, $5, 'admin', 'changes_requested',
-                    'pending_review', 'changes_requested', $6, '{}'::jsonb, $7, NOW()
+                    'pending_review', 'changes_requested', $6, '{}'::jsonb, $7, $8, $9, NOW()
                 )
                 "#,
             )
@@ -2833,6 +2887,8 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(reviewer_user_id)
             .bind(comment.clone())
             .bind(event_hash)
+            .bind(correlation_id.clone())
+            .bind(request_id.clone())
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -2868,13 +2924,15 @@ impl AssetRepository for SqlxAuthRepositories {
                     request_id, correlation_id, payload, event_hash, created_at
                 ) VALUES (
                     $1, $2, 'admin', 'asset.review.changes_requested', 'asset_review', $3,
-                    NULL, NULL, $4, $5, NOW()
+                    $4, $5, $6, $7, NOW()
                 )
                 "#,
             )
             .bind(Uuid::now_v7())
             .bind(reviewer_user_id)
             .bind(review_request_id)
+            .bind(request_id.clone())
+            .bind(correlation_id.clone())
             .bind(audit_payload)
             .bind(audit_hash)
             .execute(&mut *tx)
@@ -2899,11 +2957,11 @@ impl AssetRepository for SqlxAuthRepositories {
                 r#"
                 INSERT INTO outbox_events (
                     id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
-                    payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                    correlation_id, causation_id, payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
                 )
                 VALUES (
                     $1, 'asset.review.changes_requested.v1', 1, $2, 'asset_review', $3, $4,
-                    $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                    $5, $6, $7, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
                 )
                 "#,
             )
@@ -2911,6 +2969,8 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(subject)
             .bind(review_request_id)
             .bind(reviewer_user_id)
+            .bind(correlation_id.clone())
+            .bind(request_id.clone())
             .bind(payload)
             .execute(&mut *tx)
             .await

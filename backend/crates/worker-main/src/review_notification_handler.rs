@@ -30,6 +30,60 @@ struct Recipient {
     email_enabled: bool,
 }
 
+fn review_email_idempotency_key(
+    review_request_id: Uuid,
+    status: &str,
+    template_key: &str,
+    recipient_user_id: Uuid,
+) -> String {
+    format!("review:{review_request_id}:{status}:{template_key}:{recipient_user_id}")
+}
+
+fn decision_template(status: &str) -> Option<(&'static str, &'static str)> {
+    match status {
+        "approved" => Some((
+            "asset.review.approved",
+            "asset_review_approved.seller.zh-CN",
+        )),
+        "rejected" => Some((
+            "asset.review.rejected",
+            "asset_review_rejected.seller.zh-CN",
+        )),
+        "changes_requested" => Some((
+            "asset.review.changes_requested",
+            "asset_review_changes_requested.seller.zh-CN",
+        )),
+        _ => None,
+    }
+}
+
+fn next_email_retry_state(attempts: i32, max_attempts: i32) -> (&'static str, i64, bool) {
+    let next_attempts = attempts + 1;
+    let permanent = next_attempts >= max_attempts;
+    let status = if permanent {
+        "failed"
+    } else {
+        "retry_scheduled"
+    };
+    let backoff_seconds = 30_i64 * (next_attempts.max(1) as i64);
+    (status, backoff_seconds, permanent)
+}
+
+fn parse_email_outbox_id(payload: &serde_json::Value) -> Option<Uuid> {
+    payload
+        .get("email_outbox_id")
+        .and_then(|v| v.as_str())
+        .and_then(|v| Uuid::parse_str(v).ok())
+}
+
+fn should_create_in_app(recipient: &Recipient) -> bool {
+    recipient.in_app_enabled
+}
+
+fn should_queue_review_email(recipient: &Recipient) -> bool {
+    recipient.email_enabled
+}
+
 pub struct ReviewNotificationHandler {
     pool: sqlx::PgPool,
     env: String,
@@ -140,7 +194,7 @@ impl ReviewNotificationHandler {
         payload: serde_json::Value,
         related_resource_id: Uuid,
     ) -> Result<(), HandlerError> {
-        if !recipient.in_app_enabled {
+        if !should_create_in_app(recipient) {
             return Ok(());
         }
         sqlx::query(
@@ -177,12 +231,14 @@ impl ReviewNotificationHandler {
         subject: &str,
         template_payload: serde_json::Value,
     ) -> Result<(), HandlerError> {
-        if !recipient.email_enabled {
+        if !should_queue_review_email(recipient) {
             return Ok(());
         }
-        let idempotency_key = format!(
-            "review:{}:{}:{}:{}",
-            payload.review_request_id, payload.status, template_key, recipient.user_id
+        let idempotency_key = review_email_idempotency_key(
+            payload.review_request_id,
+            &payload.status,
+            template_key,
+            recipient.user_id,
         );
         let row = sqlx::query(
             r#"
@@ -352,16 +408,19 @@ impl EventHandler for ReviewNotificationHandler {
                 let Some(recipient) = self.load_user_recipient(seller_id).await? else {
                     return Ok(HandlerResult::Skipped("seller not found".to_string()));
                 };
-                let (notification_type, template_key, title, body) = match payload.status.as_str() {
+                let Some((notification_type, template_key)) = decision_template(&payload.status)
+                else {
+                    return Ok(HandlerResult::Skipped(format!(
+                        "unsupported review status: {}",
+                        payload.status
+                    )));
+                };
+                let (title, body) = match payload.status.as_str() {
                     "approved" => (
-                        "asset.review.approved",
-                        "asset_review_approved.seller.zh-CN",
                         format!("资产审核通过：{}", asset_title),
                         format!("资产 {} 已通过审核", payload.asset_id),
                     ),
                     "rejected" => (
-                        "asset.review.rejected",
-                        "asset_review_rejected.seller.zh-CN",
                         format!("资产审核未通过：{}", asset_title),
                         format!(
                             "资产 {} 被拒绝，原因：{}",
@@ -370,8 +429,6 @@ impl EventHandler for ReviewNotificationHandler {
                         ),
                     ),
                     _ => (
-                        "asset.review.changes_requested",
-                        "asset_review_changes_requested.seller.zh-CN",
                         format!("资产需修改：{}", asset_title),
                         format!(
                             "资产 {} 需修改后重提，说明：{}",
@@ -566,14 +623,9 @@ impl EmailOutboxDispatcher {
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
             }
             Err(err) => {
+                let (next_status, backoff_seconds, permanent) =
+                    next_email_retry_state(attempts, max_attempts);
                 let next_attempts = attempts + 1;
-                let permanent = next_attempts >= max_attempts;
-                let next_status = if permanent {
-                    "failed"
-                } else {
-                    "retry_scheduled"
-                };
-                let backoff_seconds = 30_i64 * (next_attempts.max(1) as i64);
                 sqlx::query(
                     r#"
                     UPDATE email_outbox
@@ -701,11 +753,7 @@ impl EventHandler for EmailSendRequestedHandler {
         _ctx: HandlerContext,
         event: EventEnvelope,
     ) -> Result<HandlerResult, HandlerError> {
-        let email_outbox_id = event
-            .payload
-            .get("email_outbox_id")
-            .and_then(|v| v.as_str())
-            .and_then(|v| Uuid::parse_str(v).ok());
+        let email_outbox_id = parse_email_outbox_id(&event.payload);
         let Some(email_outbox_id) = email_outbox_id else {
             return Err(HandlerError::InvalidPayload(
                 "email_outbox_id is required".to_string(),
@@ -739,5 +787,89 @@ mod tests {
         let parsed: ReviewEventPayload = serde_json::from_value(payload).expect("deserialize");
         assert_eq!(parsed.status, "approved");
         assert_eq!(parsed.review_round, 1);
+    }
+
+    #[test]
+    fn decision_template_maps_expected_statuses() {
+        assert_eq!(
+            decision_template("approved"),
+            Some((
+                "asset.review.approved",
+                "asset_review_approved.seller.zh-CN"
+            ))
+        );
+        assert_eq!(
+            decision_template("rejected"),
+            Some((
+                "asset.review.rejected",
+                "asset_review_rejected.seller.zh-CN"
+            ))
+        );
+        assert_eq!(
+            decision_template("changes_requested"),
+            Some((
+                "asset.review.changes_requested",
+                "asset_review_changes_requested.seller.zh-CN"
+            ))
+        );
+        assert_eq!(decision_template("pending_review"), None);
+    }
+
+    #[test]
+    fn retry_state_marks_failed_after_max_attempts() {
+        let (s1, b1, p1) = next_email_retry_state(0, 5);
+        assert_eq!(s1, "retry_scheduled");
+        assert_eq!(b1, 30);
+        assert!(!p1);
+
+        let (s2, b2, p2) = next_email_retry_state(4, 5);
+        assert_eq!(s2, "failed");
+        assert_eq!(b2, 150);
+        assert!(p2);
+    }
+
+    #[test]
+    fn idempotency_key_is_stable_and_distinguishes_recipients() {
+        let rid = Uuid::now_v7();
+        let u1 = Uuid::now_v7();
+        let u2 = Uuid::now_v7();
+        let a = review_email_idempotency_key(rid, "approved", "tpl", u1);
+        let b = review_email_idempotency_key(rid, "approved", "tpl", u1);
+        let c = review_email_idempotency_key(rid, "approved", "tpl", u2);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn parse_email_outbox_id_validates_payload() {
+        let id = Uuid::now_v7();
+        let ok = serde_json::json!({ "email_outbox_id": id.to_string() });
+        let missing = serde_json::json!({});
+        let invalid = serde_json::json!({ "email_outbox_id": "not-a-uuid" });
+        assert_eq!(parse_email_outbox_id(&ok), Some(id));
+        assert_eq!(parse_email_outbox_id(&missing), None);
+        assert_eq!(parse_email_outbox_id(&invalid), None);
+    }
+
+    #[test]
+    fn recipient_preferences_gate_channels() {
+        let recipient = Recipient {
+            user_id: Uuid::now_v7(),
+            role: "seller".to_string(),
+            email: "seller@example.com".to_string(),
+            display_name: None,
+            in_app_enabled: false,
+            email_enabled: true,
+        };
+        assert!(!should_create_in_app(&recipient));
+        assert!(should_queue_review_email(&recipient));
+
+        let recipient = Recipient {
+            in_app_enabled: true,
+            email_enabled: false,
+            ..recipient
+        };
+        assert!(should_create_in_app(&recipient));
+        assert!(!should_queue_review_email(&recipient));
     }
 }

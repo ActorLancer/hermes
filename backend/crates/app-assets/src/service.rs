@@ -301,6 +301,8 @@ impl AssetService {
         asset_id: Uuid,
         version_id: Uuid,
         idempotency_key: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
         // Pre-check validations required before submission (§13.2 of design doc):
         // 1. At least one source file.
@@ -390,7 +392,14 @@ impl AssetService {
 
         let review = self
             .repo
-            .submit_review(owner_user_id, asset_id, version_id, idempotency_key)
+            .submit_review(
+                owner_user_id,
+                asset_id,
+                version_id,
+                idempotency_key,
+                request_id,
+                correlation_id,
+            )
             .await?;
         Ok(review)
     }
@@ -415,10 +424,19 @@ impl AssetService {
         reviewer_user_id: Uuid,
         asset_id: Uuid,
         version_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
         let out = self
             .repo
-            .approve_review(reviewer_user_id, asset_id, version_id, None)
+            .approve_review(
+                reviewer_user_id,
+                asset_id,
+                version_id,
+                None,
+                request_id,
+                correlation_id,
+            )
             .await?
             .ok_or(AppAssetError::NotFound)?;
         Ok(out)
@@ -430,6 +448,8 @@ impl AssetService {
         asset_id: Uuid,
         version_id: Uuid,
         req: RejectReviewRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
         if req.rejection_reason.trim().is_empty() {
             return Err(AppAssetError::InvalidInput(
@@ -444,6 +464,8 @@ impl AssetService {
                 version_id,
                 req.review_comment,
                 req.rejection_reason,
+                request_id,
+                correlation_id,
             )
             .await?
             .ok_or(AppAssetError::NotFound)?;
@@ -456,6 +478,8 @@ impl AssetService {
         asset_id: Uuid,
         version_id: Uuid,
         req: RequestChangesReviewRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
         if req.change_requirements.trim().is_empty() {
             return Err(AppAssetError::InvalidInput(
@@ -470,6 +494,8 @@ impl AssetService {
                 version_id,
                 req.review_comment,
                 req.change_requirements,
+                request_id,
+                correlation_id,
             )
             .await?
             .ok_or(AppAssetError::NotFound)?;
@@ -872,6 +898,8 @@ mod tests {
             asset_id: Uuid,
             version_id: Uuid,
             _idempotency_key: Option<String>,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
         ) -> AppAssetResult<ReviewRecordSummary> {
             Ok(ReviewRecordSummary {
                 id: Uuid::now_v7(),
@@ -913,6 +941,8 @@ mod tests {
             asset_id: Uuid,
             version_id: Uuid,
             comment: Option<String>,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
             *self.approve_review_called.lock().expect("lock") =
                 Some((reviewer_user_id, asset_id, version_id));
@@ -936,6 +966,8 @@ mod tests {
             version_id: Uuid,
             comment: Option<String>,
             rejection_reason: String,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
             *self.reject_review_called.lock().expect("lock") = Some((
                 reviewer_user_id,
@@ -963,6 +995,8 @@ mod tests {
             version_id: Uuid,
             comment: Option<String>,
             change_requirements: String,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
             Ok(Some(ReviewRecordSummary {
                 id: Uuid::now_v7(),
@@ -1307,7 +1341,7 @@ mod tests {
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
         let out = svc
-            .submit_review(owner, asset, version, None)
+            .submit_review(owner, asset, version, None, None, None)
             .await
             .expect("submit review");
         assert_eq!(out.asset_id, asset);
@@ -1350,7 +1384,14 @@ mod tests {
         let mut service = svc(repo);
         service.pii_mode = PiiMode::BlockHighRisk;
         let err = service
-            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), None)
+            .submit_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                None,
+                None,
+                None,
+            )
             .await
             .expect_err("high risk pii should be blocked");
         assert!(matches!(err, AppAssetError::Unprocessable(_)));
@@ -1365,7 +1406,14 @@ mod tests {
             .replace(vec![]);
         let svc = svc(repo);
         let err = svc
-            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), None)
+            .submit_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                None,
+                None,
+                None,
+            )
             .await
             .expect_err("no source files should fail");
         assert!(matches!(err, AppAssetError::Unprocessable(_)));
@@ -1379,7 +1427,7 @@ mod tests {
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
         let out = svc
-            .approve_review(reviewer, asset, version)
+            .approve_review(reviewer, asset, version, None, None)
             .await
             .expect("approve review");
         assert_eq!(out.review_status, "approved");
@@ -1405,6 +1453,8 @@ mod tests {
                     review_comment: None,
                     rejection_reason: "  ".to_string(),
                 },
+                None,
+                None,
             )
             .await
             .expect_err("blank reason should fail");
@@ -1427,6 +1477,8 @@ mod tests {
                     review_comment: Some("needs work".to_string()),
                     rejection_reason: "incomplete data".to_string(),
                 },
+                None,
+                None,
             )
             .await
             .expect("reject review");
@@ -1453,6 +1505,8 @@ mod tests {
                     review_comment: None,
                     change_requirements: "  ".to_string(),
                 },
+                None,
+                None,
             )
             .await
             .expect_err("blank requirements should fail");
@@ -1471,6 +1525,8 @@ mod tests {
                     review_comment: Some("please revise".to_string()),
                     change_requirements: "missing null policy".to_string(),
                 },
+                None,
+                None,
             )
             .await
             .expect("request changes");
@@ -1733,7 +1789,14 @@ mod tests {
             .replace(vec![]);
         let svc = svc(repo);
         let err = svc
-            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), None)
+            .submit_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                None,
+                None,
+                None,
+            )
             .await
             .expect_err("no tables should fail submit_review");
         assert!(matches!(err, AppAssetError::Unprocessable(_)));
@@ -1747,7 +1810,7 @@ mod tests {
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
         let out = svc
-            .approve_review(reviewer, asset, version)
+            .approve_review(reviewer, asset, version, None, None)
             .await
             .expect("approve review");
         assert_eq!(out.review_status, "approved");

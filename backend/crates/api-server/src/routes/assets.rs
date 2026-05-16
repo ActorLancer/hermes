@@ -1,3 +1,9 @@
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    time::Duration,
+};
+
 use app_assets::{
     AppAssetError, AssetSummary, AssetVersionSummary, CreateAssetRequest,
     CreateAssetVersionRequest, CreateUploadUrlRequest, IngestionJobSummary, PublicAssetSummary,
@@ -7,7 +13,7 @@ use app_assets::{
 use app_authz::AuthorizationService;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
 };
@@ -126,8 +132,40 @@ fn review_summary_cache_key(asset_id: Uuid) -> String {
     format!("review:asset:{asset_id}:summary")
 }
 
-fn review_queue_cache_key() -> String {
-    "review:queue:pending_review:page:1:size:100:filter:default".to_string()
+fn review_queue_cache_key(status: &str, page: i64, page_size: i64, filter: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    filter.hash(&mut hasher);
+    let filter_hash = format!("{:x}", hasher.finish());
+    format!("review:queue:{status}:page:{page}:size:{page_size}:filter:{filter_hash}")
+}
+
+fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn correlation_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-correlation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| request_id_from_headers(headers))
+}
+
+async fn invalidate_review_queue_caches(state: &AppState) -> Result<(), ApiError> {
+    if let Some(redis) = &state.redis {
+        let _ = redis
+            .cleanup_runtime_keys(&["review:queue:*"])
+            .await
+            .map_err(|_| ApiError::InternalServerError)?;
+    }
+    Ok(())
 }
 
 fn asset_service(state: &AppState) -> Result<&app_assets::AssetService, ApiError> {
@@ -171,6 +209,17 @@ pub(crate) async fn require_permission(
     kind: ResourceKind,
     id: Option<Uuid>,
 ) -> Result<(), ApiError> {
+    require_permission_with_request(state, user, action, kind, id, None).await
+}
+
+pub(crate) async fn require_permission_with_request(
+    state: &AppState,
+    user: &app_auth::CurrentUser,
+    action: &str,
+    kind: ResourceKind,
+    id: Option<Uuid>,
+    request_id: Option<String>,
+) -> Result<(), ApiError> {
     state
         .authz_service
         .require(AuthzRequest {
@@ -178,7 +227,7 @@ pub(crate) async fn require_permission(
             action: action.to_string(),
             resource: ResourceRef { kind, id },
             context: None,
-            request_id: None,
+            request_id,
         })
         .await
         .map_err(map_authz_error)
@@ -498,12 +547,15 @@ pub async fn submit_review(
     headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
-    require_permission(
+    let request_id = request_id_from_headers(&headers);
+    let correlation_id = correlation_id_from_headers(&headers);
+    require_permission_with_request(
         &state,
         &user,
         "asset:review.submit",
         ResourceKind::Asset,
         Some(asset_id),
+        request_id.clone(),
     )
     .await?;
     if let Some(redis) = &state.redis {
@@ -525,20 +577,36 @@ pub async fn submit_review(
         .map(str::to_string);
     let svc = asset_service(&state)?;
     let out = svc
-        .submit_review(user.user_id, asset_id, version_id, idempotency_key)
+        .submit_review(
+            user.user_id,
+            asset_id,
+            version_id,
+            idempotency_key,
+            request_id,
+            correlation_id,
+        )
         .await
         .map_err(map_asset_error)?;
     if let Some(redis) = &state.redis {
         let _ = redis.del(&review_summary_cache_key(asset_id)).await;
-        let _ = redis.del(&review_queue_cache_key()).await;
     }
+    invalidate_review_queue_caches(&state).await?;
     Ok(Json(out))
+}
+
+#[derive(Debug, serde::Deserialize, ToSchema)]
+pub struct ReviewQueueQuery {
+    pub status: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub filter: Option<String>,
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/assets/review-queue", tag = "assets", security(("bearerAuth" = [])), responses((status = 200, body = [app_assets::ReviewRecordSummary])))]
 pub async fn review_queue(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
+    Query(q): Query<ReviewQueueQuery>,
 ) -> Result<Json<Vec<app_assets::ReviewRecordSummary>>, ApiError> {
     require_permission(
         &state,
@@ -548,7 +616,11 @@ pub async fn review_queue(
         None,
     )
     .await?;
-    let cache_key = review_queue_cache_key();
+    let status = q.status.unwrap_or_else(|| "pending_review".to_string());
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(100).clamp(1, 500);
+    let filter = q.filter.unwrap_or_else(|| "default".to_string());
+    let cache_key = review_queue_cache_key(&status, page, page_size, &filter);
     if let Some(redis) = &state.redis
         && let Some(cached) = redis
             .get_string(&cache_key)
@@ -560,7 +632,15 @@ pub async fn review_queue(
         return Ok(Json(parsed));
     }
     let svc = asset_service(&state)?;
-    let out = svc.list_review_queue().await.map_err(map_asset_error)?;
+    let mut out = svc.list_review_queue().await.map_err(map_asset_error)?;
+    out.retain(|item| item.review_status == status);
+    let start = ((page - 1) * page_size) as usize;
+    let end = (start + page_size as usize).min(out.len());
+    let out = if start >= out.len() {
+        Vec::new()
+    } else {
+        out[start..end].to_vec()
+    };
     if let Some(redis) = &state.redis
         && let Ok(data) = serde_json::to_string(&out)
     {
@@ -603,6 +683,16 @@ pub async fn get_review(
         .get_review(asset_id, version_id)
         .await
         .map_err(map_asset_error)?;
+    if let Some(redis) = &state.redis {
+        let lock_key = format!("review:lock:{}", out.id);
+        let _ = redis
+            .set_nx_ex(
+                &lock_key,
+                &admin.user_id.to_string(),
+                Duration::from_secs(300),
+            )
+            .await;
+    }
     if let Some(redis) = &state.redis
         && let Ok(data) = serde_json::to_string(&out)
     {
@@ -617,25 +707,35 @@ pub async fn get_review(
 pub async fn approve_review(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
+    headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
-    require_permission(
+    let request_id = request_id_from_headers(&headers);
+    let correlation_id = correlation_id_from_headers(&headers);
+    require_permission_with_request(
         &state,
         &admin,
         "admin:review.asset.decide",
         ResourceKind::Admin,
         Some(asset_id),
+        request_id.clone(),
     )
     .await?;
     let svc = asset_service(&state)?;
     let out = svc
-        .approve_review(admin.user_id, asset_id, version_id)
+        .approve_review(
+            admin.user_id,
+            asset_id,
+            version_id,
+            request_id,
+            correlation_id,
+        )
         .await
         .map_err(map_asset_error)?;
     if let Some(redis) = &state.redis {
         let _ = redis.del(&review_summary_cache_key(asset_id)).await;
-        let _ = redis.del(&review_queue_cache_key()).await;
     }
+    invalidate_review_queue_caches(&state).await?;
     Ok(Json(out))
 }
 
@@ -643,26 +743,37 @@ pub async fn approve_review(
 pub async fn reject_review(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
+    headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RejectReviewRequest>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
-    require_permission(
+    let request_id = request_id_from_headers(&headers);
+    let correlation_id = correlation_id_from_headers(&headers);
+    require_permission_with_request(
         &state,
         &admin,
         "admin:review.asset.decide",
         ResourceKind::Admin,
         Some(asset_id),
+        request_id.clone(),
     )
     .await?;
     let svc = asset_service(&state)?;
     let out = svc
-        .reject_review(admin.user_id, asset_id, version_id, req)
+        .reject_review(
+            admin.user_id,
+            asset_id,
+            version_id,
+            req,
+            request_id,
+            correlation_id,
+        )
         .await
         .map_err(map_asset_error)?;
     if let Some(redis) = &state.redis {
         let _ = redis.del(&review_summary_cache_key(asset_id)).await;
-        let _ = redis.del(&review_queue_cache_key()).await;
     }
+    invalidate_review_queue_caches(&state).await?;
     Ok(Json(out))
 }
 
@@ -670,26 +781,37 @@ pub async fn reject_review(
 pub async fn request_changes_review(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
+    headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RequestChangesReviewRequest>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
-    require_permission(
+    let request_id = request_id_from_headers(&headers);
+    let correlation_id = correlation_id_from_headers(&headers);
+    require_permission_with_request(
         &state,
         &admin,
         "admin:review.asset.decide",
         ResourceKind::Admin,
         Some(asset_id),
+        request_id.clone(),
     )
     .await?;
     let svc = asset_service(&state)?;
     let out = svc
-        .request_changes_review(admin.user_id, asset_id, version_id, req)
+        .request_changes_review(
+            admin.user_id,
+            asset_id,
+            version_id,
+            req,
+            request_id,
+            correlation_id,
+        )
         .await
         .map_err(map_asset_error)?;
     if let Some(redis) = &state.redis {
         let _ = redis.del(&review_summary_cache_key(asset_id)).await;
-        let _ = redis.del(&review_queue_cache_key()).await;
     }
+    invalidate_review_queue_caches(&state).await?;
     Ok(Json(out))
 }
 
