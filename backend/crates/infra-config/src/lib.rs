@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub mail: MailConfig,
     pub captcha: CaptchaConfig,
     pub authz: AuthzConfig,
+    pub pii: PiiConfig,
     pub lakehouse: LakehouseConfig,
     pub nats: NatsConfig,
     pub outbox_relay: OutboxRelayConfig,
@@ -243,6 +244,37 @@ impl AppConfig {
             .set_default("authz.audit_deny_enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("authz.audit_admin_action_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("pii.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("pii.provider", "presidio")
+            .map_err(ConfigError::Build)?
+            .set_default("pii.mode", "mark_only")
+            .map_err(ConfigError::Build)?
+            .set_default("pii.analyzer_url", "http://localhost:18300")
+            .map_err(ConfigError::Build)?
+            .set_default("pii.anonymizer_url", "http://localhost:18301")
+            .map_err(ConfigError::Build)?
+            .set_default("pii.language", "en")
+            .map_err(ConfigError::Build)?
+            .set_default("pii.min_confidence", 0.5)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "pii.supported_entities",
+                vec![
+                    "EMAIL_ADDRESS",
+                    "PHONE_NUMBER",
+                    "IP_ADDRESS",
+                    "PERSON",
+                    "LOCATION",
+                    "CREDIT_CARD",
+                ],
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "pii.high_risk_entities",
+                vec!["cn_id_card", "bank_card", "passport"],
+            )
             .map_err(ConfigError::Build)?
             .set_default("lakehouse.enabled", true)
             .map_err(ConfigError::Build)?
@@ -485,6 +517,13 @@ impl AppConfig {
         }
         builder = override_if_set(builder, "OPENAPI_AUTO_EXPORT", "http.openapi_auto_export")?;
         builder = override_if_set(builder, "OPENAPI_OUTPUT_DIR", "http.openapi_output_dir")?;
+        builder = override_if_set(builder, "PII_ENABLED", "pii.enabled")?;
+        builder = override_if_set(builder, "PII_PROVIDER", "pii.provider")?;
+        builder = override_if_set(builder, "PII_MODE", "pii.mode")?;
+        builder = override_if_set(builder, "PII_ANALYZER_URL", "pii.analyzer_url")?;
+        builder = override_if_set(builder, "PII_ANONYMIZER_URL", "pii.anonymizer_url")?;
+        builder = override_if_set(builder, "PII_LANGUAGE", "pii.language")?;
+        builder = override_if_set(builder, "PII_MIN_CONFIDENCE", "pii.min_confidence")?;
 
         builder = override_if_set(builder, "DATABASE_URL", "database.url")?;
         builder = override_if_set(
@@ -1017,6 +1056,28 @@ impl AppConfig {
             }
         }
         require_non_empty("http.openapi_output_dir", &self.http.openapi_output_dir)?;
+        require_non_empty("pii.provider", &self.pii.provider)?;
+        require_non_empty("pii.analyzer_url", &self.pii.analyzer_url)?;
+        require_non_empty("pii.anonymizer_url", &self.pii.anonymizer_url)?;
+        require_non_empty("pii.language", &self.pii.language)?;
+        if !(0.0..=1.0).contains(&self.pii.min_confidence) {
+            return Err(ConfigError::Validation {
+                field: "pii.min_confidence",
+                reason: "must be between 0 and 1".to_string(),
+            });
+        }
+        if self.pii.supported_entities.is_empty() {
+            return Err(ConfigError::Validation {
+                field: "pii.supported_entities",
+                reason: "must not be empty".to_string(),
+            });
+        }
+        if self.pii.high_risk_entities.is_empty() {
+            return Err(ConfigError::Validation {
+                field: "pii.high_risk_entities",
+                reason: "must not be empty".to_string(),
+            });
+        }
 
         require_non_empty("database.url", self.database.url.expose_secret())?;
         require_positive_u64(

@@ -1,0 +1,18 @@
+[pii]
+enabled = true
+provider = "presidio"
+mode = "mark_only" # mark_only | mask_preview | block_high_risk
+analyzer_url = "http://localhost:18300"
+anonymizer_url = "http://localhost:18301"
+language = "en"
+min_confidence = 0.5
+supported_entities = [
+  "EMAIL_ADDRESS",
+  "PHONE_NUMBER",
+  "IP_ADDRESS",
+  "PERSON",
+  "LOCATION",
+  "CREDIT_CARD",
+]
+# first-stage local baseline with CN-focused high-risk entities
+high_risk_entities = ["cn_id_card", "bank_card", "passport"]

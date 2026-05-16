@@ -44,12 +44,16 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::{
-    assets_handler::DataAssetFileUploadedHandler, authz_handler::AuthzCacheInvalidationHandler,
+    assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
+    authz_handler::AuthzCacheInvalidationHandler,
 };
 use anyhow::Context;
 use app_assets::ObjectStorage;
 use app_worker::{
+    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, EmailSendRequestedHandler,
+    FileScanRequestedHandler,
     ConsumerRuntimeConfig, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig, WorkerMetrics,
+    QualityProfileRequestedHandler,
     run_consumer_loop_once, run_dlq_watcher_once, run_relay_loop_once,
 };
 use axum::{Json, Router, routing::get};
@@ -62,6 +66,10 @@ use infra_lakehouse::{
 };
 use infra_nats::{ConsumerSpec, JetStreamAdmin, NatsRuntime, StreamSpec};
 use infra_outbox_pg::PgOutboxRepository;
+use infra_pii::{
+    PiiConfig as DetectorPiiConfig, PiiDetector, PiiMode as DetectorPiiMode, PresidioClient,
+    RegexPiiDetector,
+};
 use infra_redis::connect_redis;
 use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
@@ -179,18 +187,40 @@ pub async fn run_embedded(
         )
         .with_experimental(),
     );
+    let pii_cfg = DetectorPiiConfig {
+        enabled: config.pii.enabled,
+        mode: match config.pii.mode {
+            infra_config::PiiMode::MarkOnly => DetectorPiiMode::MarkOnly,
+            infra_config::PiiMode::MaskPreview => DetectorPiiMode::MaskPreview,
+            infra_config::PiiMode::BlockHighRisk => DetectorPiiMode::BlockHighRisk,
+        },
+        provider: config.pii.provider.clone(),
+        analyzer_url: config.pii.analyzer_url.clone(),
+        anonymizer_url: config.pii.anonymizer_url.clone(),
+        language: config.pii.language.clone(),
+        min_confidence: config.pii.min_confidence,
+        supported_entities: config.pii.supported_entities.clone(),
+        high_risk_entities: config.pii.high_risk_entities.clone(),
+    };
+    let pii_detector: Arc<dyn PiiDetector> = if pii_cfg.provider.eq_ignore_ascii_case("presidio") {
+        Arc::new(PresidioClient::new(&pii_cfg))
+    } else {
+        Arc::new(RegexPiiDetector::new(pii_cfg.high_risk_entities.clone()))
+    };
 
-    let mut registry = HandlerRegistry::default();
-    registry
-        .register(Arc::new(DataAssetFileUploadedHandler::new(
-            pool.clone(),
-            env.clone(),
-            storage,
-            iceberg,
-            query_engine,
-            config.lakehouse.staging_bucket.clone(),
-        )))
-        .map_err(anyhow::Error::msg)?;
+    let mut registry = build_handler_registry(
+        pool.clone(),
+        env.clone(),
+        storage,
+        iceberg,
+        query_engine,
+        PiiRuntime {
+            detector: pii_detector,
+            enabled: pii_cfg.enabled,
+            mode: pii_cfg.mode,
+        },
+        config.lakehouse.staging_bucket.clone(),
+    )?;
 
     if let Some(redis) = connect_redis(&config.redis)
         .await
@@ -331,6 +361,45 @@ pub async fn run_embedded(
     }
 }
 
+fn build_handler_registry(
+    pool: sqlx::PgPool,
+    env: String,
+    storage: Arc<dyn ObjectStorage>,
+    iceberg: Arc<dyn IcebergRegistrar>,
+    query_engine: Arc<ClickHouseQueryEngine>,
+    pii_runtime: PiiRuntime,
+    staging_bucket: String,
+) -> anyhow::Result<HandlerRegistry> {
+    let mut registry = HandlerRegistry::default();
+    registry
+        .register(Arc::new(EmailSendRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(AuditAppendRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(ChainAnchorRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(QualityProfileRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(FileScanRequestedHandler))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(DataAssetFileUploadedHandler::new(
+            pool,
+            env,
+            storage,
+            iceberg,
+            query_engine,
+            pii_runtime,
+            staging_bucket,
+        )))
+        .map_err(anyhow::Error::msg)?;
+    Ok(registry)
+}
+
 fn default_event_subjects(env: &str) -> Vec<String> {
     vec![
         format!("hermes.{env}.email.>"),
@@ -467,7 +536,7 @@ async fn metrics_handler(axum::extract::State(state): axum::extract::State<Healt
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkerRole, default_consumers, default_event_subjects};
+    use super::{HandlerRegistry, WorkerRole, default_consumers, default_event_subjects};
 
     #[test]
     fn worker_role_inclusion_matrix_is_correct() {
@@ -502,6 +571,47 @@ mod tests {
             consumers
                 .iter()
                 .all(|c| c.stream == stream && c.filter_subject.starts_with("hermes.itest."))
+        );
+    }
+
+    #[test]
+    fn default_registry_contract_subjects_match() {
+        let mut registry = HandlerRegistry::default();
+        registry
+            .register(std::sync::Arc::new(super::EmailSendRequestedHandler))
+            .expect("register email");
+        registry
+            .register(std::sync::Arc::new(super::AuditAppendRequestedHandler))
+            .expect("register audit");
+        registry
+            .register(std::sync::Arc::new(super::ChainAnchorRequestedHandler))
+            .expect("register chain");
+        registry
+            .register(std::sync::Arc::new(super::QualityProfileRequestedHandler))
+            .expect("register quality");
+        registry
+            .register(std::sync::Arc::new(super::FileScanRequestedHandler))
+            .expect("register file");
+
+        assert_eq!(registry.find_by_subject("hermes.dev.email.send.v1").len(), 1);
+        assert_eq!(registry.find_by_subject("hermes.dev.audit.append.v1").len(), 1);
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.chain.anchor.requested.v1")
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.quality.profile.requested.v1")
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.file.scan.requested.v1")
+                .len(),
+            1
         );
     }
 }

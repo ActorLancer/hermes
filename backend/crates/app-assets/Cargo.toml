@@ -10,6 +10,7 @@ domain-assets = { path = "../domain-assets" }
 domain-events = { path = "../domain-events" }
 domain-kernel = { path = "../domain-kernel" }
 domain-user = { path = "../domain-user" }
+infra-config = { path = "../infra-config" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

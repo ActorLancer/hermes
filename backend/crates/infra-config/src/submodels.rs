@@ -250,3 +250,24 @@ pub struct LakehouseConfig {
     pub staging_bucket: String,
     pub export_bucket: String,
 }
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiMode {
+    MarkOnly,
+    MaskPreview,
+    BlockHighRisk,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PiiConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub mode: PiiMode,
+    pub analyzer_url: String,
+    pub anonymizer_url: String,
+    pub language: String,
+    pub min_confidence: f64,
+    pub supported_entities: Vec<String>,
+    pub high_risk_entities: Vec<String>,
+}

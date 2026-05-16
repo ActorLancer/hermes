@@ -201,6 +201,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         publisher: Arc::new(repos.clone()),
         raw_bucket: config.lakehouse.raw_bucket.clone(),
         staging_bucket: config.lakehouse.staging_bucket.clone(),
+        pii_mode: config.pii.mode.clone(),
     };
 
     let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service)

@@ -10,6 +10,7 @@ use infra_ingestion::{
     YamlReader,
 };
 use infra_lakehouse::{IcebergRegistrar, PartitionStrategy, QueryEngine};
+use infra_pii::{PiiDetector, PiiMode, PiiSignal};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -20,9 +21,19 @@ pub struct DataAssetFileUploadedHandler {
     storage: Arc<dyn ObjectStorage>,
     iceberg_registrar: Arc<dyn IcebergRegistrar>,
     query_engine: Arc<dyn QueryEngine>,
+    pii_detector: Arc<dyn PiiDetector>,
+    pii_enabled: bool,
+    pii_mode: PiiMode,
     ingestion_service: IngestionService,
     parquet_writer: InMemoryParquetWriter,
     staging_bucket: String,
+}
+
+#[derive(Clone)]
+pub struct PiiRuntime {
+    pub detector: Arc<dyn PiiDetector>,
+    pub enabled: bool,
+    pub mode: PiiMode,
 }
 
 impl DataAssetFileUploadedHandler {
@@ -32,6 +43,7 @@ impl DataAssetFileUploadedHandler {
         storage: Arc<dyn ObjectStorage>,
         iceberg_registrar: Arc<dyn IcebergRegistrar>,
         query_engine: Arc<dyn QueryEngine>,
+        pii: PiiRuntime,
         staging_bucket: impl Into<String>,
     ) -> Self {
         Self {
@@ -40,6 +52,9 @@ impl DataAssetFileUploadedHandler {
             storage,
             iceberg_registrar,
             query_engine,
+            pii_detector: pii.detector,
+            pii_enabled: pii.enabled,
+            pii_mode: pii.mode,
             ingestion_service: IngestionService,
             parquet_writer: InMemoryParquetWriter::new(),
             staging_bucket: staging_bucket.into(),
@@ -60,7 +75,7 @@ impl DataAssetFileUploadedHandler {
         }
     }
 
-    fn detect_pii_signal(
+    fn detect_pii_signal_local(
         column_name: &str,
         canonical_name: &str,
         sample_values: &[String],
@@ -183,6 +198,56 @@ impl DataAssetFileUploadedHandler {
             }
         }
         by_column
+    }
+
+    async fn detect_pii_signal(
+        &self,
+        column_name: &str,
+        canonical_name: &str,
+        sample_values: &[String],
+    ) -> serde_json::Value {
+        if !self.pii_enabled {
+            return Self::detect_pii_signal_local(column_name, canonical_name, sample_values);
+        }
+        let out: Result<PiiSignal, _> = self
+            .pii_detector
+            .detect_column(column_name, canonical_name, sample_values)
+            .await;
+        match out {
+            Ok(signal) => serde_json::to_value(signal).unwrap_or_else(|_| {
+                Self::detect_pii_signal_local(column_name, canonical_name, sample_values)
+            }),
+            Err(_) => Self::detect_pii_signal_local(column_name, canonical_name, sample_values),
+        }
+    }
+
+    async fn mask_preview_rows(&self, preview_rows: serde_json::Value) -> serde_json::Value {
+        if self.pii_mode != PiiMode::MaskPreview || !self.pii_enabled {
+            return preview_rows;
+        }
+        Self::mask_preview_rows_with_detector(preview_rows, self.pii_detector.as_ref()).await
+    }
+
+    async fn mask_preview_rows_with_detector(
+        mut root: serde_json::Value,
+        detector: &dyn PiiDetector,
+    ) -> serde_json::Value {
+        if let Some(rows) = root.get_mut("rows").and_then(|v| v.as_array_mut()) {
+            for row in rows {
+                let Some(obj) = row.as_object_mut() else {
+                    continue;
+                };
+                for value in obj.values_mut() {
+                    if let Some(text) = value.as_str()
+                        && !text.trim().is_empty()
+                        && let Ok(masked) = detector.mask_value(text).await
+                    {
+                        *value = serde_json::Value::String(masked);
+                    }
+                }
+            }
+        }
+        root
     }
 
     fn staging_prefix(job_id: Uuid) -> String {
@@ -644,15 +709,72 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 )
                 .await
                 .unwrap_or_default();
+            let preview_rows = self.mask_preview_rows(preview_rows).await;
             let column_samples = Self::collect_column_samples(&preview_rows);
+            let mut pii_per_column: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            let mut high_risk_columns = 0usize;
+            let quality_profile_id = Uuid::now_v7();
+
+            for col in &table.columns {
+                let sample_values = column_samples
+                    .get(&col.canonical_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let pii_signal = self
+                    .detect_pii_signal(&col.original_name, &col.canonical_name, &sample_values)
+                    .await;
+                let is_high_risk = pii_signal
+                    .get("high_risk")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_high_risk {
+                    high_risk_columns += 1;
+                }
+                pii_per_column.insert(col.canonical_name.clone(), pii_signal.clone());
+                sqlx::query(
+                    r#"
+                    INSERT INTO data_quality_column_profiles (
+                        id, profile_id, table_id, column_name, arrow_type,
+                        null_count, null_ratio, distinct_estimate, duplicate_ratio,
+                        min_value, max_value, avg_value, stddev_value,
+                        top_values, pattern_summary, pii_signal, created_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5,
+                        NULL, NULL, NULL, NULL,
+                        NULL, NULL, NULL, NULL,
+                        '[]'::jsonb, '{}'::jsonb, $6::jsonb, NOW()
+                    )
+                    ON CONFLICT (table_id, column_name)
+                    DO UPDATE SET
+                        profile_id = EXCLUDED.profile_id,
+                        arrow_type = EXCLUDED.arrow_type,
+                        pii_signal = EXCLUDED.pii_signal
+                    "#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(quality_profile_id)
+                .bind(table_id)
+                .bind(&col.canonical_name)
+                .bind(&col.arrow_type)
+                .bind(pii_signal)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            }
 
             let profile_json = serde_json::json!({
                 "ingestion_profile": ingestion.profile.profile_json,
                 "query_engine_profile": table_profile,
                 "query_engine_column_profiles": column_profiles,
+                "pii_summary": {
+                    "mode": format!("{:?}", self.pii_mode).to_ascii_lowercase(),
+                    "enabled": self.pii_enabled,
+                    "high_risk_columns": high_risk_columns,
+                    "has_high_risk": high_risk_columns > 0,
+                    "columns": pii_per_column
+                }
             });
 
-            let quality_profile_id = Uuid::now_v7();
             sqlx::query(
                 r#"
                 INSERT INTO data_quality_profiles (
@@ -703,46 +825,6 @@ impl EventHandler for DataAssetFileUploadedHandler {
             .execute(&mut *tx)
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
-
-            for col in &table.columns {
-                let sample_values = column_samples
-                    .get(&col.canonical_name)
-                    .cloned()
-                    .unwrap_or_default();
-                sqlx::query(
-                    r#"
-                    INSERT INTO data_quality_column_profiles (
-                        id, profile_id, table_id, column_name, arrow_type,
-                        null_count, null_ratio, distinct_estimate, duplicate_ratio,
-                        min_value, max_value, avg_value, stddev_value,
-                        top_values, pattern_summary, pii_signal, created_at
-                    ) VALUES (
-                        $1, $2, $3, $4, $5,
-                        NULL, NULL, NULL, NULL,
-                        NULL, NULL, NULL, NULL,
-                        '[]'::jsonb, '{}'::jsonb, $6::jsonb, NOW()
-                    )
-                    ON CONFLICT (table_id, column_name)
-                    DO UPDATE SET
-                        profile_id = EXCLUDED.profile_id,
-                        arrow_type = EXCLUDED.arrow_type,
-                        pii_signal = EXCLUDED.pii_signal
-                    "#,
-                )
-                .bind(Uuid::now_v7())
-                .bind(quality_profile_id)
-                .bind(table_id)
-                .bind(&col.canonical_name)
-                .bind(&col.arrow_type)
-                .bind(Self::detect_pii_signal(
-                    &col.original_name,
-                    &col.canonical_name,
-                    &sample_values,
-                ))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| HandlerError::Transient(e.to_string()))?;
-            }
 
             sqlx::query(
                 "UPDATE data_asset_files SET ingestion_status='profiled', detected_format=$2, completed_at=COALESCE(completed_at, NOW()) WHERE id=$1",
@@ -921,13 +1003,42 @@ impl EventHandler for DataAssetFileUploadedHandler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
     use infra_ingestion::DetectedFormat;
+    use infra_pii::{PiiDetector, PiiError, PiiSignal};
 
     use super::DataAssetFileUploadedHandler;
 
+    struct MaskOnlyDetector;
+
+    #[async_trait]
+    impl PiiDetector for MaskOnlyDetector {
+        async fn detect_column(
+            &self,
+            _column_name: &str,
+            _canonical_name: &str,
+            _sample_values: &[String],
+        ) -> Result<PiiSignal, PiiError> {
+            Ok(PiiSignal {
+                signals: vec![],
+                confidence: "none".to_string(),
+                sample_count: 0,
+                pattern_hits: vec![],
+                high_risk: false,
+                hit_count: 0,
+            })
+        }
+
+        async fn mask_value(&self, value: &str) -> Result<String, PiiError> {
+            Ok(format!("MASKED({value})"))
+        }
+    }
+
     #[test]
     fn detect_pii_uses_name_and_sample_patterns() {
-        let from_name = DataAssetFileUploadedHandler::detect_pii_signal(
+        let from_name = DataAssetFileUploadedHandler::detect_pii_signal_local(
             "customer_email",
             "customer_email",
             &[],
@@ -941,7 +1052,7 @@ mod tests {
                 .any(|v| v.as_str() == Some("email"))
         );
 
-        let from_samples = DataAssetFileUploadedHandler::detect_pii_signal(
+        let from_samples = DataAssetFileUploadedHandler::detect_pii_signal_local(
             "raw_value",
             "raw_value",
             &[
@@ -976,6 +1087,24 @@ mod tests {
         assert!(email.iter().any(|v| v == "b@example.com"));
         let age = samples.get("age").expect("age samples");
         assert_eq!(age.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn mask_preview_rows_with_detector_masks_string_values() {
+        let input = serde_json::json!({
+            "rows": [
+                {"email":"alice@example.com", "age":"18"},
+                {"email":"bob@example.com"}
+            ]
+        });
+        let out = DataAssetFileUploadedHandler::mask_preview_rows_with_detector(
+            input,
+            Arc::new(MaskOnlyDetector).as_ref(),
+        )
+        .await;
+        let rows = out["rows"].as_array().expect("rows array");
+        assert_eq!(rows[0]["email"], "MASKED(alice@example.com)");
+        assert_eq!(rows[1]["email"], "MASKED(bob@example.com)");
     }
 
     #[test]

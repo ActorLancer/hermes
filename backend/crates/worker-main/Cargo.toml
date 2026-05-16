@@ -14,6 +14,7 @@ infra-authz-redis = { path = "../infra-authz-redis" }
 infra-redis = { path = "../infra-redis" }
 infra-storage = { path = "../infra-storage" }
 infra-lakehouse = { path = "../infra-lakehouse" }
+infra-pii = { path = "../infra-pii" }
 domain-assets = { path = "../domain-assets" }
 domain-authz = { path = "../domain-authz" }
 domain-events = { path = "../domain-events" }

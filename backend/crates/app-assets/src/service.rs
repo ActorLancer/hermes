@@ -6,9 +6,9 @@ use crate::{
     AppAssetError, AppAssetResult, AssetEventPublisher, AssetFileSummary, AssetRepository,
     AssetSummary, AssetVersionSummary, CompleteAssetFileInput, CompleteUploadRequest,
     CreateAssetRequest, CreateAssetVersionRequest, CreateUploadUrlRequest, IngestionJobSummary,
-    NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage, PublicAssetSummary,
-    QualityProfileSummary, RejectReviewRequest, ReviewRecordSummary, TableSummary,
-    UpdateAssetRequest, UploadUrlResponse,
+    NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage, PiiMode,
+    PublicAssetSummary, QualityProfileSummary, RejectReviewRequest, ReviewRecordSummary,
+    TableSummary, UpdateAssetRequest, UploadUrlResponse,
 };
 
 #[derive(Clone)]
@@ -18,6 +18,7 @@ pub struct AssetService {
     pub publisher: Arc<dyn AssetEventPublisher>,
     pub raw_bucket: String,
     pub staging_bucket: String,
+    pub pii_mode: PiiMode,
 }
 
 impl AssetService {
@@ -370,6 +371,21 @@ impl AssetService {
                 "quality score is zero; check ingestion for fatal issues".to_string(),
             ));
         }
+        if self.pii_mode == PiiMode::BlockHighRisk
+            && let Some(q) = &quality
+        {
+            let has_high_risk = q
+                .profile_json
+                .get("pii_summary")
+                .and_then(|v| v.get("has_high_risk"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if has_high_risk {
+                return Err(AppAssetError::Unprocessable(
+                    "high-risk PII detected; submission blocked by policy".to_string(),
+                ));
+            }
+        }
 
         let review = self
             .repo
@@ -503,6 +519,7 @@ mod tests {
     #[derive(Default)]
     struct RepoMock {
         quality_profile_call: Mutex<Option<(Uuid, Uuid, Uuid)>>,
+        quality_profile_response: Mutex<Option<Option<QualityProfileSummary>>>,
         create_asset_called: Mutex<Option<(Uuid, CreateAssetRequest)>>,
         get_asset_by_owner_response: Mutex<Option<Option<AssetSummary>>>,
         get_asset_by_slug_response: Mutex<Option<Option<PublicAssetSummary>>>,
@@ -802,6 +819,9 @@ mod tests {
         ) -> AppAssetResult<Option<QualityProfileSummary>> {
             *self.quality_profile_call.lock().expect("lock") =
                 Some((owner_user_id, asset_id, version_id));
+            if let Some(response) = self.quality_profile_response.lock().expect("lock").take() {
+                return Ok(response);
+            }
             Ok(Some(QualityProfileSummary {
                 id: Uuid::now_v7(),
                 table_id: Uuid::now_v7(),
@@ -1130,6 +1150,7 @@ mod tests {
             publisher: Arc::new(PublisherMock),
             raw_bucket: "hermes-raw".to_string(),
             staging_bucket: "hermes-staging".to_string(),
+            pii_mode: PiiMode::MarkOnly,
         }
     }
 
@@ -1141,6 +1162,7 @@ mod tests {
             publisher: publisher.clone(),
             raw_bucket: "hermes-raw".to_string(),
             staging_bucket: "hermes-staging".to_string(),
+            pii_mode: PiiMode::MarkOnly,
         };
         (svc, publisher)
     }
@@ -1248,6 +1270,41 @@ mod tests {
             .expect("lock")
             .expect("called");
         assert_eq!(quality_call, (owner, asset, version));
+    }
+
+    #[tokio::test]
+    async fn submit_review_blocks_when_pii_high_risk_in_block_mode() {
+        let repo = Arc::new(RepoMock::default());
+        repo.quality_profile_response
+            .lock()
+            .expect("lock")
+            .replace(Some(QualityProfileSummary {
+                id: Uuid::now_v7(),
+                table_id: Uuid::now_v7(),
+                row_count: Some(100),
+                column_count: Some(3),
+                file_count: Some(1),
+                parquet_size_bytes: Some(100),
+                raw_size_bytes: Some(200),
+                completeness_score: Some(1.0),
+                uniqueness_score: Some(1.0),
+                validity_score: Some(1.0),
+                consistency_score: Some(1.0),
+                overall_score: Some(0.9),
+                profile_json: serde_json::json!({
+                    "pii_summary": {
+                        "has_high_risk": true
+                    }
+                }),
+                generated_at: now(),
+            }));
+        let mut service = svc(repo);
+        service.pii_mode = PiiMode::BlockHighRisk;
+        let err = service
+            .submit_review(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7())
+            .await
+            .expect_err("high risk pii should be blocked");
+        assert!(matches!(err, AppAssetError::Unprocessable(_)));
     }
 
     #[tokio::test]
