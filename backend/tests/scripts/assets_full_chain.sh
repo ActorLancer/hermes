@@ -34,7 +34,13 @@ assert_status() {
 
 NOW="$(date +%s)"
 USERNAME="asset_user_${NOW}"
-EMAIL="${USERNAME}@example.com"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/tbox.sh"
+TBOX_INBOX_INDEX="${TBOX_INBOX_INDEX:-1}"
+tbox_use_inbox "$TBOX_INBOX_INDEX"
+tbox_clean_inbox "$TEST_INBOX_ID"
+EMAIL="$TEST_EMAIL"
 PASSWORD='AssetTest123!Aa'
 
 echo "=== Asset Full-Chain Test ==="
@@ -46,24 +52,26 @@ request GET /health/live | jq . >/dev/null && pass "health/live" || fail "health
 # ── 1) Register + Login ──────────────────────────────────────────────
 info "registering user $USERNAME..."
 
-raw="$(request GET /api/v1/auth/captcha)"
-captcha_id="$(body_of "$raw" | jq -r '.captcha_id')"
+IFS='|' read -r captcha_id captcha_answer < <(get_api_captcha_pair "$API_BASE" "assets_register")
 
 raw="$(request POST /api/v1/auth/register/email-code \
-  "$(jq -n --arg u "$USERNAME" --arg e "$EMAIL" --arg c "$captcha_id" '{username:$u,email:$e,captcha_id:$c,captcha_answer:"abcd"}')")"
+  "$(jq -n --arg u "$USERNAME" --arg e "$EMAIL" --arg c "$captcha_id" --arg a "$captcha_answer" '{username:$u,email:$e,captcha_id:$c,captcha_answer:$a}')")"
 assert_status "$(status_of "$raw")" 200 "send register email code"
 
+register_code="$(tbox_extract_code "$TEST_INBOX_ID" 80)"
 raw="$(request POST /api/v1/auth/register \
-  "$(jq -n --arg u "$USERNAME" --arg e "$EMAIL" --arg p "$PASSWORD" '{username:$u,email:$e,display_name:$u,password:$p,role:"buyer",email_code:"123456"}')")"
+  "$(jq -n --arg u "$USERNAME" --arg e "$EMAIL" --arg p "$PASSWORD" --arg ec "$register_code" '{username:$u,email:$e,display_name:$u,password:$p,role:"buyer",email_code:$ec}')")"
 assert_status "$(status_of "$raw")" 200 "register user"
 
+IFS='|' read -r login_captcha_id login_captcha_answer < <(get_api_captcha_pair "$API_BASE" "assets_login")
 raw="$(request POST /api/v1/auth/login/start \
-  "$(jq -n --arg a "$USERNAME" --arg p "$PASSWORD" --arg c "$captcha_id" '{account:$a,password:$p,captcha_id:$c,captcha_answer:"abcd"}')")"
+  "$(jq -n --arg a "$USERNAME" --arg p "$PASSWORD" --arg c "$login_captcha_id" --arg ca "$login_captcha_answer" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
 assert_status "$(status_of "$raw")" 200 "login start"
 challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
 
+login_code="$(tbox_extract_code "$TEST_INBOX_ID" 80)"
 raw="$(request POST /api/v1/auth/login/verify \
-  "$(jq -n --arg c "$challenge_id" '{challenge_id:$c,email_code:"123456"}')")"
+  "$(jq -n --arg c "$challenge_id" --arg ec "$login_code" '{challenge_id:$c,email_code:$ec}')")"
 assert_status "$(status_of "$raw")" 200 "login verify"
 TOKEN="$(body_of "$raw" | jq -r '.access_token')"
 info "token obtained"

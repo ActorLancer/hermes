@@ -55,22 +55,30 @@ assert_status "$(status_of "$raw")" 401 "admin authz with garbage token"
 # ── Malformed requests ───────────────────────────────────────────────
 NOW="$(date +%s)"
 USERNAME="neg_${NOW}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/tbox.sh"
+TBOX_INBOX_INDEX="${TBOX_INBOX_INDEX:-2}"
+tbox_use_inbox "$TBOX_INBOX_INDEX"
+tbox_clean_inbox "$TEST_INBOX_ID"
 
 # Register to get a valid token for further tests
-raw="$(request GET /api/v1/auth/captcha)"
-captcha_id="$(echo "$raw" | sed '$d' | jq -r '.captcha_id')"
+IFS='|' read -r captcha_id captcha_answer < <(get_api_captcha_pair "$API_BASE" "assets_neg_register")
 raw="$(request POST /api/v1/auth/register/email-code \
-  "$(jq -n --arg u "$USERNAME" --arg e "${USERNAME}@example.com" --arg c "$captcha_id" '{username:$u,email:$e,captcha_id:$c,captcha_answer:"abcd"}')")"
+  "$(jq -n --arg u "$USERNAME" --arg e "$TEST_EMAIL" --arg c "$captcha_id" --arg ca "$captcha_answer" '{username:$u,email:$e,captcha_id:$c,captcha_answer:$ca}')")"
 assert_status "$(status_of "$raw")" 200 "register email code"
+register_code="$(tbox_extract_code "$TEST_INBOX_ID" 80)"
 raw="$(request POST /api/v1/auth/register \
-  "$(jq -n --arg u "$USERNAME" --arg e "${USERNAME}@example.com" --arg p 'NegTest123!Aa' '{username:$u,email:$e,display_name:$u,password:$p,role:"buyer",email_code:"123456"}')")"
+  "$(jq -n --arg u "$USERNAME" --arg e "$TEST_EMAIL" --arg p 'NegTest123!Aa' --arg ec "" '{username:,email:,display_name:,password:,role:"buyer",email_code:}')")"
 assert_status "$(status_of "$raw")" 200 "register user"
+IFS='|' read -r login_captcha_id login_captcha_answer < <(get_api_captcha_pair "$API_BASE" "assets_neg_login")
 raw="$(request POST /api/v1/auth/login/start \
-  "$(jq -n --arg a "$USERNAME" --arg p 'NegTest123!Aa' --arg c "$captcha_id" '{account:$a,password:$p,captcha_id:$c,captcha_answer:"abcd"}')")"
+  "$(jq -n --arg a "$USERNAME" --arg p 'NegTest123!Aa' --arg c "$login_captcha_id" --arg ca2 "$login_captcha_answer" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca2}')")"
 assert_status "$(status_of "$raw")" 200 "login start"
-challenge_id="$(echo "$raw" | sed '$d' | jq -r '.challenge_id')"
-raw="$(request POST /api/v1/auth/login/verify \
-  "$(jq -n --arg c "$challenge_id" '{challenge_id:$c,email_code:"123456"}')")"
+challenge_id="1000 956 962 992 994 998 1000echo "" | sed '' | jq -r '.challenge_id')"
+login_code="1000 956 962 992 994 998 1000tbox_extract_code "" 80)"
+raw="1000 956 962 992 994 998 1000request POST /api/v1/auth/login/verify \
+  "1000 956 962 992 994 998 1000jq -n --arg c "" --arg ec "" '{challenge_id:,email_code:}')")"
 TOKEN="$(echo "$raw" | sed '$d' | jq -r '.access_token')"
 
 # ── Create asset with missing title ──────────────────────────────────

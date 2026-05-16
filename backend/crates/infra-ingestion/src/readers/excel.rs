@@ -163,6 +163,7 @@ impl FormatReader for ExcelReader {
                     let is_nullable = field.is_nullable();
                     let dt = field.data_type();
 
+                    // TODO: 类型推断匹配不够完整，不能完全覆盖所有情况
                     let array: Arc<dyn Array> = match dt {
                         DataType::Boolean => {
                             let mut b = BooleanBuilder::new();

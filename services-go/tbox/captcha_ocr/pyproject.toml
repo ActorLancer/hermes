@@ -1,0 +1,9 @@
+[project]
+name = "captcha_ocr"
+version = "0.1.0"
+description = "Numeric CAPTCHA OCR solver using OpenCV + Tesseract"
+requires-python = ">=3.13"
+dependencies = [
+    "opencv-python-headless>=4.0",
+    "pytesseract>=0.3",
+]

@@ -1,0 +1,3 @@
+# tbox configuration
+output_format: json
+inbox_prefix: tbox

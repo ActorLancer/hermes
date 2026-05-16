@@ -1,10 +1,10 @@
 # 图形验证码配置
 [captcha]
 enabled = true
-length = 5  # 验证码字符长度
+length = 1  # 验证码字符长度
 width = 150 # 验证码图片宽度
 height = 50  # 验证码图片高度
 ttl_seconds = 300  # 验证码有效期（秒）
 max_attempts = 5  # 单次验证码最大尝试次数（建议 >=2，避免首错即触发 429）
-complexity = 3  # 验证码复杂度
+complexity = 1  # 验证码复杂度
 image_format = "base64"  # 验证码图片格式

@@ -11,7 +11,7 @@ set -euo pipefail
 #   ./run_all_tests.sh authz
 #   ./run_all_tests.sh async
 #
-# All tests use real interactive CAPTCHA and email verification.
+# All tests are non-interactive and use tbox automation.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
@@ -61,6 +61,8 @@ TEST_CATEGORIES[config]="
 # ── main ──────────────────────────────────────────────────────────────
 
 run_script() {
+  export TBOX_INBOX_INDEX="${TBOX_INBOX_INDEX:-0}"
+
   local script="$1" label="$2" desc="$3"
   echo ""
   bold "=== [$label] $desc ==="
@@ -121,10 +123,6 @@ fi
 green "[OK]   API server reachable"
 
 # Prompt for credentials if needed
-if [[ -z "$TEST_EMAIL" ]]; then
-  read -r -p "输入可收信测试邮箱: " TEST_EMAIL
-  export TEST_EMAIL
-fi
 
 CATEGORY="${1:-all}"
 

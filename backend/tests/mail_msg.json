@@ -1,0 +1,29 @@
+[
+  {
+    "is_success": true,
+    "error_msg": "",
+    "data": {
+      "id": "22caaf78-af33-42d8-a691-298465a112ef",
+      "email_address": "f2d487e9-4ea5-4dbe-9055-1c30857ee852@temprelay.net",
+      "created_at": "2026-05-16T09:27:13Z"
+    }
+  },
+  {
+    "is_success": true,
+    "error_msg": "",
+    "data": {
+      "id": "5fd335aa-1e95-4100-803f-7d8a1b093d54",
+      "email_address": "59024407-dd79-419d-9a5e-a964fb78e6d7@slurpinbox.com",
+      "created_at": "2026-05-16T09:30:03Z"
+    }
+  },
+  {
+    "is_success": true,
+    "error_msg": "",
+    "data": {
+      "id": "c4fd0694-692b-4219-ad65-7dde506e8007",
+      "email_address": "797e48b3-4d06-4ff0-bf1b-b42efd43ed8b@slurpinbox.com",
+      "created_at": "2026-05-16T09:30:15Z"
+    }
+  }
+]
