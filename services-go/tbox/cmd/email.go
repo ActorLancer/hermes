@@ -8,6 +8,8 @@ import (
 )
 
 var customPattern string
+var subjectContains string
+var sinceUnix int64
 
 var emailCmd = &cobra.Command{
 	Use:   "email",
@@ -47,6 +49,43 @@ var emailExtractCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		inboxID := args[0]
+
+		if subjectContains != "" || sinceUnix > 0 {
+			code, email, err := mailClient.ExtractCodeFromInboxFiltered(inboxID, subjectContains, sinceUnix)
+			if err != nil {
+				res := result.Error(err.Error())
+				return res.Format(outputFmt)
+			}
+			if email == nil {
+				res := result.Error("no email matched filter")
+				return res.Format(outputFmt)
+			}
+			if code == nil {
+				c, extractErr := extractor.ExtractWithPattern(email.Body, email.Subject, customPattern)
+				if extractErr != nil {
+					res := result.Errorf("extract with filter fallback: %v", extractErr)
+					return res.Format(outputFmt)
+				}
+				if c == nil {
+					res := result.Error("no verification code found in filtered email")
+					return res.Format(outputFmt)
+				}
+				code = &c.Code
+			}
+			out := result.ExtractOutput{
+				Code: *code,
+				Email: result.EmailOutput{
+					ID:        email.ID,
+					Subject:   email.Subject,
+					Body:      email.Body,
+					From:      email.From,
+					To:        email.To,
+					CreatedAt: email.CreatedAt,
+				},
+			}
+			res := result.Success(out)
+			return res.Format(outputFmt)
+		}
 
 		// If a custom pattern is provided, use our regex extractor.
 		if customPattern != "" {
@@ -118,6 +157,8 @@ var emailExtractCmd = &cobra.Command{
 
 func init() {
 	emailExtractCmd.Flags().StringVarP(&customPattern, "pattern", "p", "", "Custom regex pattern for verification code extraction")
+	emailExtractCmd.Flags().StringVar(&subjectContains, "subject-contains", "", "Filter emails by subject keyword (case-insensitive)")
+	emailExtractCmd.Flags().Int64Var(&sinceUnix, "since-unix", 0, "Only consider emails created at or after this Unix timestamp")
 	emailCmd.AddCommand(emailLatestCmd)
 	emailCmd.AddCommand(emailExtractCmd)
 }

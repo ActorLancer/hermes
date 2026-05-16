@@ -26,10 +26,11 @@ echo "== 0) 健康检查 =="
 
 echo "== 1) 发送注册邮箱验证码 =="
 IFS='|' read -r CAPTCHA_ID CAPTCHA_ANSWER < <(get_api_captcha_pair "$API" "register")
+REG_SINCE="$(date +%s)"
 "${CURL[@]}" -X POST "$API/api/v1/auth/register/email-code" -H 'Content-Type: application/json' \
   -d "{\"username\":\"$USERNAME\",\"email\":\"$EMAIL\",\"captcha_id\":\"$CAPTCHA_ID\",\"captcha_answer\":\"$CAPTCHA_ANSWER\"}" | jq .
 
-EMAIL_CODE_REG="$(tbox_extract_code "$TEST_INBOX_ID" 80)" || { tbox_latest_email "$TEST_INBOX_ID"; exit 1; }
+EMAIL_CODE_REG="$(tbox_extract_code "$TEST_INBOX_ID" 80 "" "注册" "$REG_SINCE")" || { tbox_latest_email "$TEST_INBOX_ID"; exit 1; }
 
 echo "== 2) 注册 =="
 "${CURL[@]}" -X POST "$API/api/v1/auth/register" -H 'Content-Type: application/json' \
@@ -38,12 +39,13 @@ echo "== 2) 注册 =="
 echo "== 3) 登录 start =="
 tbox_clean_inbox "$TEST_INBOX_ID"
 IFS='|' read -r CAPTCHA_ID2 CAPTCHA_ANSWER2 < <(get_api_captcha_pair "$API" "login")
+LOGIN_SINCE="$(date +%s)"
 LOGIN_START_JSON="$("${CURL[@]}" -X POST "$API/api/v1/auth/login/start" -H 'Content-Type: application/json' \
   -d "{\"account\":\"$USERNAME\",\"password\":\"$PASSWORD_OLD\",\"captcha_id\":\"$CAPTCHA_ID2\",\"captcha_answer\":\"$CAPTCHA_ANSWER2\"}")"
 echo "$LOGIN_START_JSON" | jq .
 CHALLENGE_ID="$(echo "$LOGIN_START_JSON" | jq -r '.challenge_id')"
 
-EMAIL_CODE_LOGIN="$(tbox_extract_code "$TEST_INBOX_ID" 80)" || { tbox_latest_email "$TEST_INBOX_ID"; exit 1; }
+EMAIL_CODE_LOGIN="$(tbox_extract_code "$TEST_INBOX_ID" 80 "" "登录" "$LOGIN_SINCE")" || { tbox_latest_email "$TEST_INBOX_ID"; exit 1; }
 
 echo "== 4) 登录 verify =="
 LOGIN_VERIFY_JSON="$("${CURL[@]}" -X POST "$API/api/v1/auth/login/verify" -H 'Content-Type: application/json' \
@@ -63,8 +65,9 @@ REFRESH_TOKEN_2="$(echo "$REFRESH_JSON" | jq -r '.refresh_token')"
 
 echo "== 7) 发送改密邮箱验证码 =="
 tbox_clean_inbox "$TEST_INBOX_ID"
+CHANGE_SINCE="$(date +%s)"
 "${CURL[@]}" -X POST "$API/api/v1/auth/password/change/email-code" -H "Authorization: Bearer $ACCESS_TOKEN_2" -H 'Content-Type: application/json' -d '{}' | jq .
-EMAIL_CODE_CHANGE="$(tbox_extract_code "$TEST_INBOX_ID" 80)" || { tbox_latest_email "$TEST_INBOX_ID"; exit 1; }
+EMAIL_CODE_CHANGE="$(tbox_extract_code "$TEST_INBOX_ID" 80 "" "验证码" "$CHANGE_SINCE")" || { tbox_latest_email "$TEST_INBOX_ID"; exit 1; }
 
 echo "== 8) 改密 =="
 "${CURL[@]}" -X POST "$API/api/v1/auth/password/change" -H "Authorization: Bearer $ACCESS_TOKEN_2" -H 'Content-Type: application/json' \

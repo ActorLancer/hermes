@@ -70,27 +70,23 @@ async fn run_migrate(args: DbMigrateArgs) -> anyhow::Result<()> {
                 eprintln!("database health check passed, running migration command");
             }
 
-            let mut should_seed_bootstrap_admin = false;
+            let should_seed_bootstrap_admin = should_seed_bootstrap_admin_after_migrate(&command);
             match command {
                 Some(MigrateSubcommands::Fresh) => Migrator::fresh(&db_state.orm)
                     .await
-                    .context("failed to run migration fresh")
-                    .map(|_| should_seed_bootstrap_admin = true)?,
+                    .context("failed to run migration fresh")?,
                 Some(MigrateSubcommands::Refresh) => Migrator::refresh(&db_state.orm)
                     .await
-                    .context("failed to run migration refresh")
-                    .map(|_| should_seed_bootstrap_admin = true)?,
+                    .context("failed to run migration refresh")?,
                 Some(MigrateSubcommands::Reset) => Migrator::reset(&db_state.orm)
                     .await
-                    .context("failed to run migration reset")
-                    .map(|_| should_seed_bootstrap_admin = true)?,
+                    .context("failed to run migration reset")?,
                 Some(MigrateSubcommands::Status) => Migrator::status(&db_state.orm)
                     .await
                     .context("failed to run migration status")?,
                 Some(MigrateSubcommands::Up { num }) => Migrator::up(&db_state.orm, num)
                     .await
-                    .context("failed to run migration up")
-                    .map(|_| should_seed_bootstrap_admin = true)?,
+                    .context("failed to run migration up")?,
                 Some(MigrateSubcommands::Down { num }) => Migrator::down(&db_state.orm, Some(num))
                     .await
                     .context("failed to run migration down")?,
@@ -99,8 +95,7 @@ async fn run_migrate(args: DbMigrateArgs) -> anyhow::Result<()> {
                 }
                 None => Migrator::up(&db_state.orm, None)
                     .await
-                    .context("failed to run migration up")
-                    .map(|_| should_seed_bootstrap_admin = true)?,
+                    .context("failed to run migration up")?,
             }
 
             if should_seed_bootstrap_admin {
@@ -122,9 +117,57 @@ async fn run_migrate(args: DbMigrateArgs) -> anyhow::Result<()> {
                 )
                 .await
                 .context("failed to seed bootstrap admin after migration")?;
+            } else if args.verbose && matches!(command, Some(MigrateSubcommands::Reset)) {
+                eprintln!(
+                    "reset only rolls back migrations and does not reapply tables; use `db migrate refresh` when you need rollback + reapply + bootstrap seed"
+                );
             }
 
             Ok(())
         }
+    }
+}
+
+fn should_seed_bootstrap_admin_after_migrate(command: &Option<MigrateSubcommands>) -> bool {
+    matches!(
+        command,
+        Some(MigrateSubcommands::Fresh)
+            | Some(MigrateSubcommands::Refresh)
+            | Some(MigrateSubcommands::Up { .. })
+            | None
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm_cli::MigrateSubcommands;
+
+    use super::should_seed_bootstrap_admin_after_migrate;
+
+    #[test]
+    fn should_seed_for_fresh_refresh_up_and_none() {
+        assert!(should_seed_bootstrap_admin_after_migrate(&Some(
+            MigrateSubcommands::Fresh
+        )));
+        assert!(should_seed_bootstrap_admin_after_migrate(&Some(
+            MigrateSubcommands::Refresh
+        )));
+        assert!(should_seed_bootstrap_admin_after_migrate(&Some(
+            MigrateSubcommands::Up { num: None }
+        )));
+        assert!(should_seed_bootstrap_admin_after_migrate(&None));
+    }
+
+    #[test]
+    fn should_not_seed_for_reset_down_status() {
+        assert!(!should_seed_bootstrap_admin_after_migrate(&Some(
+            MigrateSubcommands::Reset
+        )));
+        assert!(!should_seed_bootstrap_admin_after_migrate(&Some(
+            MigrateSubcommands::Down { num: 1 }
+        )));
+        assert!(!should_seed_bootstrap_admin_after_migrate(&Some(
+            MigrateSubcommands::Status
+        )));
     }
 }

@@ -50,11 +50,10 @@ use crate::{
 use anyhow::Context;
 use app_assets::ObjectStorage;
 use app_worker::{
-    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, EmailSendRequestedHandler,
-    FileScanRequestedHandler,
-    ConsumerRuntimeConfig, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig, WorkerMetrics,
-    QualityProfileRequestedHandler,
-    run_consumer_loop_once, run_dlq_watcher_once, run_relay_loop_once,
+    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
+    EmailSendRequestedHandler, FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT,
+    OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once,
+    run_dlq_watcher_once, run_relay_loop_once,
 };
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
@@ -593,8 +592,14 @@ mod tests {
             .register(std::sync::Arc::new(super::FileScanRequestedHandler))
             .expect("register file");
 
-        assert_eq!(registry.find_by_subject("hermes.dev.email.send.v1").len(), 1);
-        assert_eq!(registry.find_by_subject("hermes.dev.audit.append.v1").len(), 1);
+        assert_eq!(
+            registry.find_by_subject("hermes.dev.email.send.v1").len(),
+            1
+        );
+        assert_eq!(
+            registry.find_by_subject("hermes.dev.audit.append.v1").len(),
+            1
+        );
         assert_eq!(
             registry
                 .find_by_subject("hermes.dev.chain.anchor.requested.v1")

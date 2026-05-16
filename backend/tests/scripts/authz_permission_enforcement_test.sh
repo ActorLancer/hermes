@@ -36,20 +36,24 @@ IFS='|' read -r acap aans < <(get_api_captcha_pair "$API_BASE" "admin_perm")
 tbox_clean_inbox "$ADMIN_TEST_INBOX_ID"
 raw="$(request_json POST /api/v1/auth/login/start "{\"account\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\",\"captcha_id\":\"$acap\",\"captcha_answer\":\"$aans\"}")"; assert_status "$(status_of "$raw")" 200 "admin login start"
 ach="$(body_of "$raw" | jq -r '.challenge_id')"
-acode="$(tbox_extract_code "$ADMIN_TEST_INBOX_ID" 80)"
+admin_since="$(date +%s)"
+acode="$(tbox_extract_code "$ADMIN_TEST_INBOX_ID" 80 "" "登录" "$admin_since")"
 raw="$(request_json POST /api/v1/auth/login/verify "{\"challenge_id\":\"$ach\",\"email_code\":\"$acode\"}")"; assert_status "$(status_of "$raw")" 200 "admin login verify"
 ADMIN_TOKEN="$(body_of "$raw" | jq -r '.access_token')"
 
 # buyer register/login
 IFS='|' read -r bcap bans < <(get_api_captcha_pair "$API_BASE" "buyer_perm_reg")
 raw="$(request_json POST /api/v1/auth/register/email-code "{\"username\":\"$BUYER_USER\",\"email\":\"$BUYER_EMAIL\",\"captcha_id\":\"$bcap\",\"captcha_answer\":\"$bans\"}")"; assert_status "$(status_of "$raw")" 200 "buyer email code"
-bcode="$(tbox_extract_code "$BUYER_INBOX_ID" 80)"
+breg_since="$(date +%s)"
+bcode="$(tbox_extract_code "$BUYER_INBOX_ID" 80 "" "注册" "$breg_since")"
 raw="$(request_json POST /api/v1/auth/register "{\"username\":\"$BUYER_USER\",\"email\":\"$BUYER_EMAIL\",\"display_name\":\"Buyer\",\"password\":\"$BUYER_PW\",\"role\":\"buyer\",\"email_code\":\"$bcode\"}")"; assert_status "$(status_of "$raw")" 200 "buyer register"
 BUYER_ID="$(body_of "$raw" | jq -r '.user.id // .id')"
 IFS='|' read -r lcap lans < <(get_api_captcha_pair "$API_BASE" "buyer_perm_login")
+tbox_clean_inbox "$BUYER_INBOX_ID"
+blogin_since="$(date +%s)"
 raw="$(request_json POST /api/v1/auth/login/start "{\"account\":\"$BUYER_USER\",\"password\":\"$BUYER_PW\",\"captcha_id\":\"$lcap\",\"captcha_answer\":\"$lans\"}")"; assert_status "$(status_of "$raw")" 200 "buyer login start"
 lch="$(body_of "$raw" | jq -r '.challenge_id')"
-lcode="$(tbox_extract_code "$BUYER_INBOX_ID" 80)"
+lcode="$(tbox_extract_code "$BUYER_INBOX_ID" 80 "" "登录" "$blogin_since")"
 raw="$(request_json POST /api/v1/auth/login/verify "{\"challenge_id\":\"$lch\",\"email_code\":\"$lcode\"}")"; assert_status "$(status_of "$raw")" 200 "buyer login verify"
 BUYER_TOKEN="$(body_of "$raw" | jq -r '.access_token')"
 

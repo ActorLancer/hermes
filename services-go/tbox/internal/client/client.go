@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/antihax/optional"
@@ -186,4 +187,60 @@ func (c *Client) ExtractCodeFromLatestEmail(inboxID string) (*string, *EmailInfo
 		return codes.Code, info, nil
 	}
 	return nil, info, nil
+}
+
+// ExtractCodeFromInboxFiltered scans recent emails in DESC order and returns the first code
+// that matches optional subject keyword and created-at lower bound (unix seconds).
+func (c *Client) ExtractCodeFromInboxFiltered(
+	inboxID string,
+	subjectContains string,
+	sinceUnix int64,
+) (*string, *EmailInfo, error) {
+	page, _, err := c.api.InboxControllerApi.GetInboxEmailsPaginated(c.ctx(), inboxID, &mailslurp.GetInboxEmailsPaginatedOpts{
+		Size: optional.NewInt32(20),
+		Sort: optional.NewString("DESC"),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("list inbox emails: %w", err)
+	}
+	if len(page.Content) == 0 {
+		return nil, nil, fmt.Errorf("no emails found in inbox %s", inboxID)
+	}
+
+	needle := strings.TrimSpace(strings.ToLower(subjectContains))
+	for _, preview := range page.Content {
+		if sinceUnix > 0 && preview.CreatedAt.Unix() < sinceUnix {
+			continue
+		}
+
+		full, _, err := c.api.EmailControllerApi.GetEmail(c.ctx(), preview.Id)
+		if err != nil {
+			continue
+		}
+		subject := strings.TrimSpace(strPtr(full.Subject))
+		if needle != "" && !strings.Contains(strings.ToLower(subject), needle) {
+			continue
+		}
+
+		to := ""
+		if len(full.To) > 0 {
+			to = full.To[0]
+		}
+		info := &EmailInfo{
+			ID:        full.Id,
+			Subject:   subject,
+			Body:      strPtr(full.Body),
+			From:      strPtr(full.From),
+			To:        to,
+			CreatedAt: timeStr(full.CreatedAt),
+		}
+
+		codes, _, err := c.api.EmailControllerApi.GetEmailCodes(c.ctx(), preview.Id, nil)
+		if err == nil && codes.Found && codes.Code != nil {
+			return codes.Code, info, nil
+		}
+		return nil, info, nil
+	}
+
+	return nil, nil, fmt.Errorf("no emails matched filter in inbox %s", inboxID)
 }

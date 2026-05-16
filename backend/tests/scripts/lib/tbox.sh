@@ -28,7 +28,8 @@ ensure_tbox_bin() {
 _tbox() {
   ensure_tbox_bin
   load_tbox_env
-  "$TB_TBOX_BIN" "$@"
+  # Run from tbox project dir so captcha_ocr relative discovery is stable.
+  (cd "$TB_TBOX_DIR" && "$TB_TBOX_BIN" "$@")
 }
 
 tbox_pick_inbox() {
@@ -53,18 +54,51 @@ tbox_extract_code() {
   local inbox_id="$1"
   local timeout="${2:-60}"
   local pattern="${3:-}"
+  local subject_contains="${4:-}"
+  local since_unix="${5:-0}"
   local waited=0
   while (( waited < timeout )); do
     local out code
-    if [[ -n "$pattern" ]]; then
-      out="$(_tbox email extract "$inbox_id" --pattern "$pattern" 2>/dev/null || true)"
-    else
-      out="$(_tbox email extract "$inbox_id" 2>/dev/null || true)"
-    fi
+    local args=(email extract "$inbox_id")
+    [[ -n "$pattern" ]] && args+=(--pattern "$pattern")
+    [[ -n "$subject_contains" ]] && args+=(--subject-contains "$subject_contains")
+    [[ "$since_unix" != "0" ]] && args+=(--since-unix "$since_unix")
+    out="$(_tbox "${args[@]}" 2>/dev/null || true)"
     code="$(echo "$out" | jq -r '.data.code // empty' 2>/dev/null || true)"
     if [[ -n "$code" && "$code" != "null" ]]; then
       echo "$code"
       return 0
+    fi
+    # Fallback to Mailpit when local SMTP provider is enabled.
+    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-1}" == "1" && -n "${TEST_EMAIL:-}" ]]; then
+      local mid body_txt mcode q created_iso created_unix
+      q="to:${TEST_EMAIL}"
+      if [[ -n "$subject_contains" ]]; then
+        q="${q} ${subject_contains}"
+      fi
+      mid="$(
+        curl --noproxy '*' -sS --get --data-urlencode "query=${q}" "http://localhost:8025/api/v1/search" \
+        | jq -r '.messages[0].ID // empty' 2>/dev/null || true
+      )"
+      if [[ -n "$mid" ]]; then
+        if [[ "$since_unix" != "0" ]]; then
+          created_iso="$(curl --noproxy '*' -sS "http://localhost:8025/api/v1/message/${mid}" | jq -r '.Created // empty' 2>/dev/null || true)"
+          if [[ -n "$created_iso" ]]; then
+            created_unix="$(date -d "$created_iso" +%s 2>/dev/null || true)"
+            if [[ -n "$created_unix" && "$created_unix" -lt "$since_unix" ]]; then
+              sleep 2
+              waited=$((waited + 2))
+              continue
+            fi
+          fi
+        fi
+        body_txt="$(curl --noproxy '*' -sS "http://localhost:8025/api/v1/message/${mid}" | jq -r '.Text // .HTML // empty' 2>/dev/null || true)"
+        mcode="$(printf '%s' "$body_txt" | perl -0ne 'if (/(\d{6})/) { print "$1\n"; exit 0 }')"
+        if [[ -n "$mcode" ]]; then
+          echo "$mcode"
+          return 0
+        fi
+      fi
     fi
     sleep 2
     waited=$((waited + 2))

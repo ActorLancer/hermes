@@ -58,18 +58,21 @@ raw="$(request POST /api/v1/auth/register/email-code \
   "$(jq -n --arg u "$USERNAME" --arg e "$EMAIL" --arg c "$captcha_id" --arg a "$captcha_answer" '{username:$u,email:$e,captcha_id:$c,captcha_answer:$a}')")"
 assert_status "$(status_of "$raw")" 200 "send register email code"
 
-register_code="$(tbox_extract_code "$TEST_INBOX_ID" 80)"
+register_since="$(date +%s)"
+register_code="$(tbox_extract_code "$TEST_INBOX_ID" 80 "" "注册" "$register_since")"
 raw="$(request POST /api/v1/auth/register \
   "$(jq -n --arg u "$USERNAME" --arg e "$EMAIL" --arg p "$PASSWORD" --arg ec "$register_code" '{username:$u,email:$e,display_name:$u,password:$p,role:"buyer",email_code:$ec}')")"
 assert_status "$(status_of "$raw")" 200 "register user"
 
 IFS='|' read -r login_captcha_id login_captcha_answer < <(get_api_captcha_pair "$API_BASE" "assets_login")
+tbox_clean_inbox "$TEST_INBOX_ID"
+login_since="$(date +%s)"
 raw="$(request POST /api/v1/auth/login/start \
   "$(jq -n --arg a "$USERNAME" --arg p "$PASSWORD" --arg c "$login_captcha_id" --arg ca "$login_captcha_answer" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
 assert_status "$(status_of "$raw")" 200 "login start"
 challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
 
-login_code="$(tbox_extract_code "$TEST_INBOX_ID" 80)"
+login_code="$(tbox_extract_code "$TEST_INBOX_ID" 80 "" "登录" "$login_since")"
 raw="$(request POST /api/v1/auth/login/verify \
   "$(jq -n --arg c "$challenge_id" --arg ec "$login_code" '{challenge_id:$c,email_code:$ec}')")"
 assert_status "$(status_of "$raw")" 200 "login verify"

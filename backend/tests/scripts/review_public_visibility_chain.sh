@@ -14,8 +14,7 @@ skip() { echo "  [SKIP] $1"; }
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/tbox.sh"
-TBOX_INBOX_INDEX="${TBOX_INBOX_INDEX:-0}"
-tbox_use_inbox "$TBOX_INBOX_INDEX"
+ADMIN_TEST_INBOX_ID="${ADMIN_TEST_INBOX_ID:-}"
 
 request() {
   local method="$1" path="$2" data="${3:-}" auth="${4:-}"
@@ -43,7 +42,11 @@ if [[ -z "$ADMIN_USERNAME" || -z "$ADMIN_PASSWORD" ]]; then
   exit 0
 fi
 
-tbox_clean_inbox "$TEST_INBOX_ID"
+if [[ -z "$ADMIN_TEST_INBOX_ID" ]]; then
+  skip "ADMIN_TEST_INBOX_ID not set — skipping admin review tests"
+  exit 0
+fi
+tbox_clean_inbox "$ADMIN_TEST_INBOX_ID"
 IFS='|' read -r captcha_id captcha_answer < <(get_api_captcha_pair "$API_BASE" "admin_review_login")
 raw="$(request POST /api/v1/auth/login/start "$(jq -n --arg a "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" --arg c "$captcha_id" --arg ca "$captcha_answer" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
 if [[ "$(status_of "$raw")" != "200" ]]; then
@@ -51,7 +54,8 @@ if [[ "$(status_of "$raw")" != "200" ]]; then
   exit 0
 fi
 challenge_id="$(body_of "$raw" | jq -r '.challenge_id')"
-admin_code="$(tbox_extract_code "$TEST_INBOX_ID" 80)" || { tbox_latest_email "$TEST_INBOX_ID"; fail "admin code fetch failed"; }
+admin_since="$(date +%s)"
+admin_code="$(tbox_extract_code "$ADMIN_TEST_INBOX_ID" 80 "" "登录" "$admin_since")" || { tbox_latest_email "$ADMIN_TEST_INBOX_ID"; fail "admin code fetch failed"; }
 raw="$(request POST /api/v1/auth/login/verify "$(jq -n --arg c "$challenge_id" --arg ec "$admin_code" '{challenge_id:$c,email_code:$ec}')")"
 if [[ "$(status_of "$raw")" != "200" ]]; then
   fail "admin login verify failed"
