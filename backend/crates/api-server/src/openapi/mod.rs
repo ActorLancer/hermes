@@ -12,12 +12,14 @@ mod assets;
 mod auth;
 mod authz;
 mod health;
+mod listings;
 mod notifications;
 
 pub use assets::AssetsApiDoc;
 pub use auth::AuthApiDoc;
 pub use authz::AuthzApiDoc;
 pub use health::HealthApiDoc;
+pub use listings::ListingsApiDoc;
 pub use notifications::NotificationsApiDoc;
 
 type ApiDocRegistry = &'static [&'static (dyn ApiDocProvider + Sync)];
@@ -37,6 +39,7 @@ pub fn get_api_docs_registry() -> ApiDocRegistry {
             &AuthApiDoc,
             &AuthzApiDoc,
             &AssetsApiDoc,
+            &ListingsApiDoc,
             &NotificationsApiDoc,
         ]
     })
@@ -47,6 +50,7 @@ pub fn merged_openapi() -> utoipa::openapi::OpenApi {
     merged.merge(AuthApiDoc::openapi());
     merged.merge(AuthzApiDoc::openapi());
     merged.merge(AssetsApiDoc::openapi());
+    merged.merge(ListingsApiDoc::openapi());
     merged.merge(NotificationsApiDoc::openapi());
     merged
 }

@@ -15,6 +15,7 @@ mod m20260516_000012_align_quality_score_precision;
 mod m20260517_000013_phase4_review_notification;
 mod m20260517_000014_enforce_single_upload_per_version;
 mod m20260517_000015_review_notification_hardening;
+mod m20260518_000016_phase5_listing_sales_plan;
 
 pub struct Migrator;
 
@@ -37,6 +38,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260517_000013_phase4_review_notification::Migration),
             Box::new(m20260517_000014_enforce_single_upload_per_version::Migration),
             Box::new(m20260517_000015_review_notification_hardening::Migration),
+            Box::new(m20260518_000016_phase5_listing_sales_plan::Migration),
         ]
     }
 }

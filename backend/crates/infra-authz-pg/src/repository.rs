@@ -35,6 +35,8 @@ impl PgAuthzRepository {
         match value {
             "admin" => Ok(ResourceKind::Admin),
             "asset" => Ok(ResourceKind::Asset),
+            "listing" => Ok(ResourceKind::Listing),
+            "sales_plan" => Ok(ResourceKind::SalesPlan),
             "asset_file" => Ok(ResourceKind::AssetFile),
             "quality_profile" => Ok(ResourceKind::QualityProfile),
             "review_task" => Ok(ResourceKind::ReviewTask),

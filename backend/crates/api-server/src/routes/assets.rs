@@ -158,7 +158,7 @@ fn review_queue_cache_key(status: &str, page: i64, page_size: i64, filter: &str)
     format!("review:queue:{status}:page:{page}:size:{page_size}:filter:{filter_hash}")
 }
 
-fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -167,7 +167,7 @@ fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn correlation_id_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn correlation_id_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-correlation-id")
         .and_then(|v| v.to_str().ok())
@@ -177,7 +177,7 @@ fn correlation_id_from_headers(headers: &HeaderMap) -> Option<String> {
         .or_else(|| request_id_from_headers(headers))
 }
 
-fn user_agent_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn user_agent_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
@@ -186,7 +186,7 @@ fn user_agent_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn ip_address_from_headers(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn ip_address_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-forwarded-for")
         .or_else(|| headers.get("x-real-ip"))

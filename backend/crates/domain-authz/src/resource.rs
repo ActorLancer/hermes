@@ -7,6 +7,8 @@ use uuid::Uuid;
 pub enum ResourceKind {
     Admin,
     Asset,
+    Listing,
+    SalesPlan,
     AssetFile,
     QualityProfile,
     ReviewTask,
@@ -20,6 +22,8 @@ impl ResourceKind {
         match self {
             Self::Admin => "admin",
             Self::Asset => "asset",
+            Self::Listing => "listing",
+            Self::SalesPlan => "sales_plan",
             Self::AssetFile => "asset_file",
             Self::QualityProfile => "quality_profile",
             Self::ReviewTask => "review_task",

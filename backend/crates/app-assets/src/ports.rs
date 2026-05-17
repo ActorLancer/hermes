@@ -4,8 +4,10 @@ use uuid::Uuid;
 
 use crate::{
     AppAssetResult, AssetFileSummary, AssetSummary, AssetVersionSummary, ChangeRequirementItem,
-    IngestionJobSummary, PublicAssetSummary, QualityProfileSummary, ReviewHistoryItem,
-    ReviewRecordSummary, ReviewStatusSummary, TableSummary,
+    CreateListingRequest, CreateSalesPlanRequest, IngestionJobSummary, ListingEventSummary,
+    ListingSummary, ListingVisibility, PublicAssetSummary, QualityProfileSummary,
+    RestoreListingRequest, ReviewHistoryItem, ReviewRecordSummary, ReviewStatusSummary,
+    SalesPlanStatus, SalesPlanSummary, TableSummary, UpdateListingRequest, UpdateSalesPlanRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -75,6 +77,14 @@ pub struct FileUploadedEventInput {
     pub minio_object_key: String,
     pub minio_etag: Option<String>,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListListingsFilter {
+    pub seller_id: Uuid,
+    pub status: Option<String>,
+    pub page: i64,
+    pub page_size: i64,
 }
 
 #[async_trait]
@@ -257,6 +267,255 @@ pub trait AssetRepository: Send + Sync {
         &self,
         slug: &str,
     ) -> AppAssetResult<Option<Vec<TableSummary>>>;
+
+    async fn create_listing(
+        &self,
+        seller_user_id: Uuid,
+        req: CreateListingRequest,
+        idempotency_key: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        let _ = (
+            seller_user_id,
+            req,
+            idempotency_key,
+            request_id,
+            correlation_id,
+        );
+        Err(crate::AppAssetError::ServiceUnavailable(
+            "listing create not implemented".to_string(),
+        ))
+    }
+
+    async fn update_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: UpdateListingRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (seller_user_id, listing_id, req, request_id, correlation_id);
+        Ok(None)
+    }
+
+    async fn get_listing_for_seller(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (seller_user_id, listing_id);
+        Ok(None)
+    }
+
+    async fn list_listings_for_seller(
+        &self,
+        filter: ListListingsFilter,
+    ) -> AppAssetResult<Vec<ListingSummary>> {
+        let _ = filter;
+        Ok(vec![])
+    }
+
+    async fn list_all_admin_listings(
+        &self,
+        status: Option<String>,
+        page: i64,
+        page_size: i64,
+    ) -> AppAssetResult<Vec<ListingSummary>> {
+        let _ = (status, page, page_size);
+        Ok(vec![])
+    }
+
+    async fn get_listing_admin(&self, listing_id: Uuid) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = listing_id;
+        Ok(None)
+    }
+
+    async fn list_listing_events_admin(
+        &self,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Vec<ListingEventSummary>> {
+        let _ = listing_id;
+        Ok(vec![])
+    }
+
+    async fn publish_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        visibility: Option<ListingVisibility>,
+        reason: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (
+            seller_user_id,
+            listing_id,
+            visibility,
+            reason,
+            request_id,
+            correlation_id,
+        );
+        Ok(None)
+    }
+
+    async fn pause_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        reason: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (
+            seller_user_id,
+            listing_id,
+            reason,
+            request_id,
+            correlation_id,
+        );
+        Ok(None)
+    }
+
+    async fn archive_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        reason: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (
+            seller_user_id,
+            listing_id,
+            reason,
+            request_id,
+            correlation_id,
+        );
+        Ok(None)
+    }
+
+    async fn force_unlist_listing(
+        &self,
+        admin_user_id: Uuid,
+        listing_id: Uuid,
+        reason: String,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (
+            admin_user_id,
+            listing_id,
+            reason,
+            request_id,
+            correlation_id,
+        );
+        Ok(None)
+    }
+
+    async fn restore_listing(
+        &self,
+        admin_user_id: Uuid,
+        listing_id: Uuid,
+        req: RestoreListingRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = (admin_user_id, listing_id, req, request_id, correlation_id);
+        Ok(None)
+    }
+
+    async fn create_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: CreateSalesPlanRequest,
+        idempotency_key: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        let _ = (
+            seller_user_id,
+            listing_id,
+            req,
+            idempotency_key,
+            request_id,
+            correlation_id,
+        );
+        Err(crate::AppAssetError::ServiceUnavailable(
+            "sales plan create not implemented".to_string(),
+        ))
+    }
+
+    async fn list_sales_plans_for_listing_seller(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Vec<SalesPlanSummary>> {
+        let _ = (seller_user_id, listing_id);
+        Ok(vec![])
+    }
+
+    async fn update_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        sales_plan_id: Uuid,
+        req: UpdateSalesPlanRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<SalesPlanSummary>> {
+        let _ = (
+            seller_user_id,
+            sales_plan_id,
+            req,
+            request_id,
+            correlation_id,
+        );
+        Ok(None)
+    }
+
+    async fn change_sales_plan_status(
+        &self,
+        seller_user_id: Uuid,
+        sales_plan_id: Uuid,
+        to_status: SalesPlanStatus,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<SalesPlanSummary>> {
+        let _ = (
+            seller_user_id,
+            sales_plan_id,
+            to_status,
+            request_id,
+            correlation_id,
+        );
+        Ok(None)
+    }
+
+    async fn get_public_listing_by_id(
+        &self,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Option<ListingSummary>> {
+        let _ = listing_id;
+        Ok(None)
+    }
+
+    async fn list_public_listing_sales_plans(
+        &self,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Vec<SalesPlanSummary>> {
+        let _ = listing_id;
+        Ok(vec![])
+    }
+
+    async fn get_public_sales_plan_by_id(
+        &self,
+        sales_plan_id: Uuid,
+    ) -> AppAssetResult<Option<SalesPlanSummary>> {
+        let _ = sales_plan_id;
+        Ok(None)
+    }
 }
 
 #[async_trait]

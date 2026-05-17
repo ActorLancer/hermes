@@ -4,12 +4,15 @@ use uuid::Uuid;
 
 use crate::{
     AppAssetError, AppAssetResult, ApproveReviewRequest, AssetEventPublisher, AssetFileSummary,
-    AssetRepository, AssetSummary, AssetVersionSummary, CompleteAssetFileInput,
-    CompleteUploadRequest, CreateAssetRequest, CreateAssetVersionRequest, CreateUploadUrlRequest,
-    IngestionJobSummary, NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage,
-    PiiMode, PublicAssetSummary, QualityProfileSummary, RejectReviewRequest,
-    RequestChangesReviewRequest, ReviewHistoryResponse, ReviewRecordSummary, ReviewStatusSummary,
-    TableSummary, UpdateAssetRequest, UploadUrlResponse,
+    AssetRepository, AssetSummary, AssetVersionSummary, ChangeListingStatusRequest,
+    CompleteAssetFileInput, CompleteUploadRequest, CreateAssetRequest, CreateAssetVersionRequest,
+    CreateListingRequest, CreateSalesPlanRequest, CreateUploadUrlRequest, ForceUnlistRequest,
+    IngestionJobSummary, ListListingsFilter, ListingEventSummary, ListingSummary,
+    NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage, PiiMode,
+    PublicAssetSummary, QualityProfileSummary, RejectReviewRequest, RequestChangesReviewRequest,
+    RestoreListingRequest, ReviewHistoryResponse, ReviewRecordSummary, ReviewStatusSummary,
+    SalesPlanStatus, SalesPlanSummary, TableSummary, UpdateAssetRequest, UpdateListingRequest,
+    UpdateSalesPlanRequest, UploadUrlResponse,
 };
 
 #[derive(Clone)]
@@ -629,6 +632,401 @@ impl AssetService {
             .await?
             .ok_or(AppAssetError::NotFound)
     }
+
+    pub async fn create_listing(
+        &self,
+        seller_user_id: Uuid,
+        req: CreateListingRequest,
+        idempotency_key: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        if req.title.trim().is_empty()
+            || req.summary.trim().is_empty()
+            || req.slug.trim().is_empty()
+        {
+            return Err(AppAssetError::InvalidInput(
+                "title/summary/slug are required".to_string(),
+            ));
+        }
+        self.repo
+            .create_listing(
+                seller_user_id,
+                req,
+                idempotency_key,
+                request_id,
+                correlation_id,
+            )
+            .await
+    }
+
+    pub async fn update_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: UpdateListingRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .update_listing(seller_user_id, listing_id, req, request_id, correlation_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn list_seller_listings(
+        &self,
+        seller_user_id: Uuid,
+        status: Option<String>,
+        page: i64,
+        page_size: i64,
+    ) -> AppAssetResult<Vec<ListingSummary>> {
+        self.repo
+            .list_listings_for_seller(ListListingsFilter {
+                seller_id: seller_user_id,
+                status,
+                page,
+                page_size,
+            })
+            .await
+    }
+
+    pub async fn get_seller_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+    ) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .get_listing_for_seller(seller_user_id, listing_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn publish_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: ChangeListingStatusRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .publish_listing(
+                seller_user_id,
+                listing_id,
+                req.visibility,
+                req.reason,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn pause_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: ChangeListingStatusRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .pause_listing(
+                seller_user_id,
+                listing_id,
+                req.reason,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn archive_listing(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: ChangeListingStatusRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .archive_listing(
+                seller_user_id,
+                listing_id,
+                req.reason,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn list_admin_listings(
+        &self,
+        status: Option<String>,
+        page: i64,
+        page_size: i64,
+    ) -> AppAssetResult<Vec<ListingSummary>> {
+        self.repo
+            .list_all_admin_listings(status, page, page_size)
+            .await
+    }
+
+    pub async fn get_admin_listing(&self, listing_id: Uuid) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .get_listing_admin(listing_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn list_admin_listing_events(
+        &self,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Vec<ListingEventSummary>> {
+        self.repo.list_listing_events_admin(listing_id).await
+    }
+
+    pub async fn force_unlist_listing(
+        &self,
+        admin_user_id: Uuid,
+        listing_id: Uuid,
+        req: ForceUnlistRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        if req.reason.trim().is_empty() {
+            return Err(AppAssetError::InvalidInput(
+                "reason is required".to_string(),
+            ));
+        }
+        self.repo
+            .force_unlist_listing(
+                admin_user_id,
+                listing_id,
+                req.reason,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn restore_listing(
+        &self,
+        admin_user_id: Uuid,
+        listing_id: Uuid,
+        req: RestoreListingRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .restore_listing(admin_user_id, listing_id, req, request_id, correlation_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn create_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+        req: CreateSalesPlanRequest,
+        idempotency_key: Option<String>,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        self.validate_sales_plan_input(
+            &req.currency,
+            &req.price_amount,
+            req.valid_days,
+            req.download_limit,
+            req.api_call_limit,
+            req.api_rate_limit_per_minute,
+        )?;
+        self.repo
+            .create_sales_plan(
+                seller_user_id,
+                listing_id,
+                req,
+                idempotency_key,
+                request_id,
+                correlation_id,
+            )
+            .await
+    }
+
+    pub async fn list_seller_sales_plans(
+        &self,
+        seller_user_id: Uuid,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Vec<SalesPlanSummary>> {
+        self.repo
+            .list_sales_plans_for_listing_seller(seller_user_id, listing_id)
+            .await
+    }
+
+    pub async fn update_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        sales_plan_id: Uuid,
+        req: UpdateSalesPlanRequest,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        if let Some(currency) = req.currency.as_deref() {
+            self.validate_currency(currency)?;
+        }
+        if let Some(price) = req.price_amount.as_deref() {
+            self.parse_non_negative_decimal(price)?;
+        }
+        self.repo
+            .update_sales_plan(
+                seller_user_id,
+                sales_plan_id,
+                req,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn activate_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        sales_plan_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        self.repo
+            .change_sales_plan_status(
+                seller_user_id,
+                sales_plan_id,
+                SalesPlanStatus::Active,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn pause_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        sales_plan_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        self.repo
+            .change_sales_plan_status(
+                seller_user_id,
+                sales_plan_id,
+                SalesPlanStatus::Paused,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn archive_sales_plan(
+        &self,
+        seller_user_id: Uuid,
+        sales_plan_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        self.repo
+            .change_sales_plan_status(
+                seller_user_id,
+                sales_plan_id,
+                SalesPlanStatus::Archived,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn get_public_listing(&self, listing_id: Uuid) -> AppAssetResult<ListingSummary> {
+        self.repo
+            .get_public_listing_by_id(listing_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn get_public_listing_sales_plans(
+        &self,
+        listing_id: Uuid,
+    ) -> AppAssetResult<Vec<SalesPlanSummary>> {
+        self.repo.list_public_listing_sales_plans(listing_id).await
+    }
+
+    pub async fn get_public_sales_plan(
+        &self,
+        sales_plan_id: Uuid,
+    ) -> AppAssetResult<SalesPlanSummary> {
+        self.repo
+            .get_public_sales_plan_by_id(sales_plan_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    fn validate_sales_plan_input(
+        &self,
+        currency: &str,
+        price_amount: &str,
+        valid_days: Option<i32>,
+        download_limit: Option<i32>,
+        api_call_limit: Option<i64>,
+        api_rate_limit_per_minute: Option<i32>,
+    ) -> AppAssetResult<()> {
+        self.validate_currency(currency)?;
+        self.parse_non_negative_decimal(price_amount)?;
+        if valid_days.is_some_and(|x| x <= 0) {
+            return Err(AppAssetError::InvalidInput(
+                "valid_days must be > 0".to_string(),
+            ));
+        }
+        if download_limit.is_some_and(|x| x < 0) {
+            return Err(AppAssetError::InvalidInput(
+                "download_limit must be >= 0".to_string(),
+            ));
+        }
+        if api_call_limit.is_some_and(|x| x < 0) {
+            return Err(AppAssetError::InvalidInput(
+                "api_call_limit must be >= 0".to_string(),
+            ));
+        }
+        if api_rate_limit_per_minute.is_some_and(|x| x < 0) {
+            return Err(AppAssetError::InvalidInput(
+                "api_rate_limit_per_minute must be >= 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_currency(&self, currency: &str) -> AppAssetResult<()> {
+        if currency.len() != 3 || currency != currency.to_ascii_uppercase() {
+            return Err(AppAssetError::InvalidInput(
+                "currency must be uppercase 3-char code".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_non_negative_decimal(&self, s: &str) -> AppAssetResult<()> {
+        let amount: f64 = s
+            .parse()
+            .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
+        if amount < 0.0 {
+            return Err(AppAssetError::InvalidInput(
+                "price_amount must be >= 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn sanitize_filename(input: &str) -> String {
@@ -654,8 +1052,8 @@ mod tests {
     use time::OffsetDateTime;
 
     use crate::{
-        ChangeRequirementItem, FileUploadedEventInput, PresignedUpload, ReviewHistoryItem,
-        ReviewStatusCurrent, StorageObjectHead,
+        BillingModel, ChangeRequirementItem, DeliveryMode, FileUploadedEventInput, LicenseScope,
+        PresignedUpload, ReviewHistoryItem, ReviewStatusCurrent, StorageObjectHead,
     };
     use async_trait::async_trait;
 
@@ -2148,5 +2546,101 @@ mod tests {
         assert_eq!(call.0, owner);
         assert_eq!(call.1, asset);
         assert_eq!(call.2, version);
+    }
+
+    #[tokio::test]
+    async fn create_sales_plan_rejects_negative_price() {
+        let service = svc(Arc::new(RepoMock::default()));
+        let err = service
+            .create_sales_plan(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                CreateSalesPlanRequest {
+                    name: "plan".to_string(),
+                    description: None,
+                    billing_model: BillingModel::OneTime,
+                    license_scope: LicenseScope::DownloadOnce,
+                    delivery_mode: DeliveryMode::Download,
+                    currency: "CNY".to_string(),
+                    price_amount: "-1".to_string(),
+                    valid_days: None,
+                    download_limit: None,
+                    api_call_limit: None,
+                    api_rate_limit_per_minute: None,
+                    min_purchase_quantity: Some(1),
+                    max_purchase_quantity: None,
+                    terms: serde_json::json!({}),
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("negative price should be rejected");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn create_sales_plan_rejects_non_uppercase_currency() {
+        let service = svc(Arc::new(RepoMock::default()));
+        let err = service
+            .create_sales_plan(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                CreateSalesPlanRequest {
+                    name: "plan".to_string(),
+                    description: None,
+                    billing_model: BillingModel::OneTime,
+                    license_scope: LicenseScope::DownloadOnce,
+                    delivery_mode: DeliveryMode::Download,
+                    currency: "cny".to_string(),
+                    price_amount: "1".to_string(),
+                    valid_days: None,
+                    download_limit: None,
+                    api_call_limit: None,
+                    api_rate_limit_per_minute: None,
+                    min_purchase_quantity: Some(1),
+                    max_purchase_quantity: None,
+                    terms: serde_json::json!({}),
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("currency must be uppercase");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn create_sales_plan_rejects_invalid_limits() {
+        let service = svc(Arc::new(RepoMock::default()));
+        let err = service
+            .create_sales_plan(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                CreateSalesPlanRequest {
+                    name: "plan".to_string(),
+                    description: None,
+                    billing_model: BillingModel::OneTime,
+                    license_scope: LicenseScope::DownloadOnce,
+                    delivery_mode: DeliveryMode::Download,
+                    currency: "CNY".to_string(),
+                    price_amount: "1".to_string(),
+                    valid_days: Some(0),
+                    download_limit: Some(-1),
+                    api_call_limit: Some(-1),
+                    api_rate_limit_per_minute: Some(-1),
+                    min_purchase_quantity: Some(1),
+                    max_purchase_quantity: None,
+                    terms: serde_json::json!({}),
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("invalid limits must fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
     }
 }

@@ -21,6 +21,8 @@ impl ResourceResolver for DatabaseResourceResolver {
 
         match resource.kind {
             ResourceKind::Asset => self.resolve_asset(resource_id).await,
+            ResourceKind::Listing => self.resolve_listing(resource_id).await,
+            ResourceKind::SalesPlan => self.resolve_sales_plan(resource_id).await,
             ResourceKind::AssetFile => self.resolve_asset_file(resource_id).await,
             ResourceKind::QualityProfile => self.resolve_quality_profile(resource_id).await,
             ResourceKind::Admin
@@ -98,6 +100,64 @@ impl DatabaseResourceResolver {
             status: Some(upload_status),
             sensitivity,
             metadata: serde_json::json!({"visibility": visibility}),
+        })
+    }
+
+    async fn resolve_listing(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT seller_id, status::text AS status, visibility::text AS visibility
+            FROM listings
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let owner_user_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        let visibility: String = row.get("visibility");
+        let sensitivity = match visibility.as_str() {
+            "public" => ResourceSensitivity::PublicMetadata,
+            _ => ResourceSensitivity::PrivateMetadata,
+        };
+
+        Ok(ResourceContext {
+            kind: ResourceKind::Listing,
+            id: Some(id),
+            owner_user_id: Some(owner_user_id),
+            status: Some(status),
+            sensitivity,
+            metadata: serde_json::json!({ "visibility": visibility }),
+        })
+    }
+
+    async fn resolve_sales_plan(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT seller_id, status::text AS status
+            FROM sales_plans
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let owner_user_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::SalesPlan,
+            id: Some(id),
+            owner_user_id: Some(owner_user_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({}),
         })
     }
 
