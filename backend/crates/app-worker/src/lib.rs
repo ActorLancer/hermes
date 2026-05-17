@@ -12,7 +12,9 @@ pub use handler::{EventHandler, HandlerContext, HandlerError, HandlerRegistry, H
 pub use metrics::WorkerMetrics;
 pub use relay::{OutboxRelayConfig, run_relay_loop_once};
 pub use runtime::{ConsumerRuntimeConfig, run_consumer_loop_once};
+// Do not export EmailSendRequestedHandler stub: production code must use
+// worker-main's real email handler implementation.
 pub use stubs::{
-    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, EmailSendRequestedHandler,
-    FileScanRequestedHandler, QualityProfileRequestedHandler,
+    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, FileScanRequestedHandler,
+    QualityProfileRequestedHandler,
 };

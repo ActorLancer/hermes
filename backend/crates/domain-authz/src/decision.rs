@@ -34,4 +34,7 @@ pub struct AuthzRequest {
     pub resource: ResourceRef,
     pub context: Option<ResourceContext>,
     pub request_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
 }

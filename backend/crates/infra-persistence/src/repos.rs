@@ -6,9 +6,10 @@ use uuid::Uuid;
 
 use app_assets::{
     AppAssetError, AppAssetResult, AssetEventPublisher, AssetFileSummary, AssetRepository,
-    AssetSummary, AssetVersionSummary, CompleteAssetFileInput, FileUploadedEventInput,
-    IngestionJobSummary, NewAssetFileInput, NewAssetInput, NewAssetVersionInput,
-    PublicAssetSummary, QualityProfileSummary, ReviewRecordSummary, TableSummary,
+    AssetSummary, AssetVersionSummary, ChangeRequirementItem, CompleteAssetFileInput,
+    FileUploadedEventInput, IngestionJobSummary, NewAssetFileInput, NewAssetInput,
+    NewAssetVersionInput, PublicAssetSummary, QualityProfileSummary, ReviewHistoryItem,
+    ReviewRecordSummary, ReviewStatusCurrent, ReviewStatusSummary, TableSummary,
 };
 use app_auth::{
     AppAuthError, AppAuthResult, AuthAuditLogItem, AuthAuditRepository, AuthRequestContext,
@@ -1185,14 +1186,47 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
 }
 
 fn map_asset_error(err: sqlx::Error) -> AppAssetError {
-    let msg = err.to_string();
-    if msg.contains("data_assets_slug_key") {
+    map_asset_error_message(&err.to_string())
+}
+
+fn map_asset_error_message(msg: &str) -> AppAssetError {
+    if msg.contains("uq_data_asset_files_asset_version")
+        || msg.contains("data_asset_files_asset_id_version_id_key")
+    {
+        AppAssetError::Conflict("upload already exists for this asset version".to_string())
+    } else if msg.contains("data_assets_slug_key") {
         AppAssetError::Conflict("slug already exists".to_string())
     } else if msg.contains("duplicate key value") {
         AppAssetError::Conflict("duplicate key".to_string())
     } else {
         AppAssetError::Internal
     }
+}
+
+fn normalize_optional_non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn derive_change_decision_reason(reason: Option<String>, comment: Option<String>) -> String {
+    reason
+        .or(comment)
+        .unwrap_or_else(|| "See change requirements".to_string())
+}
+
+fn build_change_requirements_payload(
+    reason: Option<String>,
+    change_requirements: &[ChangeRequirementItem],
+) -> serde_json::Value {
+    serde_json::json!({
+        "reason": reason,
+        "requirements": change_requirements,
+    })
+}
+
+fn optional_uuid_from_string(value: &Option<String>) -> Option<Uuid> {
+    value.as_deref().and_then(|raw| Uuid::parse_str(raw).ok())
 }
 
 fn row_to_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<AssetSummary> {
@@ -1481,6 +1515,17 @@ fn row_to_review_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewRe
         created_at: row
             .try_get("created_at")
             .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_review_history_item(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewHistoryItem> {
+    Ok(ReviewHistoryItem {
+        review_request_id: row.try_get("review_request_id").map_err(|_| AppAssetError::Internal)?,
+        review_round: row.try_get("review_round").map_err(|_| AppAssetError::Internal)?,
+        status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
+        submitted_at: row.try_get("submitted_at").map_err(|_| AppAssetError::Internal)?,
+        decided_at: row.try_get("decided_at").map_err(|_| AppAssetError::Internal)?,
+        decision_reason: row.try_get("decision_reason").map_err(|_| AppAssetError::Internal)?,
     })
 }
 
@@ -2262,8 +2307,8 @@ impl AssetRepository for SqlxAuthRepositories {
         })
         .bind(asset_status.clone())
         .bind(review_event_hash)
-        .bind(correlation_id.clone())
-        .bind(request_id.clone())
+        .bind(optional_uuid_from_string(&correlation_id))
+        .bind(optional_uuid_from_string(&request_id))
         .execute(&mut *tx)
         .await
         .map_err(map_asset_error)?;
@@ -2366,7 +2411,7 @@ impl AssetRepository for SqlxAuthRepositories {
         .bind(review_request_id)
         .bind(owner_user_id)
         .bind(correlation_id)
-        .bind(request_id)
+        .bind(optional_uuid_from_string(&request_id))
         .bind(payload)
         .execute(&mut *tx)
         .await
@@ -2433,6 +2478,192 @@ impl AssetRepository for SqlxAuthRepositories {
         row.as_ref().map(row_to_review_summary).transpose()
     }
 
+    async fn get_review_record_by_request_id(
+        &self,
+        review_request_id: Uuid,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id,
+                asset_id,
+                asset_version_id AS version_id,
+                COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                status AS review_status,
+                decision_reason AS review_comment,
+                decision_reason AS rejection_reason,
+                submitted_at,
+                decided_at AS reviewed_at,
+                created_at
+            FROM asset_review_requests
+            WHERE id=$1
+            LIMIT 1
+            "#,
+        )
+        .bind(review_request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_review_summary).transpose()
+    }
+
+    async fn start_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+
+        let mut row = sqlx::query(
+            r#"
+            UPDATE asset_review_requests
+            SET reviewer_id = COALESCE(reviewer_id, $1),
+                status = 'in_review',
+                assigned_at = COALESCE(assigned_at, NOW()),
+                started_at = COALESCE(started_at, NOW()),
+                updated_at = NOW()
+            WHERE asset_id = $2
+              AND asset_version_id = $3
+              AND status = 'pending_review'
+            RETURNING
+                id, asset_id, asset_version_id AS version_id, seller_id,
+                COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                status AS review_status, decision_reason AS review_comment,
+                decision_reason AS rejection_reason, submitted_at,
+                decided_at AS reviewed_at, created_at, review_round
+            "#,
+        )
+        .bind(reviewer_user_id)
+        .bind(asset_id)
+        .bind(version_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        if let Some(ref review_row) = row {
+            let review_request_id: Uuid =
+                review_row.try_get("id").map_err(|_| AppAssetError::Internal)?;
+            let review_round: i32 = review_row
+                .try_get("review_round")
+                .map_err(|_| AppAssetError::Internal)?;
+
+            sqlx::query(
+                r#"
+                UPDATE data_assets
+                SET review_status = 'in_review',
+                    updated_at = NOW()
+                WHERE id = $1
+                "#,
+            )
+            .bind(asset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+
+            let event_hash = format!(
+                "{:x}",
+                Sha256::digest(
+                    format!(
+                        "{}:{}:{}:{}",
+                        review_request_id, reviewer_user_id, "started", review_round
+                    )
+                    .as_bytes()
+                )
+            );
+            sqlx::query(
+                r#"
+                INSERT INTO asset_review_events (
+                    id, review_request_id, asset_id, asset_version_id, actor_id, actor_role, action,
+                    from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
+                ) VALUES (
+                    $1, $2, $3, $4, $5, 'admin', 'started',
+                    'pending_review', 'in_review', NULL, '{}'::jsonb, $6, $7, $8, NOW()
+                )
+                ON CONFLICT (event_hash) DO NOTHING
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(review_request_id)
+            .bind(asset_id)
+            .bind(version_id)
+            .bind(reviewer_user_id)
+            .bind(event_hash.clone())
+            .bind(optional_uuid_from_string(&correlation_id))
+            .bind(optional_uuid_from_string(&request_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+
+            let audit_payload = serde_json::json!({
+                "asset_id": asset_id,
+                "asset_version_id": version_id,
+                "review_request_id": review_request_id,
+                "from_status": "pending_review",
+                "to_status": "in_review",
+                "review_round": review_round,
+                "actor_id": reviewer_user_id,
+                "actor_role": "admin"
+            });
+            sqlx::query(
+                r#"
+                INSERT INTO audit_logs (
+                    id, actor_user_id, actor_role, action, resource_type, resource_id,
+                    request_id, correlation_id, payload, event_hash, created_at
+                ) VALUES (
+                    $1, $2, 'admin', 'asset.review.started', 'asset_review', $3,
+                    $4, $5, $6, $7, NOW()
+                )
+                ON CONFLICT (event_hash) DO NOTHING
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(reviewer_user_id)
+            .bind(review_request_id)
+            .bind(request_id.clone())
+            .bind(correlation_id.clone())
+            .bind(audit_payload)
+            .bind(event_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+        } else {
+            row = sqlx::query(
+                r#"
+                SELECT
+                    id, asset_id, asset_version_id AS version_id, seller_id,
+                    COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                    status AS review_status, decision_reason AS review_comment,
+                    decision_reason AS rejection_reason, submitted_at,
+                    decided_at AS reviewed_at, created_at, review_round
+                FROM asset_review_requests
+                WHERE asset_id = $1
+                  AND asset_version_id = $2
+                  AND status IN ('pending_review', 'in_review')
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(asset_id)
+            .bind(version_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+        }
+
+        tx.commit().await.map_err(map_asset_error)?;
+        row.as_ref().map(row_to_review_summary).transpose()
+    }
+
     async fn approve_review(
         &self,
         reviewer_user_id: Uuid,
@@ -2450,6 +2681,39 @@ impl AssetRepository for SqlxAuthRepositories {
             .filter(|v| !v.is_empty())
             .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+        let active = sqlx::query(
+            r#"
+            SELECT id, seller_id, status, review_round
+            FROM asset_review_requests
+            WHERE asset_id=$1
+              AND asset_version_id=$2
+              AND status IN ('pending_review', 'in_review')
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        let Some(active) = active else {
+            tx.commit().await.map_err(map_asset_error)?;
+            return Ok(None);
+        };
+        let review_request_id: Uuid = active.try_get("id").map_err(|_| AppAssetError::Internal)?;
+        let seller_id: Uuid = active
+            .try_get("seller_id")
+            .map_err(|_| AppAssetError::Internal)?;
+        let review_round: i32 = active
+            .try_get("review_round")
+            .map_err(|_| AppAssetError::Internal)?;
+        let from_status: String = active
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
+
         let row = sqlx::query(
             r#"
             UPDATE asset_review_requests
@@ -2458,33 +2722,21 @@ impl AssetRepository for SqlxAuthRepositories {
                 decision_reason=$2,
                 decided_at=NOW(),
                 updated_at=NOW()
-            WHERE asset_id=$3
-              AND asset_version_id=$4
-              AND status IN ('pending_review', 'in_review')
+            WHERE id=$3
             RETURNING
-                id, asset_id, asset_version_id AS version_id, seller_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                id, asset_id, asset_version_id AS version_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
                 status AS review_status, decision_reason AS review_comment, decision_reason AS rejection_reason,
-                submitted_at, decided_at AS reviewed_at, created_at, review_round
+                submitted_at, decided_at AS reviewed_at, created_at
             "#,
         )
         .bind(reviewer_user_id)
         .bind(comment.clone())
-        .bind(asset_id)
-        .bind(version_id)
-        .fetch_optional(&mut *tx)
+        .bind(review_request_id)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_asset_error)?;
 
-        if let Some(ref review_row) = row {
-            let review_request_id: Uuid = review_row
-                .try_get("id")
-                .map_err(|_| AppAssetError::Internal)?;
-            let review_round: i32 = review_row
-                .try_get("review_round")
-                .map_err(|_| AppAssetError::Internal)?;
-            let seller_id: Uuid = review_row
-                .try_get("seller_id")
-                .map_err(|_| AppAssetError::Internal)?;
+        {
             sqlx::query("UPDATE data_assets SET status='approved', review_status='approved', approved_at=NOW(), visibility='public', updated_at=NOW() WHERE id=$1")
                 .bind(asset_id)
                 .execute(&mut *tx)
@@ -2514,7 +2766,7 @@ impl AssetRepository for SqlxAuthRepositories {
                     from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
                 ) VALUES (
                     $1, $2, $3, $4, $5, 'admin', 'approved',
-                    'pending_review', 'approved', $6, '{}'::jsonb, $7, $8, $9, NOW()
+                    $6, 'approved', $7, '{}'::jsonb, $8, $9, $10, NOW()
                 )
                 "#,
             )
@@ -2523,10 +2775,11 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(asset_id)
             .bind(version_id)
             .bind(reviewer_user_id)
+            .bind(from_status.clone())
             .bind(comment.clone())
             .bind(event_hash)
-            .bind(correlation_id.clone())
-            .bind(request_id.clone())
+            .bind(optional_uuid_from_string(&correlation_id))
+            .bind(optional_uuid_from_string(&request_id))
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -2535,7 +2788,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 "asset_id": asset_id,
                 "asset_version_id": version_id,
                 "review_request_id": review_request_id,
-                "from_status": "pending_review",
+                "from_status": from_status,
                 "to_status": "approved",
                 "decision_reason": comment,
                 "review_round": review_round,
@@ -2602,14 +2855,14 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(review_request_id)
             .bind(reviewer_user_id)
             .bind(correlation_id.clone())
-            .bind(request_id.clone())
+            .bind(optional_uuid_from_string(&request_id))
             .bind(payload)
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
         }
         tx.commit().await.map_err(map_asset_error)?;
-        row.as_ref().map(row_to_review_summary).transpose()
+        row_to_review_summary(&row).map(Some)
     }
 
     async fn reject_review(
@@ -2630,42 +2883,62 @@ impl AssetRepository for SqlxAuthRepositories {
             .filter(|v| !v.is_empty())
             .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
-        let row = sqlx::query(
+        let active = sqlx::query(
             r#"
-            UPDATE asset_review_requests
-            SET reviewer_id=$1,
-                status='rejected',
-                decision_reason=$3,
-                decided_at=NOW(),
-                updated_at=NOW()
-            WHERE asset_id=$4
-              AND asset_version_id=$5
+            SELECT id, seller_id, status, review_round
+            FROM asset_review_requests
+            WHERE asset_id=$1
+              AND asset_version_id=$2
               AND status IN ('pending_review', 'in_review')
-            RETURNING
-                id, asset_id, asset_version_id AS version_id, seller_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
-                status AS review_status, decision_reason AS review_comment, decision_reason AS rejection_reason,
-                submitted_at, decided_at AS reviewed_at, created_at, review_round
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
             "#,
         )
-        .bind(reviewer_user_id)
-        .bind(comment.clone())
-        .bind(rejection_reason.clone())
         .bind(asset_id)
         .bind(version_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_asset_error)?;
 
-        if let Some(ref review_row) = row {
-            let review_request_id: Uuid = review_row
-                .try_get("id")
-                .map_err(|_| AppAssetError::Internal)?;
-            let review_round: i32 = review_row
-                .try_get("review_round")
-                .map_err(|_| AppAssetError::Internal)?;
-            let seller_id: Uuid = review_row
-                .try_get("seller_id")
-                .map_err(|_| AppAssetError::Internal)?;
+        let Some(active) = active else {
+            tx.commit().await.map_err(map_asset_error)?;
+            return Ok(None);
+        };
+        let review_request_id: Uuid = active.try_get("id").map_err(|_| AppAssetError::Internal)?;
+        let review_round: i32 = active
+            .try_get("review_round")
+            .map_err(|_| AppAssetError::Internal)?;
+        let seller_id: Uuid = active
+            .try_get("seller_id")
+            .map_err(|_| AppAssetError::Internal)?;
+        let from_status: String = active
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
+
+        let row = sqlx::query(
+            r#"
+            UPDATE asset_review_requests
+            SET reviewer_id=$1,
+                status='rejected',
+                decision_reason=$2,
+                decided_at=NOW(),
+                updated_at=NOW()
+            WHERE id=$3
+            RETURNING
+                id, asset_id, asset_version_id AS version_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                status AS review_status, decision_reason AS review_comment, decision_reason AS rejection_reason,
+                submitted_at, decided_at AS reviewed_at, created_at
+            "#,
+        )
+        .bind(reviewer_user_id)
+        .bind(rejection_reason.clone())
+        .bind(review_request_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        {
             sqlx::query("UPDATE data_assets SET status='rejected', review_status='rejected', rejected_at=NOW(), updated_at=NOW() WHERE id=$1")
                 .bind(asset_id)
                 .execute(&mut *tx)
@@ -2694,7 +2967,7 @@ impl AssetRepository for SqlxAuthRepositories {
                     from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
                 ) VALUES (
                     $1, $2, $3, $4, $5, 'admin', 'rejected',
-                    'pending_review', 'rejected', $6, '{}'::jsonb, $7, $8, $9, NOW()
+                    $6, 'rejected', $7, '{}'::jsonb, $8, $9, $10, NOW()
                 )
                 "#,
             )
@@ -2703,10 +2976,11 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(asset_id)
             .bind(version_id)
             .bind(reviewer_user_id)
+            .bind(from_status.clone())
             .bind(comment.clone())
             .bind(event_hash)
-            .bind(correlation_id.clone())
-            .bind(request_id.clone())
+            .bind(optional_uuid_from_string(&correlation_id))
+            .bind(optional_uuid_from_string(&request_id))
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -2715,7 +2989,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 "asset_id": asset_id,
                 "asset_version_id": version_id,
                 "review_request_id": review_request_id,
-                "from_status": "pending_review",
+                "from_status": from_status,
                 "to_status": "rejected",
                 "decision_reason": rejection_reason,
                 "review_round": review_round,
@@ -2782,7 +3056,7 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(review_request_id)
             .bind(reviewer_user_id)
             .bind(correlation_id.clone())
-            .bind(request_id.clone())
+            .bind(optional_uuid_from_string(&request_id))
             .bind(payload)
             .execute(&mut *tx)
             .await
@@ -2790,7 +3064,7 @@ impl AssetRepository for SqlxAuthRepositories {
         }
 
         tx.commit().await.map_err(map_asset_error)?;
-        row.as_ref().map(row_to_review_summary).transpose()
+        row_to_review_summary(&row).map(Some)
     }
 
     async fn request_changes_review(
@@ -2799,10 +3073,15 @@ impl AssetRepository for SqlxAuthRepositories {
         asset_id: Uuid,
         version_id: Uuid,
         comment: Option<String>,
-        change_requirements: String,
+        reason: Option<String>,
+        change_requirements: Vec<ChangeRequirementItem>,
         request_id: Option<String>,
         correlation_id: Option<String>,
     ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let comment = normalize_optional_non_empty(comment);
+        let reason = normalize_optional_non_empty(reason);
+        let effective_reason = derive_change_decision_reason(reason.clone(), comment.clone());
+        let requirements_payload = build_change_requirements_payload(reason, &change_requirements);
         let request_id = request_id
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
@@ -2811,43 +3090,64 @@ impl AssetRepository for SqlxAuthRepositories {
             .filter(|v| !v.is_empty())
             .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
-        let row = sqlx::query(
+        let active = sqlx::query(
             r#"
-            UPDATE asset_review_requests
-            SET reviewer_id=$1,
-                status='changes_requested',
-                decision_reason=$3,
-                change_requirements=jsonb_build_object('requirements', $3),
-                decided_at=NOW(),
-                updated_at=NOW()
-            WHERE asset_id=$4
-              AND asset_version_id=$5
+            SELECT id, seller_id, status, review_round
+            FROM asset_review_requests
+            WHERE asset_id=$1
+              AND asset_version_id=$2
               AND status IN ('pending_review', 'in_review')
-            RETURNING
-                id, asset_id, asset_version_id AS version_id, seller_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
-                status AS review_status, decision_reason AS review_comment, decision_reason AS rejection_reason,
-                submitted_at, decided_at AS reviewed_at, created_at, review_round
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
             "#,
         )
-        .bind(reviewer_user_id)
-        .bind(comment.clone())
-        .bind(change_requirements.clone())
         .bind(asset_id)
         .bind(version_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_asset_error)?;
 
-        if let Some(ref review_row) = row {
-            let review_request_id: Uuid = review_row
-                .try_get("id")
-                .map_err(|_| AppAssetError::Internal)?;
-            let review_round: i32 = review_row
-                .try_get("review_round")
-                .map_err(|_| AppAssetError::Internal)?;
-            let seller_id: Uuid = review_row
-                .try_get("seller_id")
-                .map_err(|_| AppAssetError::Internal)?;
+        let Some(active) = active else {
+            tx.commit().await.map_err(map_asset_error)?;
+            return Ok(None);
+        };
+        let review_request_id: Uuid = active.try_get("id").map_err(|_| AppAssetError::Internal)?;
+        let review_round: i32 = active
+            .try_get("review_round")
+            .map_err(|_| AppAssetError::Internal)?;
+        let seller_id: Uuid = active
+            .try_get("seller_id")
+            .map_err(|_| AppAssetError::Internal)?;
+        let from_status: String = active
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
+
+        let row = sqlx::query(
+            r#"
+            UPDATE asset_review_requests
+            SET reviewer_id=$1,
+                status='changes_requested',
+                decision_reason=$2,
+                change_requirements=$3,
+                decided_at=NOW(),
+                updated_at=NOW()
+            WHERE id=$4
+            RETURNING
+                id, asset_id, asset_version_id AS version_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                status AS review_status, decision_reason AS review_comment, decision_reason AS rejection_reason,
+                submitted_at, decided_at AS reviewed_at, created_at
+            "#,
+        )
+        .bind(reviewer_user_id)
+        .bind(effective_reason.clone())
+        .bind(requirements_payload.clone())
+        .bind(review_request_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        {
             sqlx::query("UPDATE data_assets SET status='changes_requested', review_status='changes_requested', updated_at=NOW() WHERE id=$1")
                 .bind(asset_id)
                 .execute(&mut *tx)
@@ -2876,7 +3176,7 @@ impl AssetRepository for SqlxAuthRepositories {
                     from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
                 ) VALUES (
                     $1, $2, $3, $4, $5, 'admin', 'changes_requested',
-                    'pending_review', 'changes_requested', $6, '{}'::jsonb, $7, $8, $9, NOW()
+                    $6, 'changes_requested', $7, '{}'::jsonb, $8, $9, $10, NOW()
                 )
                 "#,
             )
@@ -2885,10 +3185,11 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(asset_id)
             .bind(version_id)
             .bind(reviewer_user_id)
+            .bind(from_status.clone())
             .bind(comment.clone())
             .bind(event_hash)
-            .bind(correlation_id.clone())
-            .bind(request_id.clone())
+            .bind(optional_uuid_from_string(&correlation_id))
+            .bind(optional_uuid_from_string(&request_id))
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -2897,9 +3198,10 @@ impl AssetRepository for SqlxAuthRepositories {
                 "asset_id": asset_id,
                 "asset_version_id": version_id,
                 "review_request_id": review_request_id,
-                "from_status": "pending_review",
+                "from_status": from_status,
                 "to_status": "changes_requested",
-                "decision_reason": change_requirements,
+                "decision_reason": effective_reason,
+                "change_requirements": requirements_payload,
                 "review_round": review_round,
                 "actor_id": reviewer_user_id,
                 "actor_role": "admin"
@@ -2950,7 +3252,8 @@ impl AssetRepository for SqlxAuthRepositories {
                 "seller_id": seller_id,
                 "reviewer_id": reviewer_user_id,
                 "status": "changes_requested",
-                "decision_reason": change_requirements,
+                "decision_reason": effective_reason,
+                "change_requirements": requirements_payload,
                 "review_round": review_round
             });
             sqlx::query(
@@ -2970,7 +3273,330 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(review_request_id)
             .bind(reviewer_user_id)
             .bind(correlation_id.clone())
+            .bind(optional_uuid_from_string(&request_id))
+            .bind(payload)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+        }
+
+        tx.commit().await.map_err(map_asset_error)?;
+        row_to_review_summary(&row).map(Some)
+    }
+
+    async fn get_review_status(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Option<ReviewStatusSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                a.id AS asset_id,
+                a.status AS asset_status,
+                a.review_status AS review_status,
+                a.review_version AS review_version,
+                rr.id AS review_request_id,
+                rr.status AS current_status,
+                rr.review_round AS current_round,
+                rr.submitted_at AS current_submitted_at,
+                rr.reviewer_id AS current_reviewer_id,
+                rr.decided_at AS current_decided_at,
+                rr.decision_reason AS current_decision_reason
+            FROM data_assets a
+            LEFT JOIN asset_review_requests rr ON rr.id = a.current_review_request_id
+            WHERE a.id = $1
+              AND a.owner_user_id = $2
+              AND a.deleted_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let current_review = row
+            .try_get::<Option<Uuid>, _>("review_request_id")
+            .map_err(|_| AppAssetError::Internal)?
+            .map(|review_request_id| -> AppAssetResult<ReviewStatusCurrent> {
+                Ok(ReviewStatusCurrent {
+                    review_request_id,
+                    status: row
+                        .try_get("current_status")
+                        .map_err(|_| AppAssetError::Internal)?,
+                    review_round: row
+                        .try_get("current_round")
+                        .map_err(|_| AppAssetError::Internal)?,
+                    submitted_at: row
+                        .try_get("current_submitted_at")
+                        .map_err(|_| AppAssetError::Internal)?,
+                    reviewer_id: row
+                        .try_get("current_reviewer_id")
+                        .map_err(|_| AppAssetError::Internal)?,
+                    decided_at: row
+                        .try_get("current_decided_at")
+                        .map_err(|_| AppAssetError::Internal)?,
+                    decision_reason: row
+                        .try_get("current_decision_reason")
+                        .map_err(|_| AppAssetError::Internal)?,
+                })
+            })
+            .transpose()?;
+
+        Ok(Some(ReviewStatusSummary {
+            asset_id: row.try_get("asset_id").map_err(|_| AppAssetError::Internal)?,
+            asset_status: row
+                .try_get("asset_status")
+                .map_err(|_| AppAssetError::Internal)?,
+            review_status: row
+                .try_get("review_status")
+                .map_err(|_| AppAssetError::Internal)?,
+            review_version: row
+                .try_get("review_version")
+                .map_err(|_| AppAssetError::Internal)?,
+            current_review,
+        }))
+    }
+
+    async fn list_review_history(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Vec<ReviewHistoryItem>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                rr.id AS review_request_id,
+                rr.review_round,
+                rr.status,
+                rr.submitted_at,
+                rr.decided_at,
+                rr.decision_reason
+            FROM asset_review_requests rr
+            JOIN data_assets a ON a.id = rr.asset_id
+            WHERE rr.asset_id = $1
+              AND a.owner_user_id = $2
+              AND a.deleted_at IS NULL
+            ORDER BY rr.created_at DESC
+            "#,
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        rows.iter().map(row_to_review_history_item).collect()
+    }
+
+    async fn cancel_review(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
+        let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
+
+        let review_row = sqlx::query(
+            r#"
+            SELECT id, asset_version_id, status, review_round
+            FROM asset_review_requests
+            WHERE asset_id=$1
+              AND seller_id=$2
+              AND status IN ('pending_review', 'in_review')
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(asset_id)
+        .bind(owner_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+        let Some(review_row) = review_row else {
+            tx.commit().await.map_err(map_asset_error)?;
+            return Ok(None);
+        };
+
+        let review_request_id: Uuid = review_row.try_get("id").map_err(|_| AppAssetError::Internal)?;
+        let version_id: Uuid = review_row
+            .try_get("asset_version_id")
+            .map_err(|_| AppAssetError::Internal)?;
+        let from_status: String = review_row
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
+        let review_round: i32 = review_row
+            .try_get("review_round")
+            .map_err(|_| AppAssetError::Internal)?;
+
+        let row = sqlx::query(
+            r#"
+            UPDATE asset_review_requests
+            SET status='cancelled',
+                decision_reason = COALESCE(decision_reason, 'cancelled by seller'),
+                decided_at = NOW(),
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING
+                id, asset_id, asset_version_id AS version_id,
+                COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+                status AS review_status, decision_reason AS review_comment,
+                decision_reason AS rejection_reason, submitted_at,
+                decided_at AS reviewed_at, created_at
+            "#,
+        )
+        .bind(review_request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_asset_error)?;
+
+        if row.is_some() {
+            sqlx::query(
+                r#"
+                UPDATE data_assets
+                SET status = 'profile_ready',
+                    review_status = 'cancelled',
+                    current_review_request_id = NULL,
+                    updated_at = NOW()
+                WHERE id = $1
+                "#,
+            )
+            .bind(asset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+
+            sqlx::query(
+                r#"
+                UPDATE data_asset_versions
+                SET status = 'profile_ready', updated_at = NOW()
+                WHERE id = $1 AND asset_id = $2
+                "#,
+            )
+            .bind(version_id)
+            .bind(asset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+
+            let event_hash = format!(
+                "{:x}",
+                Sha256::digest(
+                    format!(
+                        "{}:{}:{}:{}",
+                        review_request_id, owner_user_id, "cancelled", review_round
+                    )
+                    .as_bytes()
+                )
+            );
+            sqlx::query(
+                r#"
+                INSERT INTO asset_review_events (
+                    id, review_request_id, asset_id, asset_version_id, actor_id, actor_role, action,
+                    from_status, to_status, comment, metadata, event_hash, correlation_id, request_id, created_at
+                ) VALUES (
+                    $1, $2, $3, $4, $5, 'seller', 'cancelled',
+                    $6, 'cancelled', NULL, '{}'::jsonb, $7, $8, $9, NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(review_request_id)
+            .bind(asset_id)
+            .bind(version_id)
+            .bind(owner_user_id)
+            .bind(from_status.clone())
+            .bind(event_hash.clone())
+            .bind(optional_uuid_from_string(&correlation_id))
+            .bind(optional_uuid_from_string(&request_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+
+            let audit_payload = serde_json::json!({
+                "asset_id": asset_id,
+                "asset_version_id": version_id,
+                "review_request_id": review_request_id,
+                "from_status": from_status,
+                "to_status": "cancelled",
+                "review_round": review_round,
+                "actor_id": owner_user_id,
+                "actor_role": "seller"
+            });
+            let audit_hash = format!(
+                "{:x}",
+                Sha256::digest(
+                    format!(
+                        "{}:{}:{}:{}",
+                        review_request_id, owner_user_id, "asset.review.cancelled", review_round
+                    )
+                    .as_bytes()
+                )
+            );
+            sqlx::query(
+                r#"
+                INSERT INTO audit_logs (
+                    id, actor_user_id, actor_role, action, resource_type, resource_id,
+                    request_id, correlation_id, payload, event_hash, created_at
+                ) VALUES (
+                    $1, $2, 'seller', 'asset.review.cancelled', 'asset_review', $3,
+                    $4, $5, $6, $7, NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(owner_user_id)
+            .bind(review_request_id)
             .bind(request_id.clone())
+            .bind(correlation_id.clone())
+            .bind(audit_payload)
+            .bind(audit_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
+
+            let subject = format!("hermes.{}.asset.review.cancelled.v1", self.nats_environment);
+            let payload = serde_json::json!({
+                "review_request_id": review_request_id,
+                "asset_id": asset_id,
+                "asset_version_id": version_id,
+                "seller_id": owner_user_id,
+                "reviewer_id": serde_json::Value::Null,
+                "status": "cancelled",
+                "decision_reason": "cancelled by seller",
+                "review_round": review_round
+            });
+            sqlx::query(
+                r#"
+                INSERT INTO outbox_events (
+                    id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                    correlation_id, causation_id, payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                )
+                VALUES (
+                    $1, 'asset.review.cancelled.v1', 1, $2, 'asset_review', $3, $4,
+                    $5, $6, $7, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(subject)
+            .bind(review_request_id)
+            .bind(owner_user_id)
+            .bind(correlation_id)
+            .bind(optional_uuid_from_string(&request_id))
             .bind(payload)
             .execute(&mut *tx)
             .await
@@ -2985,7 +3611,16 @@ impl AssetRepository for SqlxAuthRepositories {
         &self,
         reviewer_user_id: Uuid,
         asset_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<Option<AssetSummary>> {
+        let request_id = request_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let correlation_id = correlation_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| request_id.clone());
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let row = sqlx::query(
             "UPDATE data_assets SET status='suspended', updated_at=NOW() WHERE id=$1 RETURNING *",
@@ -2996,21 +3631,36 @@ impl AssetRepository for SqlxAuthRepositories {
         .map_err(map_asset_error)?;
         let out = row.as_ref().map(row_to_asset_summary).transpose()?;
         if out.is_some() {
-            let meta = serde_json::json!({
-                "action": "suspend_asset",
+            let payload = serde_json::json!({
                 "asset_id": asset_id,
                 "reviewer_user_id": reviewer_user_id,
+                "to_status": "suspended"
             });
+            let audit_hash = format!(
+                "{:x}",
+                Sha256::digest(
+                    format!("{}:{}:{}", asset_id, reviewer_user_id, "asset.suspended").as_bytes()
+                )
+            );
             sqlx::query(
                 r#"
-                INSERT INTO auth_audit_logs (
-                    id, user_id, event_type, success, metadata, created_at
-                ) VALUES ($1, $2, 'asset.suspend', true, $3, NOW())
+                INSERT INTO audit_logs (
+                    id, actor_user_id, actor_role, action, resource_type, resource_id,
+                    request_id, correlation_id, payload, event_hash, created_at
+                ) VALUES (
+                    $1, $2, 'admin', 'asset.suspended', 'asset', $3,
+                    $4, $5, $6, $7, NOW()
+                )
+                ON CONFLICT (event_hash) DO NOTHING
                 "#,
             )
             .bind(Uuid::now_v7())
             .bind(reviewer_user_id)
-            .bind(meta)
+            .bind(asset_id)
+            .bind(request_id.clone())
+            .bind(correlation_id.clone())
+            .bind(payload)
+            .bind(audit_hash)
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
@@ -3364,16 +4014,23 @@ impl SqlxAuthRepositories {
 
 #[cfg(test)]
 mod tests {
+    use app_assets::{
+        AppAssetError, AssetRepository, ChangeRequirementItem, NewAssetInput, NewAssetVersionInput,
+    };
     use app_auth::{
         AuthAuditRepository, AuthRequestContext, CreateEmailCodeInput, CredentialRepository,
         EmailCodePurpose, EmailCodeRepository, RefreshTokenRepository, UserRepository,
     };
     use infra_config::AppConfig;
     use infra_db::connect_database;
+    use sqlx::Row;
     use time::OffsetDateTime;
     use uuid::Uuid;
 
-    use super::SqlxAuthRepositories;
+    use super::{
+        SqlxAuthRepositories, build_change_requirements_payload, derive_change_decision_reason,
+        map_asset_error_message,
+    };
 
     async fn setup() -> (SqlxAuthRepositories, sqlx::PgPool) {
         let cfg = AppConfig::load().expect("config");
@@ -3394,6 +4051,108 @@ mod tests {
 
     fn uniq(label: &str) -> String {
         format!("{label}-{}", Uuid::now_v7())
+    }
+
+    async fn seed_pending_review_case(
+        repo: &SqlxAuthRepositories,
+        pool: &sqlx::PgPool,
+    ) -> (Uuid, Uuid, Uuid, Uuid, Uuid) {
+        let seller_email = format!("{}@example.com", uniq("review-seller"));
+        let seller = repo
+            .create_user(app_auth::NewUserRecord {
+                username: uniq("review-seller"),
+                email: seller_email.clone(),
+                email_normalized: seller_email,
+                display_name: "Review Seller".to_string(),
+                role: domain_user::UserRole::Seller,
+                email_verified_at: OffsetDateTime::now_utc(),
+            })
+            .await
+            .expect("create seller should succeed");
+        let admin_email = format!("{}@example.com", uniq("review-admin"));
+        let admin = repo
+            .create_user(app_auth::NewUserRecord {
+                username: uniq("review-admin"),
+                email: admin_email.clone(),
+                email_normalized: admin_email,
+                display_name: "Review Admin".to_string(),
+                role: domain_user::UserRole::Admin,
+                email_verified_at: OffsetDateTime::now_utc(),
+            })
+            .await
+            .expect("create admin should succeed");
+
+        let asset = repo
+            .create_asset(NewAssetInput {
+                owner_user_id: seller.id,
+                title: "Review Target".to_string(),
+                slug: uniq("review-target"),
+                description: Some("asset for review lifecycle tests".to_string()),
+                category: Some("finance".to_string()),
+                tags: vec!["test".to_string()],
+            })
+            .await
+            .expect("create asset should succeed");
+        let version = repo
+            .create_version(NewAssetVersionInput {
+                asset_id: asset.id,
+                created_by: seller.id,
+                version_label: Some("v1".to_string()),
+            })
+            .await
+            .expect("create version should succeed");
+
+        let review_request_id = Uuid::now_v7();
+        let request_hash = format!("hash-{}", Uuid::now_v7());
+        sqlx::query(
+            r#"
+            INSERT INTO asset_review_requests (
+                id, asset_id, asset_version_id, seller_id, review_round, status, submitted_by,
+                submitted_at, asset_snapshot, request_hash, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, 1, 'pending_review', $4,
+                NOW(), '{}'::jsonb, $5, NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(review_request_id)
+        .bind(asset.id)
+        .bind(version.id)
+        .bind(seller.id)
+        .bind(request_hash)
+        .execute(pool)
+        .await
+        .expect("insert pending review request");
+
+        sqlx::query(
+            r#"
+            UPDATE data_assets
+            SET status='pending_review',
+                review_status='pending_review',
+                current_version_id=$2,
+                current_review_request_id=$3,
+                submitted_for_review_at=NOW(),
+                review_version=review_version + 1,
+                updated_at=NOW()
+            WHERE id=$1
+            "#,
+        )
+        .bind(asset.id)
+        .bind(version.id)
+        .bind(review_request_id)
+        .execute(pool)
+        .await
+        .expect("update asset to pending review");
+        sqlx::query(
+            "UPDATE data_asset_versions SET status='pending_review', updated_at=NOW() WHERE id=$1",
+        )
+        .bind(version.id)
+        .execute(pool)
+        .await
+        .expect("update version to pending review");
+
+        (seller.id, admin.id, asset.id, version.id, review_request_id)
     }
 
     #[tokio::test]
@@ -3575,5 +4334,258 @@ mod tests {
 
         let all = repo.list_all(10).await.expect("list all should succeed");
         assert!(!all.is_empty());
+    }
+
+    #[test]
+    fn map_asset_error_message_maps_single_upload_unique_constraint() {
+        let err = map_asset_error_message(
+            "duplicate key value violates unique constraint \"uq_data_asset_files_asset_version\" (SQLSTATE 23505)",
+        );
+        assert!(matches!(
+            err,
+            AppAssetError::Conflict(ref msg)
+            if msg == "upload already exists for this asset version"
+        ));
+    }
+
+    #[test]
+    fn map_asset_error_message_maps_slug_conflict() {
+        let err = map_asset_error_message(
+            "duplicate key value violates unique constraint \"data_assets_slug_key\" (SQLSTATE 23505)",
+        );
+        assert!(matches!(
+            err,
+            AppAssetError::Conflict(ref msg) if msg == "slug already exists"
+        ));
+    }
+
+    #[test]
+    fn build_change_requirements_payload_keeps_structured_requirements_and_reason() {
+        let payload = build_change_requirements_payload(
+            Some("summary".to_string()),
+            &[ChangeRequirementItem {
+                field: "metadata.description".to_string(),
+                message: "provide data source details".to_string(),
+            }],
+        );
+        assert_eq!(payload["reason"], "summary");
+        assert_eq!(payload["requirements"][0]["field"], "metadata.description");
+        assert_eq!(
+            payload["requirements"][0]["message"],
+            "provide data source details"
+        );
+    }
+
+    #[test]
+    fn derive_change_decision_reason_falls_back_when_reason_missing() {
+        let reason = derive_change_decision_reason(None, Some("add required fields".to_string()));
+        assert_eq!(reason, "add required fields");
+        let default_reason = derive_change_decision_reason(None, None);
+        assert_eq!(default_reason, "See change requirements");
+    }
+
+    #[tokio::test]
+    async fn suspend_asset_writes_business_audit_log_and_not_auth_audit_log() {
+        let (repo, pool) = setup().await;
+
+        let reviewer_email = format!("{}@example.com", uniq("suspend-reviewer"));
+        let reviewer = repo
+            .create_user(app_auth::NewUserRecord {
+                username: uniq("suspend-reviewer"),
+                email: reviewer_email.clone(),
+                email_normalized: reviewer_email,
+                display_name: "Suspend Reviewer".to_string(),
+                role: domain_user::UserRole::Admin,
+                email_verified_at: OffsetDateTime::now_utc(),
+            })
+            .await
+            .expect("create reviewer user should succeed");
+
+        let owner_email = format!("{}@example.com", uniq("suspend-owner"));
+        let owner = repo
+            .create_user(app_auth::NewUserRecord {
+                username: uniq("suspend-owner"),
+                email: owner_email.clone(),
+                email_normalized: owner_email,
+                display_name: "Suspend Owner".to_string(),
+                role: domain_user::UserRole::Seller,
+                email_verified_at: OffsetDateTime::now_utc(),
+            })
+            .await
+            .expect("create owner user should succeed");
+
+        let asset = repo
+            .create_asset(NewAssetInput {
+                owner_user_id: owner.id,
+                title: "Suspend Target".to_string(),
+                slug: uniq("suspend-target"),
+                description: Some("asset for suspend audit test".to_string()),
+                category: Some("finance".to_string()),
+                tags: vec!["test".to_string()],
+            })
+            .await
+            .expect("create asset should succeed");
+
+        let request_id = format!("req-{}", Uuid::now_v7());
+        let correlation_id = format!("corr-{}", Uuid::now_v7());
+        let suspended = repo
+            .suspend_asset(
+                reviewer.id,
+                asset.id,
+                Some(request_id.clone()),
+                Some(correlation_id.clone()),
+            )
+            .await
+            .expect("suspend asset should succeed")
+            .expect("suspended asset should exist");
+        assert_eq!(suspended.status, "suspended");
+
+        let audit_row = sqlx::query(
+            "SELECT action, resource_type, resource_id, request_id, correlation_id FROM audit_logs WHERE request_id = $1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query audit_logs should succeed");
+        let action: String = audit_row.get("action");
+        let resource_type: String = audit_row.get("resource_type");
+        let resource_id: Uuid = audit_row.get("resource_id");
+        let logged_request_id: Option<String> = audit_row.get("request_id");
+        let logged_correlation_id: Option<String> = audit_row.get("correlation_id");
+        assert_eq!(action, "asset.suspended");
+        assert_eq!(resource_type, "asset");
+        assert_eq!(resource_id, asset.id);
+        assert_eq!(logged_request_id.as_deref(), Some(request_id.as_str()));
+        assert_eq!(
+            logged_correlation_id.as_deref(),
+            Some(correlation_id.as_str())
+        );
+
+        let auth_audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM auth_audit_logs WHERE event_type = 'asset.suspend' AND request_id = $1",
+        )
+        .bind(&request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query auth_audit_logs should succeed");
+        assert_eq!(auth_audit_count, 0);
+    }
+
+    #[tokio::test]
+    async fn start_review_moves_request_to_in_review_and_updates_asset() {
+        let (repo, pool) = setup().await;
+        let (_seller_id, admin_id, asset_id, version_id, review_request_id) =
+            seed_pending_review_case(&repo, &pool).await;
+
+        let started = repo
+            .start_review(
+                admin_id,
+                asset_id,
+                version_id,
+                Some(format!("req-{}", Uuid::now_v7())),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("start review should succeed")
+            .expect("start review should return row");
+        assert_eq!(started.review_status, "in_review");
+
+        let status: String = sqlx::query_scalar(
+            "SELECT review_status FROM data_assets WHERE id = $1",
+        )
+        .bind(asset_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load asset review_status");
+        assert_eq!(status, "in_review");
+
+        let started_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM asset_review_events WHERE review_request_id=$1 AND action='started'",
+        )
+        .bind(review_request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count started events");
+        assert_eq!(started_events, 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_review_marks_cancelled_and_writes_outbox() {
+        let (repo, pool) = setup().await;
+        let (seller_id, _admin_id, asset_id, _version_id, review_request_id) =
+            seed_pending_review_case(&repo, &pool).await;
+
+        let cancelled = repo
+            .cancel_review(
+                seller_id,
+                asset_id,
+                Some(format!("req-{}", Uuid::now_v7())),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("cancel review should succeed")
+            .expect("cancel review should return row");
+        assert_eq!(cancelled.review_status, "cancelled");
+
+        let row = sqlx::query(
+            "SELECT status, review_status, current_review_request_id FROM data_assets WHERE id=$1",
+        )
+        .bind(asset_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load updated asset");
+        let asset_status: String = row.get("status");
+        let review_status: Option<String> = row.get("review_status");
+        let current_review_request_id: Option<Uuid> = row.get("current_review_request_id");
+        assert_eq!(asset_status, "profile_ready");
+        assert_eq!(review_status.as_deref(), Some("cancelled"));
+        assert!(current_review_request_id.is_none());
+
+        let outbox_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM outbox_events WHERE event_type='asset.review.cancelled.v1' AND payload->>'review_request_id' = $1",
+        )
+        .bind(review_request_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("count cancel outbox events");
+        assert_eq!(outbox_count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_status_and_history_queries_return_expected_payload() {
+        let (repo, pool) = setup().await;
+        let (seller_id, _admin_id, asset_id, version_id, review_request_id) =
+            seed_pending_review_case(&repo, &pool).await;
+
+        let status = repo
+            .get_review_status(seller_id, asset_id)
+            .await
+            .expect("get review status should succeed")
+            .expect("review status should exist");
+        assert_eq!(status.asset_id, asset_id);
+        assert_eq!(status.asset_status, "pending_review");
+        assert!(status.review_version >= 1);
+        let current = status.current_review.expect("current review");
+        assert_eq!(current.review_request_id, review_request_id);
+        assert_eq!(current.status, "pending_review");
+
+        let history = repo
+            .list_review_history(seller_id, asset_id)
+            .await
+            .expect("list review history should succeed");
+        assert!(!history.is_empty());
+        assert_eq!(history[0].review_request_id, review_request_id);
+
+        let by_asset_version = repo
+            .get_review_record(asset_id, version_id)
+            .await
+            .expect("get by asset/version should succeed")
+            .expect("review record should exist");
+        let by_request_id = repo
+            .get_review_record_by_request_id(review_request_id)
+            .await
+            .expect("get by request id should succeed")
+            .expect("review by request id should exist");
+        assert_eq!(by_asset_version.id, by_request_id.id);
     }
 }

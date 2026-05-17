@@ -3,12 +3,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    AppAssetError, AppAssetResult, AssetEventPublisher, AssetFileSummary, AssetRepository,
-    AssetSummary, AssetVersionSummary, CompleteAssetFileInput, CompleteUploadRequest,
-    CreateAssetRequest, CreateAssetVersionRequest, CreateUploadUrlRequest, IngestionJobSummary,
-    NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage, PiiMode,
-    PublicAssetSummary, QualityProfileSummary, RejectReviewRequest, RequestChangesReviewRequest,
-    ReviewRecordSummary, TableSummary, UpdateAssetRequest, UploadUrlResponse,
+    AppAssetError, AppAssetResult, ApproveReviewRequest, AssetEventPublisher, AssetFileSummary,
+    AssetRepository, AssetSummary, AssetVersionSummary, CompleteAssetFileInput,
+    CompleteUploadRequest, CreateAssetRequest, CreateAssetVersionRequest, CreateUploadUrlRequest,
+    IngestionJobSummary, NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage,
+    PiiMode, PublicAssetSummary, QualityProfileSummary, RejectReviewRequest,
+    RequestChangesReviewRequest, ReviewHistoryResponse, ReviewRecordSummary, ReviewStatusSummary,
+    TableSummary, UpdateAssetRequest, UploadUrlResponse,
 };
 
 #[derive(Clone)]
@@ -419,11 +420,42 @@ impl AssetService {
             .ok_or(AppAssetError::NotFound)
     }
 
+    pub async fn get_review_by_request_id(
+        &self,
+        review_request_id: Uuid,
+    ) -> AppAssetResult<ReviewRecordSummary> {
+        self.repo
+            .get_review_record_by_request_id(review_request_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn start_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ReviewRecordSummary> {
+        self.repo
+            .start_review(
+                reviewer_user_id,
+                asset_id,
+                version_id,
+                request_id,
+                correlation_id,
+            )
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
     pub async fn approve_review(
         &self,
         reviewer_user_id: Uuid,
         asset_id: Uuid,
         version_id: Uuid,
+        req: ApproveReviewRequest,
         request_id: Option<String>,
         correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
@@ -433,7 +465,7 @@ impl AssetService {
                 reviewer_user_id,
                 asset_id,
                 version_id,
-                None,
+                req.comment,
                 request_id,
                 correlation_id,
             )
@@ -481,9 +513,27 @@ impl AssetService {
         request_id: Option<String>,
         correlation_id: Option<String>,
     ) -> AppAssetResult<ReviewRecordSummary> {
-        if req.change_requirements.trim().is_empty() {
+        if req.requirements.is_empty() {
             return Err(AppAssetError::InvalidInput(
-                "change_requirements is required".to_string(),
+                "requirements is required".to_string(),
+            ));
+        }
+        if req
+            .requirements
+            .iter()
+            .any(|item| item.field.trim().is_empty() || item.message.trim().is_empty())
+        {
+            return Err(AppAssetError::InvalidInput(
+                "requirements entries must include non-empty field and message".to_string(),
+            ));
+        }
+        if req
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.trim().is_empty())
+        {
+            return Err(AppAssetError::InvalidInput(
+                "reason must not be blank when provided".to_string(),
             ));
         }
         let out = self
@@ -493,7 +543,8 @@ impl AssetService {
                 asset_id,
                 version_id,
                 req.review_comment,
-                req.change_requirements,
+                req.reason,
+                req.requirements,
                 request_id,
                 correlation_id,
             )
@@ -506,9 +557,44 @@ impl AssetService {
         &self,
         reviewer_user_id: Uuid,
         asset_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<AssetSummary> {
         self.repo
-            .suspend_asset(reviewer_user_id, asset_id)
+            .suspend_asset(reviewer_user_id, asset_id, request_id, correlation_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn get_review_status(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<ReviewStatusSummary> {
+        self.repo
+            .get_review_status(owner_user_id, asset_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn get_review_history(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<ReviewHistoryResponse> {
+        let items = self.repo.list_review_history(owner_user_id, asset_id).await?;
+        Ok(ReviewHistoryResponse { asset_id, items })
+    }
+
+    pub async fn cancel_review(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<ReviewRecordSummary> {
+        self.repo
+            .cancel_review(owner_user_id, asset_id, request_id, correlation_id)
             .await?
             .ok_or(AppAssetError::NotFound)
     }
@@ -564,7 +650,10 @@ mod tests {
     use std::sync::Mutex;
     use time::OffsetDateTime;
 
-    use crate::{FileUploadedEventInput, PresignedUpload, StorageObjectHead};
+    use crate::{
+        ChangeRequirementItem, FileUploadedEventInput, PresignedUpload, ReviewHistoryItem,
+        ReviewStatusCurrent, StorageObjectHead,
+    };
     use async_trait::async_trait;
 
     use super::*;
@@ -574,9 +663,10 @@ mod tests {
         quality_profile_call: Mutex<Option<(Uuid, Uuid, Uuid)>>,
         quality_profile_response: Mutex<Option<Option<QualityProfileSummary>>>,
         create_asset_called: Mutex<Option<(Uuid, CreateAssetRequest)>>,
+        create_file_for_upload_error: Mutex<Option<AppAssetError>>,
         get_asset_by_owner_response: Mutex<Option<Option<AssetSummary>>>,
         get_asset_by_slug_response: Mutex<Option<Option<PublicAssetSummary>>>,
-        approve_review_called: Mutex<Option<(Uuid, Uuid, Uuid)>>,
+        approve_review_called: Mutex<Option<(Uuid, Uuid, Uuid, Option<String>)>>,
         reject_review_called: Mutex<Option<(Uuid, Uuid, Uuid, String)>>,
         list_public_assets_response: Mutex<Option<Vec<PublicAssetSummary>>>,
         list_files_response: Mutex<Option<Vec<AssetFileSummary>>>,
@@ -754,6 +844,14 @@ mod tests {
             &self,
             _input: NewAssetFileInput,
         ) -> AppAssetResult<AssetFileSummary> {
+            if let Some(err) = self
+                .create_file_for_upload_error
+                .lock()
+                .expect("lock")
+                .take()
+            {
+                return Err(err);
+            }
             Ok(mk_file(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()))
         }
         async fn get_file_by_owner(
@@ -935,6 +1033,44 @@ mod tests {
                 created_at: now(),
             }))
         }
+        async fn get_review_record_by_request_id(
+            &self,
+            _review_request_id: Uuid,
+        ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id: Uuid::now_v7(),
+                version_id: Uuid::now_v7(),
+                reviewer_user_id: Uuid::now_v7(),
+                review_status: "pending_review".to_string(),
+                review_comment: None,
+                rejection_reason: None,
+                submitted_at: Some(now()),
+                reviewed_at: None,
+                created_at: now(),
+            }))
+        }
+        async fn start_review(
+            &self,
+            _reviewer_user_id: Uuid,
+            asset_id: Uuid,
+            version_id: Uuid,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
+        ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id,
+                version_id,
+                reviewer_user_id: Uuid::now_v7(),
+                review_status: "in_review".to_string(),
+                review_comment: None,
+                rejection_reason: None,
+                submitted_at: Some(now()),
+                reviewed_at: None,
+                created_at: now(),
+            }))
+        }
         async fn approve_review(
             &self,
             reviewer_user_id: Uuid,
@@ -945,7 +1081,7 @@ mod tests {
             _correlation_id: Option<String>,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
             *self.approve_review_called.lock().expect("lock") =
-                Some((reviewer_user_id, asset_id, version_id));
+                Some((reviewer_user_id, asset_id, version_id, comment.clone()));
             Ok(Some(ReviewRecordSummary {
                 id: Uuid::now_v7(),
                 asset_id,
@@ -994,17 +1130,20 @@ mod tests {
             asset_id: Uuid,
             version_id: Uuid,
             comment: Option<String>,
-            change_requirements: String,
+            reason: Option<String>,
+            change_requirements: Vec<ChangeRequirementItem>,
             _request_id: Option<String>,
             _correlation_id: Option<String>,
         ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+            let first_requirement_message =
+                change_requirements.first().map(|item| item.message.clone());
             Ok(Some(ReviewRecordSummary {
                 id: Uuid::now_v7(),
                 asset_id,
                 version_id,
                 reviewer_user_id,
                 review_status: "changes_requested".to_string(),
-                review_comment: comment.or(Some(change_requirements)),
+                review_comment: reason.or(comment).or(first_requirement_message),
                 rejection_reason: None,
                 submitted_at: Some(now()),
                 reviewed_at: Some(now()),
@@ -1015,8 +1154,65 @@ mod tests {
             &self,
             _: Uuid,
             asset_id: Uuid,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
         ) -> AppAssetResult<Option<AssetSummary>> {
             Ok(Some(mk_asset_summary(Uuid::now_v7(), asset_id)))
+        }
+        async fn get_review_status(
+            &self,
+            _owner_user_id: Uuid,
+            asset_id: Uuid,
+        ) -> AppAssetResult<Option<ReviewStatusSummary>> {
+            Ok(Some(ReviewStatusSummary {
+                asset_id,
+                asset_status: "pending_review".to_string(),
+                review_status: Some("pending_review".to_string()),
+                review_version: 1,
+                current_review: Some(ReviewStatusCurrent {
+                    review_request_id: Uuid::now_v7(),
+                    status: "pending_review".to_string(),
+                    review_round: 1,
+                    submitted_at: now(),
+                    reviewer_id: None,
+                    decided_at: None,
+                    decision_reason: None,
+                }),
+            }))
+        }
+        async fn list_review_history(
+            &self,
+            _owner_user_id: Uuid,
+            _asset_id: Uuid,
+        ) -> AppAssetResult<Vec<ReviewHistoryItem>> {
+            Ok(vec![ReviewHistoryItem {
+                review_request_id: Uuid::now_v7(),
+                review_round: 1,
+                status: "pending_review".to_string(),
+                submitted_at: now(),
+                decided_at: None,
+                decision_reason: None,
+            }])
+        }
+        async fn cancel_review(
+            &self,
+            _owner_user_id: Uuid,
+            asset_id: Uuid,
+            _request_id: Option<String>,
+            _correlation_id: Option<String>,
+        ) -> AppAssetResult<Option<ReviewRecordSummary>> {
+            Ok(Some(ReviewRecordSummary {
+                id: Uuid::now_v7(),
+                asset_id,
+                version_id: Uuid::now_v7(),
+                reviewer_user_id: Uuid::now_v7(),
+                review_status: "cancelled".to_string(),
+                review_comment: Some("cancelled by seller".to_string()),
+                rejection_reason: None,
+                submitted_at: Some(now()),
+                reviewed_at: Some(now()),
+                created_at: now(),
+            }))
         }
         async fn list_public_assets(&self) -> AppAssetResult<Vec<PublicAssetSummary>> {
             Ok(self
@@ -1427,7 +1623,14 @@ mod tests {
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
         let out = svc
-            .approve_review(reviewer, asset, version, None, None)
+            .approve_review(
+                reviewer,
+                asset,
+                version,
+                ApproveReviewRequest { comment: None },
+                None,
+                None,
+            )
             .await
             .expect("approve review");
         assert_eq!(out.review_status, "approved");
@@ -1438,7 +1641,7 @@ mod tests {
             .expect("lock")
             .take()
             .expect("called");
-        assert_eq!(call, (reviewer, asset, version));
+        assert_eq!(call, (reviewer, asset, version, None));
     }
 
     #[tokio::test]
@@ -1503,7 +1706,8 @@ mod tests {
                 Uuid::now_v7(),
                 RequestChangesReviewRequest {
                     review_comment: None,
-                    change_requirements: "  ".to_string(),
+                    reason: None,
+                    requirements: vec![],
                 },
                 None,
                 None,
@@ -1523,7 +1727,11 @@ mod tests {
                 Uuid::now_v7(),
                 RequestChangesReviewRequest {
                     review_comment: Some("please revise".to_string()),
-                    change_requirements: "missing null policy".to_string(),
+                    reason: Some("quality checks failed".to_string()),
+                    requirements: vec![ChangeRequirementItem {
+                        field: "quality.null_policy".to_string(),
+                        message: "missing null policy".to_string(),
+                    }],
                 },
                 None,
                 None,
@@ -1531,6 +1739,58 @@ mod tests {
             .await
             .expect("request changes");
         assert_eq!(out.review_status, "changes_requested");
+        assert_eq!(
+            out.review_comment,
+            Some("quality checks failed".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn request_changes_requires_non_empty_requirement_fields() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .request_changes_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                RequestChangesReviewRequest {
+                    review_comment: None,
+                    reason: Some("please revise metadata".to_string()),
+                    requirements: vec![ChangeRequirementItem {
+                        field: "  ".to_string(),
+                        message: "provide data source details".to_string(),
+                    }],
+                },
+                None,
+                None,
+            )
+            .await
+            .expect_err("blank requirement field should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn request_changes_rejects_blank_reason_when_provided() {
+        let svc = svc(Arc::new(RepoMock::default()));
+        let err = svc
+            .request_changes_review(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                RequestChangesReviewRequest {
+                    review_comment: None,
+                    reason: Some("   ".to_string()),
+                    requirements: vec![ChangeRequirementItem {
+                        field: "metadata.description".to_string(),
+                        message: "provide data source details".to_string(),
+                    }],
+                },
+                None,
+                None,
+            )
+            .await
+            .expect_err("blank reason should fail");
+        assert!(matches!(err, AppAssetError::InvalidInput(_)));
     }
 
     #[tokio::test]
@@ -1612,6 +1872,35 @@ mod tests {
             .await
             .expect_err("blank filename should fail");
         assert!(matches!(err, AppAssetError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn create_upload_url_returns_conflict_when_version_already_has_upload() {
+        let repo = RepoMock::default();
+        repo.create_file_for_upload_error
+            .lock()
+            .expect("lock")
+            .replace(AppAssetError::Conflict(
+                "upload already exists for this asset version".to_string(),
+            ));
+        let svc = svc(Arc::new(repo));
+        let err = svc
+            .create_upload_url(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                CreateUploadUrlRequest {
+                    original_filename: "data.csv".to_string(),
+                    declared_mime: Some("text/csv".to_string()),
+                    file_role: Some("source".to_string()),
+                },
+            )
+            .await
+            .expect_err("duplicate upload should return conflict");
+        assert!(matches!(
+            err,
+            AppAssetError::Conflict(msg) if msg == "upload already exists for this asset version"
+        ));
     }
 
     #[test]
@@ -1810,7 +2099,16 @@ mod tests {
         let asset = Uuid::now_v7();
         let version = Uuid::now_v7();
         let out = svc
-            .approve_review(reviewer, asset, version, None, None)
+            .approve_review(
+                reviewer,
+                asset,
+                version,
+                ApproveReviewRequest {
+                    comment: Some("looks good".to_string()),
+                },
+                None,
+                None,
+            )
             .await
             .expect("approve review");
         assert_eq!(out.review_status, "approved");
@@ -1821,7 +2119,15 @@ mod tests {
             .expect("lock")
             .take()
             .expect("called");
-        assert_eq!(call, (reviewer, asset, version));
+        assert_eq!(
+            call,
+            (
+                reviewer,
+                asset,
+                version,
+                Some("looks good".to_string())
+            )
+        );
     }
 
     #[tokio::test]

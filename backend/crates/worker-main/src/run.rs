@@ -424,16 +424,16 @@ fn build_handler_registry_state(
         )))
         .map_err(anyhow::Error::msg)?;
     registry
-        .register(Arc::new(AuditAppendRequestedHandler))
+        .register(Arc::new(AuditAppendRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
     registry
-        .register(Arc::new(ChainAnchorRequestedHandler))
+        .register(Arc::new(ChainAnchorRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
     registry
-        .register(Arc::new(QualityProfileRequestedHandler))
+        .register(Arc::new(QualityProfileRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
     registry
-        .register(Arc::new(FileScanRequestedHandler))
+        .register(Arc::new(FileScanRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(DataAssetFileUploadedHandler::new(
@@ -639,25 +639,26 @@ mod tests {
     fn default_registry_contract_subjects_match() {
         let mut registry = HandlerRegistry::default();
         registry
-            .register(std::sync::Arc::new(app_worker::EmailSendRequestedHandler))
-            .expect("register email");
-        registry
-            .register(std::sync::Arc::new(super::AuditAppendRequestedHandler))
+            .register(std::sync::Arc::new(
+                super::AuditAppendRequestedHandler::default(),
+            ))
             .expect("register audit");
         registry
-            .register(std::sync::Arc::new(super::ChainAnchorRequestedHandler))
+            .register(std::sync::Arc::new(
+                super::ChainAnchorRequestedHandler::default(),
+            ))
             .expect("register chain");
         registry
-            .register(std::sync::Arc::new(super::QualityProfileRequestedHandler))
+            .register(std::sync::Arc::new(
+                super::QualityProfileRequestedHandler::default(),
+            ))
             .expect("register quality");
         registry
-            .register(std::sync::Arc::new(super::FileScanRequestedHandler))
+            .register(std::sync::Arc::new(
+                super::FileScanRequestedHandler::default(),
+            ))
             .expect("register file");
 
-        assert_eq!(
-            registry.find_by_subject("hermes.dev.email.send.v1").len(),
-            1
-        );
         assert_eq!(
             registry.find_by_subject("hermes.dev.audit.append.v1").len(),
             1

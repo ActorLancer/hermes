@@ -54,6 +54,8 @@ pub struct DecisionLogInput {
     pub resource_id: Option<Uuid>,
     pub request_id: Option<String>,
     pub correlation_id: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
     pub metadata: Value,
 }
 

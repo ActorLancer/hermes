@@ -272,16 +272,25 @@ pub async fn get_notification_preferences(
     .await?;
     let row = sqlx::query(
         r#"
-        INSERT INTO notification_preferences(user_id, asset_review_email_enabled, asset_review_in_app_enabled, system_email_enabled, created_at, updated_at)
-        VALUES ($1, true, true, true, NOW(), NOW())
-        ON CONFLICT (user_id) DO UPDATE SET updated_at = notification_preferences.updated_at
-        RETURNING asset_review_email_enabled, asset_review_in_app_enabled, system_email_enabled
+        SELECT asset_review_email_enabled, asset_review_in_app_enabled, system_email_enabled
+        FROM notification_preferences
+        WHERE user_id = $1
+        LIMIT 1
         "#,
     )
     .bind(user.user_id)
-    .fetch_one(sqlx_pool(&state)?)
+    .fetch_optional(sqlx_pool(&state)?)
     .await
     .map_err(|_| ApiError::InternalServerError)?;
+
+    let defaults = NotificationPreferencesDto {
+        asset_review_email_enabled: true,
+        asset_review_in_app_enabled: true,
+        system_email_enabled: true,
+    };
+    let Some(row) = row else {
+        return Ok(Json(defaults));
+    };
 
     Ok(Json(NotificationPreferencesDto {
         asset_review_email_enabled: row
@@ -305,7 +314,7 @@ pub async fn update_notification_preferences(
     require_permission(
         &state,
         &user,
-        "notification:mark_read_own",
+        "notification:manage_preferences_own",
         ResourceKind::Notification,
         None,
     )

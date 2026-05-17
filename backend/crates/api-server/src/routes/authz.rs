@@ -115,6 +115,9 @@ async fn require_permission(
             },
             context: None,
             request_id,
+            correlation_id: None,
+            ip_address: None,
+            user_agent: None,
         })
         .await
         .map_err(map_authz_error)

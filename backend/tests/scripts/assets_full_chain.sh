@@ -112,6 +112,11 @@ FILE_ID="$(body_of "$raw" | jq -r '.file_id')"
 UPLOAD_URL="$(body_of "$raw" | jq -r '.upload_url')"
 info "file_id=$FILE_ID presigned_url obtained"
 
+raw_dup="$(request POST "/api/v1/seller/assets/$ASSET_ID/versions/$VERSION_ID/files/upload-url" \
+  "$(jq -n '{original_filename:"test-duplicate.csv",file_ext:"csv",declared_mime:"text/csv",size_bytes:42}')" \
+  "$TOKEN")"
+assert_status "$(status_of "$raw_dup")" 409 "duplicate upload URL for same asset version"
+
 # ── 5) Complete Upload ───────────────────────────────────────────────
 raw="$(request POST "/api/v1/seller/assets/$ASSET_ID/versions/$VERSION_ID/files/$FILE_ID/complete" \
   "$(jq -n '{sha256:"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",blake3:"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}')" \

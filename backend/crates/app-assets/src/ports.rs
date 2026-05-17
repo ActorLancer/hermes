@@ -3,8 +3,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    AppAssetResult, AssetFileSummary, AssetSummary, AssetVersionSummary, IngestionJobSummary,
-    PublicAssetSummary, QualityProfileSummary, ReviewRecordSummary, TableSummary,
+    AppAssetResult, AssetFileSummary, AssetSummary, AssetVersionSummary, ChangeRequirementItem,
+    IngestionJobSummary, PublicAssetSummary, QualityProfileSummary, ReviewHistoryItem,
+    ReviewRecordSummary, ReviewStatusSummary, TableSummary,
 };
 
 #[derive(Debug, Clone)]
@@ -179,6 +180,18 @@ pub trait AssetRepository: Send + Sync {
         asset_id: Uuid,
         version_id: Uuid,
     ) -> AppAssetResult<Option<ReviewRecordSummary>>;
+    async fn get_review_record_by_request_id(
+        &self,
+        review_request_id: Uuid,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>>;
+    async fn start_review(
+        &self,
+        reviewer_user_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>>;
     async fn approve_review(
         &self,
         reviewer_user_id: Uuid,
@@ -204,7 +217,8 @@ pub trait AssetRepository: Send + Sync {
         asset_id: Uuid,
         version_id: Uuid,
         comment: Option<String>,
-        change_requirements: String,
+        reason: Option<String>,
+        change_requirements: Vec<ChangeRequirementItem>,
         request_id: Option<String>,
         correlation_id: Option<String>,
     ) -> AppAssetResult<Option<ReviewRecordSummary>>;
@@ -212,7 +226,26 @@ pub trait AssetRepository: Send + Sync {
         &self,
         reviewer_user_id: Uuid,
         asset_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppAssetResult<Option<AssetSummary>>;
+    async fn get_review_status(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Option<ReviewStatusSummary>>;
+    async fn list_review_history(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+    ) -> AppAssetResult<Vec<ReviewHistoryItem>>;
+    async fn cancel_review(
+        &self,
+        owner_user_id: Uuid,
+        asset_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppAssetResult<Option<ReviewRecordSummary>>;
 
     async fn list_public_assets(&self) -> AppAssetResult<Vec<PublicAssetSummary>>;
     async fn get_public_quality_summary(

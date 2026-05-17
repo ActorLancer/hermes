@@ -673,13 +673,15 @@ impl AuthzRepository for PgAuthzRepository {
                 actor_user_id, actor_roles, action,
                 resource_kind, resource_id,
                 request_id, correlation_id,
+                ip_address, user_agent,
                 metadata, created_at
             ) VALUES (
                 $1, $2::authz_decision, $3, $4,
                 $5, $6, $7,
                 $8, $9,
                 $10, $11,
-                $12, now()
+                $12::inet, $13,
+                $14, now()
             )
             "#,
         )
@@ -694,6 +696,8 @@ impl AuthzRepository for PgAuthzRepository {
         .bind(input.resource_id)
         .bind(input.request_id)
         .bind(input.correlation_id)
+        .bind(input.ip_address)
+        .bind(input.user_agent)
         .bind(input.metadata)
         .execute(&self.pool)
         .await
@@ -958,13 +962,15 @@ mod tests {
             resource_id: Some(resource_id),
             request_id: Some(request_id.clone()),
             correlation_id: Some("corr-1".to_string()),
+            ip_address: Some("127.0.0.1".to_string()),
+            user_agent: Some("repo-tests".to_string()),
             metadata: serde_json::json!({"source":"test"}),
         })
         .await
         .expect("insert decision log");
 
         let row = sqlx::query(
-            "SELECT decision::text, reason_code, actor_user_id, action, resource_id, request_id FROM authz_decision_logs WHERE request_id = $1 ORDER BY created_at DESC LIMIT 1",
+            "SELECT decision::text, reason_code, actor_user_id, action, resource_id, request_id, correlation_id, ip_address::text AS ip_address, user_agent FROM authz_decision_logs WHERE request_id = $1 ORDER BY created_at DESC LIMIT 1",
         )
         .bind(&request_id)
         .fetch_one(&repo.pool)
@@ -974,9 +980,19 @@ mod tests {
         let decision: String = row.get("decision");
         let reason_code: Option<String> = row.get("reason_code");
         let action: String = row.get("action");
+        let correlation_id: Option<String> = row.get("correlation_id");
+        let ip_address: Option<String> = row.get("ip_address");
+        let user_agent: Option<String> = row.get("user_agent");
         assert_eq!(decision, "deny");
         assert_eq!(reason_code.as_deref(), Some("resource_owner_mismatch"));
         assert_eq!(action, "asset:update_own");
+        assert_eq!(correlation_id.as_deref(), Some("corr-1"));
+        assert!(
+            ip_address
+                .as_deref()
+                .is_some_and(|value| value.starts_with("127.0.0.1"))
+        );
+        assert_eq!(user_agent.as_deref(), Some("repo-tests"));
     }
 
     #[tokio::test]

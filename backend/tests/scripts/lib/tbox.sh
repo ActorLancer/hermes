@@ -37,6 +37,11 @@ tbox_pick_inbox() {
   jq -r ".[$idx].data.id + \"|\" + .[$idx].data.email_address" "$TB_MAIL_MSG_JSON"
 }
 
+tbox_pick_inbox_by_email() {
+  local email="$1"
+  jq -r --arg e "$email" '.[] | select(.data.email_address == $e) | (.data.id + "|" + .data.email_address)' "$TB_MAIL_MSG_JSON" | head -n1
+}
+
 tbox_use_inbox() {
   local idx="${1:-0}"
   local pair
@@ -45,9 +50,21 @@ tbox_use_inbox() {
   export TEST_EMAIL="${pair##*|}"
 }
 
+tbox_use_inbox_email() {
+  local email="$1"
+  local pair
+  pair="$(tbox_pick_inbox_by_email "$email")"
+  if [[ -z "$pair" ]]; then
+    echo "tbox inbox not found for email: $email" >&2
+    return 1
+  fi
+  export TEST_INBOX_ID="${pair%%|*}"
+  export TEST_EMAIL="${pair##*|}"
+}
+
 tbox_clean_inbox() {
   local inbox_id="$1"
-  _tbox inbox clean "$inbox_id" >/dev/null
+  _tbox inbox clean "$inbox_id" >/dev/null 2>&1 || true
 }
 
 tbox_extract_code() {
@@ -59,12 +76,32 @@ tbox_extract_code() {
   local waited=0
   while (( waited < timeout )); do
     local out code
-    local args=(email extract "$inbox_id")
-    [[ -n "$pattern" ]] && args+=(--pattern "$pattern")
-    [[ -n "$subject_contains" ]] && args+=(--subject-contains "$subject_contains")
-    [[ "$since_unix" != "0" ]] && args+=(--since-unix "$since_unix")
-    out="$(_tbox "${args[@]}" 2>/dev/null || true)"
-    code="$(echo "$out" | jq -r '.data.code // empty' 2>/dev/null || true)"
+    local args=()
+    local target="$inbox_id"
+    if [[ "$target" != *"@"* && -n "${TEST_EMAIL:-}" ]]; then
+      target="$TEST_EMAIL"
+    fi
+    code=""
+    if [[ "${TBOX_FORCE_MAILPIT:-0}" != "1" ]]; then
+      args=(email extract "$target")
+      [[ -n "$pattern" ]] && args+=(--pattern "$pattern")
+      out="$(_tbox "${args[@]}" 2>/dev/null || true)"
+      code="$(echo "$out" | jq -r '.data.code // empty' 2>/dev/null || true)"
+      if [[ -n "$code" && "$code" != "null" ]]; then
+        local created_iso created_unix subj
+        created_iso="$(echo "$out" | jq -r '.data.email.created_at // .data.created_at // empty' 2>/dev/null || true)"
+        subj="$(echo "$out" | jq -r '.data.email.subject // .data.subject // empty' 2>/dev/null || true)"
+        if [[ "$since_unix" != "0" && -n "$created_iso" ]]; then
+          created_unix="$(date -d "$created_iso" +%s 2>/dev/null || true)"
+          if [[ -n "$created_unix" && "$created_unix" -lt "$since_unix" ]]; then
+            code=""
+          fi
+        fi
+        if [[ -n "$code" && -n "$subject_contains" && -n "$subj" && "$subj" != *"$subject_contains"* ]]; then
+          code=""
+        fi
+      fi
+    fi
     if [[ -n "$code" && "$code" != "null" ]]; then
       echo "$code"
       return 0
@@ -73,9 +110,6 @@ tbox_extract_code() {
     if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-1}" == "1" && -n "${TEST_EMAIL:-}" ]]; then
       local mid body_txt mcode q created_iso created_unix
       q="to:${TEST_EMAIL}"
-      if [[ -n "$subject_contains" ]]; then
-        q="${q} ${subject_contains}"
-      fi
       mid="$(
         curl --noproxy '*' -sS --get --data-urlencode "query=${q}" "http://localhost:8025/api/v1/search" \
         | jq -r '.messages[0].ID // empty' 2>/dev/null || true
@@ -108,7 +142,11 @@ tbox_extract_code() {
 
 tbox_latest_email() {
   local inbox_id="$1"
-  _tbox email latest "$inbox_id"
+  local target="$inbox_id"
+  if [[ "$target" != *"@"* && -n "${TEST_EMAIL:-}" ]]; then
+    target="$TEST_EMAIL"
+  fi
+  _tbox email latest "$target"
 }
 
 tbox_solve_captcha_base64() {

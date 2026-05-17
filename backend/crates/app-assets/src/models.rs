@@ -48,9 +48,22 @@ pub struct RejectReviewRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApproveReviewRequest {
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RequestChangesReviewRequest {
     pub review_comment: Option<String>,
-    pub change_requirements: String,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub requirements: Vec<ChangeRequirementItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ChangeRequirementItem {
+    pub field: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -183,6 +196,42 @@ pub struct ReviewRecordSummary {
     pub submitted_at: Option<OffsetDateTime>,
     pub reviewed_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReviewStatusCurrent {
+    pub review_request_id: Uuid,
+    pub status: String,
+    pub review_round: i32,
+    pub submitted_at: OffsetDateTime,
+    pub reviewer_id: Option<Uuid>,
+    pub decided_at: Option<OffsetDateTime>,
+    pub decision_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReviewStatusSummary {
+    pub asset_id: Uuid,
+    pub asset_status: String,
+    pub review_status: Option<String>,
+    pub review_version: i64,
+    pub current_review: Option<ReviewStatusCurrent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReviewHistoryItem {
+    pub review_request_id: Uuid,
+    pub review_round: i32,
+    pub status: String,
+    pub submitted_at: OffsetDateTime,
+    pub decided_at: Option<OffsetDateTime>,
+    pub decision_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReviewHistoryResponse {
+    pub asset_id: Uuid,
+    pub items: Vec<ReviewHistoryItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

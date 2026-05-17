@@ -315,7 +315,12 @@ impl DefaultAuthorizationService {
             resource_kind: Some(req.resource.kind.as_str().to_string()),
             resource_id: req.resource.id,
             request_id: req.request_id.clone(),
-            correlation_id: None,
+            correlation_id: req
+                .correlation_id
+                .clone()
+                .or_else(|| req.request_id.clone()),
+            ip_address: req.ip_address.clone(),
+            user_agent: req.user_agent.clone(),
             metadata: json!({}),
         };
 
@@ -758,6 +763,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -783,6 +791,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -822,6 +833,9 @@ mod tests {
                     metadata: Value::Null,
                 }),
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -861,6 +875,9 @@ mod tests {
                     metadata: Value::Null,
                 }),
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -899,6 +916,9 @@ mod tests {
                     metadata: Value::Null,
                 }),
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -938,6 +958,9 @@ mod tests {
                     metadata: Value::Null,
                 }),
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -963,6 +986,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -1104,6 +1130,9 @@ mod tests {
                     metadata: Value::Null,
                 }),
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should not error");
@@ -1153,6 +1182,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should succeed");
@@ -1194,6 +1226,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect_err("require should error on missing permission");
@@ -1238,6 +1273,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect_err("no actor should be an error");
@@ -1275,6 +1313,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect_err("blank action should error");
@@ -1316,6 +1357,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should succeed (deny decision, not error)");
@@ -1365,6 +1409,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should succeed (deny decision)");
@@ -1402,6 +1449,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should succeed (deny decision)");
@@ -1439,6 +1489,9 @@ mod tests {
                 },
                 context: None,
                 request_id: None,
+                correlation_id: None,
+                ip_address: None,
+                user_agent: None,
             })
             .await
             .expect("can should succeed");

@@ -596,7 +596,7 @@ admin 不应该：
 ## 1. 卖家提交审核
 
 ```http
-POST /api/v1/assets/{asset_id}/review-submissions
+POST /api/v1/seller/assets/{asset_id}/versions/{version_id}/submit-review
 Authorization: Bearer <token>
 Idempotency-Key: <uuid>
 ```
@@ -738,7 +738,7 @@ GET /api/v1/admin/reviews/assets/{review_request_id}
 ## 6. 管理员通过审核
 
 ```http
-POST /api/v1/admin/reviews/assets/{review_request_id}/approve
+POST /api/v1/admin/assets/{asset_id}/versions/{version_id}/approve
 ```
 
 请求体：
@@ -765,7 +765,7 @@ POST /api/v1/admin/reviews/assets/{review_request_id}/approve
 ## 7. 管理员拒绝审核
 
 ```http
-POST /api/v1/admin/reviews/assets/{review_request_id}/reject
+POST /api/v1/admin/assets/{asset_id}/versions/{version_id}/reject
 ```
 
 请求体：
@@ -1488,14 +1488,14 @@ api-server/src/routes/notifications.rs
 接入：
 
 ```text
-/api/v1/assets/{asset_id}/review-submissions
+/api/v1/seller/assets/{asset_id}/versions/{version_id}/submit-review
 /api/v1/assets/{asset_id}/review-status
 /api/v1/assets/{asset_id}/review-history
 
 /api/v1/admin/reviews/assets
 /api/v1/admin/reviews/assets/{review_request_id}
-/api/v1/admin/reviews/assets/{review_request_id}/approve
-/api/v1/admin/reviews/assets/{review_request_id}/reject
+/api/v1/admin/assets/{asset_id}/versions/{version_id}/approve
+/api/v1/admin/assets/{asset_id}/versions/{version_id}/reject
 /api/v1/admin/reviews/assets/{review_request_id}/request-changes
 
 /api/v1/notifications

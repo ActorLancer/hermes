@@ -65,7 +65,8 @@ fn next_email_retry_state(attempts: i32, max_attempts: i32) -> (&'static str, i6
     } else {
         "retry_scheduled"
     };
-    let backoff_seconds = 30_i64 * (next_attempts.max(1) as i64);
+    let exp = (next_attempts - 1).clamp(0, 8) as u32;
+    let backoff_seconds = 30_i64 * (2_i64.pow(exp));
     (status, backoff_seconds, permanent)
 }
 
@@ -203,6 +204,9 @@ impl ReviewNotificationHandler {
                 id, user_id, notification_type, title, body, status, payload,
                 related_resource_type, related_resource_id, created_at
             ) VALUES ($1, $2, $3, $4, $5, 'unread', $6, 'asset_review', $7, NOW())
+            ON CONFLICT (user_id, notification_type, related_resource_type, related_resource_id)
+            WHERE related_resource_type = 'asset_review' AND related_resource_id IS NOT NULL
+            DO NOTHING
             "#,
         )
         .bind(Uuid::now_v7())
@@ -824,7 +828,7 @@ mod tests {
 
         let (s2, b2, p2) = next_email_retry_state(4, 5);
         assert_eq!(s2, "failed");
-        assert_eq!(b2, 150);
+        assert_eq!(b2, 480);
         assert!(p2);
     }
 
