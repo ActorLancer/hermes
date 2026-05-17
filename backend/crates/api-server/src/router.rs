@@ -11,7 +11,9 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::{
     openapi::merged_openapi,
     routes::{
-        assets::{admin_assets_router, public_assets_router, review_assets_router, seller_assets_router},
+        assets::{
+            admin_assets_router, public_assets_router, review_assets_router, seller_assets_router,
+        },
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
         health::{live, ready},

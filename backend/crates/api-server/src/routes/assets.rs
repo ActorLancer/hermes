@@ -251,6 +251,7 @@ pub(crate) async fn require_permission(
     require_permission_with_request(state, user, action, kind, id, None, None, None, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn require_permission_with_request(
     state: &AppState,
     user: &app_auth::CurrentUser,

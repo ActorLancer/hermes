@@ -582,7 +582,10 @@ impl AssetService {
         owner_user_id: Uuid,
         asset_id: Uuid,
     ) -> AppAssetResult<ReviewHistoryResponse> {
-        let items = self.repo.list_review_history(owner_user_id, asset_id).await?;
+        let items = self
+            .repo
+            .list_review_history(owner_user_id, asset_id)
+            .await?;
         Ok(ReviewHistoryResponse { asset_id, items })
     }
 
@@ -2121,12 +2124,7 @@ mod tests {
             .expect("called");
         assert_eq!(
             call,
-            (
-                reviewer,
-                asset,
-                version,
-                Some("looks good".to_string())
-            )
+            (reviewer, asset, version, Some("looks good".to_string()))
         );
     }
 

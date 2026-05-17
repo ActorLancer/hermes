@@ -94,6 +94,30 @@ pub struct DlqWatcherConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S3ProxyMode {
+    Auto,
+    Inherit,
+    Direct,
+    Custom,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct S3NetworkConfig {
+    pub proxy_mode: S3ProxyMode,
+    pub proxy_url: Option<String>,
+    pub no_proxy: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct S3RetryConfig {
+    pub head_max_attempts: u32,
+    pub head_base_delay_ms: u64,
+    pub head_max_delay_ms: u64,
+    pub head_jitter: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct S3Config {
     pub endpoint: String,
     pub region: String,
@@ -104,6 +128,8 @@ pub struct S3Config {
     pub bucket_samples: String,
     pub bucket_quality_reports: String,
     pub bucket_exports: String,
+    pub network: S3NetworkConfig,
+    pub retry: S3RetryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]

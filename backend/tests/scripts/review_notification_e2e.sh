@@ -6,9 +6,11 @@ PG_URL="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
 SELLER_USERNAME="${SELLER_USERNAME:-}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-}"
 SELLER_TEST_INBOX_ID="${SELLER_TEST_INBOX_ID:-}"
+SELLER_EMAIL="${SELLER_EMAIL:-1507964109@qq.com}"
 ADMIN_USERNAME="${ADMIN_USERNAME:-}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 ADMIN_TEST_INBOX_ID="${ADMIN_TEST_INBOX_ID:-}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-2756865549@qq.com}"
 
 CURL=(curl --noproxy '*' -sS)
 RED='\033[0;31m'; GREEN='\033[0;32m'; NC='\033[0m'
@@ -17,8 +19,25 @@ fail() { echo -e "${RED}[FAIL]${NC} $1"; exit 1; }
 info() { echo "  [INFO] $1"; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="${SCRIPT_DIR}/../../.env"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/tbox.sh"
+
+if [[ -f "$ENV_FILE" ]]; then
+  _env_val() { grep "^${1}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs; }
+  ADMIN_USERNAME="${ADMIN_USERNAME:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_USERNAME)}"
+  ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD)}"
+  ADMIN_EMAIL="${ADMIN_EMAIL:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_EMAIL)}"
+fi
+
+mailbox_target_for_email() {
+  local email="$1"
+  if tbox_use_inbox_email "$email" >/dev/null 2>&1; then
+    echo "$TEST_INBOX_ID"
+  else
+    echo "$email"
+  fi
+}
 
 request() {
   local method="$1" path="$2" data="${3:-}" auth="${4:-}" extra_header="${5:-}"
@@ -54,8 +73,20 @@ login_token() {
   body_of "$verify" | jq -r '.access_token'
 }
 
-[[ -n "$SELLER_USERNAME" && -n "$SELLER_PASSWORD" && -n "$SELLER_TEST_INBOX_ID" ]] || fail "missing seller login envs"
-[[ -n "$ADMIN_USERNAME" && -n "$ADMIN_PASSWORD" && -n "$ADMIN_TEST_INBOX_ID" ]] || fail "missing admin login envs"
+# 开箱即跑模式：缺少任一登录参数时，直接委托 full_chain 脚本完成完整流转验证。
+if [[ -z "$SELLER_USERNAME" || -z "$SELLER_PASSWORD" || -z "$SELLER_TEST_INBOX_ID" || -z "$ADMIN_USERNAME" || -z "$ADMIN_PASSWORD" || -z "$ADMIN_TEST_INBOX_ID" ]]; then
+  info "missing explicit login envs, fallback to review_notification_full_chain_e2e.sh"
+  SELLER_EMAIL="$SELLER_EMAIL" ADMIN_EMAIL="$ADMIN_EMAIL" \
+    bash "$SCRIPT_DIR/review_notification_full_chain_e2e.sh"
+  exit 0
+fi
+
+if [[ "$SELLER_TEST_INBOX_ID" == "auto" ]]; then
+  SELLER_TEST_INBOX_ID="$(mailbox_target_for_email "$SELLER_EMAIL")"
+fi
+if [[ "$ADMIN_TEST_INBOX_ID" == "auto" ]]; then
+  ADMIN_TEST_INBOX_ID="$(mailbox_target_for_email "$ADMIN_EMAIL")"
+fi
 
 echo "=== Phase4 Review + Notification E2E ==="
 

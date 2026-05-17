@@ -376,6 +376,23 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("storage.s3.bucket_exports", "exports")
             .map_err(ConfigError::Build)?
+            .set_default("storage.s3.network.proxy_mode", "auto")
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.network.proxy_url", Option::<String>::None)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "storage.s3.network.no_proxy",
+                vec!["127.0.0.1", "localhost"],
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.retry.head_max_attempts", 4)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.retry.head_base_delay_ms", 80)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.retry.head_max_delay_ms", 800)
+            .map_err(ConfigError::Build)?
+            .set_default("storage.s3.retry.head_jitter", true)
+            .map_err(ConfigError::Build)?
             .set_default("smtp.mailpit_smtp_host_port", 1025)
             .map_err(ConfigError::Build)?
             .set_default("smtp.mailpit_web_host_port", 8025)
@@ -892,6 +909,25 @@ impl AppConfig {
             "storage.s3.bucket_quality_reports",
         )?;
         builder = override_if_set(builder, "S3_BUCKET_EXPORTS", "storage.s3.bucket_exports")?;
+        builder = override_if_set(builder, "S3_PROXY_MODE", "storage.s3.network.proxy_mode")?;
+        builder = override_if_set(builder, "S3_PROXY_URL", "storage.s3.network.proxy_url")?;
+        builder = override_if_set(builder, "S3_NO_PROXY", "storage.s3.network.no_proxy")?;
+        builder = override_if_set(
+            builder,
+            "S3_HEAD_MAX_ATTEMPTS",
+            "storage.s3.retry.head_max_attempts",
+        )?;
+        builder = override_if_set(
+            builder,
+            "S3_HEAD_BASE_DELAY_MS",
+            "storage.s3.retry.head_base_delay_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "S3_HEAD_MAX_DELAY_MS",
+            "storage.s3.retry.head_max_delay_ms",
+        )?;
+        builder = override_if_set(builder, "S3_HEAD_JITTER", "storage.s3.retry.head_jitter")?;
 
         builder = override_if_set(
             builder,
@@ -1298,6 +1334,47 @@ impl AppConfig {
             &self.storage.s3.bucket_quality_reports,
         )?;
         require_non_empty("storage.s3.bucket_exports", &self.storage.s3.bucket_exports)?;
+        if matches!(self.storage.s3.network.proxy_mode, S3ProxyMode::Custom) {
+            let proxy_url = self
+                .storage
+                .s3
+                .network
+                .proxy_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if proxy_url.is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "storage.s3.network.proxy_url",
+                    reason: "is required when proxy_mode=custom".to_string(),
+                });
+            }
+        }
+        if self.storage.s3.retry.head_max_attempts == 0 {
+            return Err(ConfigError::Validation {
+                field: "storage.s3.retry.head_max_attempts",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.storage.s3.retry.head_base_delay_ms == 0 {
+            return Err(ConfigError::Validation {
+                field: "storage.s3.retry.head_base_delay_ms",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.storage.s3.retry.head_max_delay_ms == 0 {
+            return Err(ConfigError::Validation {
+                field: "storage.s3.retry.head_max_delay_ms",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.storage.s3.retry.head_base_delay_ms > self.storage.s3.retry.head_max_delay_ms {
+            return Err(ConfigError::Validation {
+                field: "storage.s3.retry.head_base_delay_ms",
+                reason: "must be <= head_max_delay_ms".to_string(),
+            });
+        }
 
         require_port(
             "smtp.mailpit_smtp_host_port",

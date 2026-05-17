@@ -9,6 +9,7 @@ infra-config = { path = "../infra-config" }
 anyhow.workspace = true
 async-trait.workspace = true
 aws-sdk-s3.workspace = true
+aws-smithy-http-client = { version = "1.1.12", features = ["default-client", "rustls-aws-lc"] }
 serde_json.workspace = true
 sha2.workspace = true
 blake3.workspace = true
@@ -16,6 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 secrecy.workspace = true
 url = "2.5.7"
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

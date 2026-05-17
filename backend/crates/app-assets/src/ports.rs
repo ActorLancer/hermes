@@ -78,6 +78,7 @@ pub struct FileUploadedEventInput {
 }
 
 #[async_trait]
+#[allow(clippy::too_many_arguments)]
 pub trait AssetRepository: Send + Sync {
     async fn create_asset(&self, input: NewAssetInput) -> AppAssetResult<AssetSummary>;
     async fn list_assets_by_owner(&self, owner_user_id: Uuid) -> AppAssetResult<Vec<AssetSummary>>;

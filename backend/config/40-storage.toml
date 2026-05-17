@@ -19,3 +19,19 @@ bucket_data_assets = "hermes-raw"
 bucket_samples = "hermes-staging"
 bucket_quality_reports = "hermes-lakehouse"
 bucket_exports = "hermes-export"
+
+[storage.s3.network]
+# auto: local/minio endpoint direct connect, non-local inherits proxy env
+# inherit: always follow HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+# direct: always bypass proxy
+# custom: use proxy_url with optional no_proxy bypass list
+proxy_mode = "auto"
+proxy_url = ""
+no_proxy = ["127.0.0.1", "localhost", "dtp-minio"]
+
+[storage.s3.retry]
+# complete-upload head_object transient retry
+head_max_attempts = 4
+head_base_delay_ms = 80
+head_max_delay_ms = 800
+head_jitter = true
