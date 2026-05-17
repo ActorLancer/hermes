@@ -1520,12 +1520,22 @@ fn row_to_review_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewRe
 
 fn row_to_review_history_item(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewHistoryItem> {
     Ok(ReviewHistoryItem {
-        review_request_id: row.try_get("review_request_id").map_err(|_| AppAssetError::Internal)?,
-        review_round: row.try_get("review_round").map_err(|_| AppAssetError::Internal)?,
+        review_request_id: row
+            .try_get("review_request_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_round: row
+            .try_get("review_round")
+            .map_err(|_| AppAssetError::Internal)?,
         status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
-        submitted_at: row.try_get("submitted_at").map_err(|_| AppAssetError::Internal)?,
-        decided_at: row.try_get("decided_at").map_err(|_| AppAssetError::Internal)?,
-        decision_reason: row.try_get("decision_reason").map_err(|_| AppAssetError::Internal)?,
+        submitted_at: row
+            .try_get("submitted_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        decided_at: row
+            .try_get("decided_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        decision_reason: row
+            .try_get("decision_reason")
+            .map_err(|_| AppAssetError::Internal)?,
     })
 }
 
@@ -2254,7 +2264,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 $4, NOW(), $6, $7,
                 $8, $9, $10, $11, NOW(), NOW()
             )
-            RETURNING id, asset_id, asset_version_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
+            RETURNING id, asset_id, asset_version_id AS version_id, COALESCE(reviewer_id, submitted_by) AS reviewer_user_id,
                       status AS review_status, decision_reason AS review_comment, decision_reason AS rejection_reason,
                       submitted_at, decided_at AS reviewed_at, created_at
             "#,
@@ -2551,8 +2561,9 @@ impl AssetRepository for SqlxAuthRepositories {
         .map_err(map_asset_error)?;
 
         if let Some(ref review_row) = row {
-            let review_request_id: Uuid =
-                review_row.try_get("id").map_err(|_| AppAssetError::Internal)?;
+            let review_request_id: Uuid = review_row
+                .try_get("id")
+                .map_err(|_| AppAssetError::Internal)?;
             let review_round: i32 = review_row
                 .try_get("review_round")
                 .map_err(|_| AppAssetError::Internal)?;
@@ -3349,7 +3360,9 @@ impl AssetRepository for SqlxAuthRepositories {
             .transpose()?;
 
         Ok(Some(ReviewStatusSummary {
-            asset_id: row.try_get("asset_id").map_err(|_| AppAssetError::Internal)?,
+            asset_id: row
+                .try_get("asset_id")
+                .map_err(|_| AppAssetError::Internal)?,
             asset_status: row
                 .try_get("asset_status")
                 .map_err(|_| AppAssetError::Internal)?,
@@ -3431,7 +3444,9 @@ impl AssetRepository for SqlxAuthRepositories {
             return Ok(None);
         };
 
-        let review_request_id: Uuid = review_row.try_get("id").map_err(|_| AppAssetError::Internal)?;
+        let review_request_id: Uuid = review_row
+            .try_get("id")
+            .map_err(|_| AppAssetError::Internal)?;
         let version_id: Uuid = review_row
             .try_get("asset_version_id")
             .map_err(|_| AppAssetError::Internal)?;
@@ -4490,13 +4505,12 @@ mod tests {
             .expect("start review should return row");
         assert_eq!(started.review_status, "in_review");
 
-        let status: String = sqlx::query_scalar(
-            "SELECT review_status FROM data_assets WHERE id = $1",
-        )
-        .bind(asset_id)
-        .fetch_one(&pool)
-        .await
-        .expect("load asset review_status");
+        let status: String =
+            sqlx::query_scalar("SELECT review_status FROM data_assets WHERE id = $1")
+                .bind(asset_id)
+                .fetch_one(&pool)
+                .await
+                .expect("load asset review_status");
         assert_eq!(status, "in_review");
 
         let started_events: i64 = sqlx::query_scalar(

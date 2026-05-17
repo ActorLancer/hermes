@@ -20,3 +20,5 @@ skills-lock.json
 backend/logs/
 backend/openapi/
 tmp/
+
+services-go/tbox/config/config.yaml

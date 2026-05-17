@@ -6,19 +6,25 @@ PG_URL="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
 SELLER_EMAIL="${SELLER_EMAIL:-1507964109@qq.com}"
 SELLER_USERNAME="${SELLER_USERNAME:-seller_review_full_$(date +%s)}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-SellerPass123!Aa}"
-JWT_SECRET="${JWT_SECRET:-LunaTrade2026_SecureKey_A1x9}"
-JWT_ISSUER="${JWT_ISSUER:-data-trading-platform}"
-JWT_AUDIENCE="${JWT_AUDIENCE:-data-trading-platform-api}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-2756865549@qq.com}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/tbox.sh"
 
+if [[ -f "$ENV_FILE" ]]; then
+  _env_val() { grep "^${1}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs; }
+  ADMIN_USERNAME="${ADMIN_USERNAME:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_USERNAME)}"
+  ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(_env_val APP__AUTH__BOOTSTRAP_ADMIN_PASSWORD)}"
+fi
+ADMIN_USERNAME="${ADMIN_USERNAME:-luna}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-56865549Rx}"
+
 CURL=(curl --noproxy '*' -sS)
 RED='\033[0;31m'; GREEN='\033[0;32m'; NC='\033[0m'
 pass() { echo -e "${GREEN}[OK]${NC}   $1"; }
-fail() { echo -e "${RED}[FAIL]${NC} $1"; exit 1; }
+fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
 info() { echo "  [INFO] $1"; }
 
 command -v jq >/dev/null 2>&1 || fail "jq is required"
@@ -49,6 +55,38 @@ assert_status() {
   fail "$name: expected $expected, got $got"
 }
 
+wait_for_notification_by_review_request() {
+  local token="$1" review_request_id="$2" timeout_seconds="${3:-40}"
+  local deadline=$((SECONDS + timeout_seconds))
+  local resp body status
+  while (( SECONDS < deadline )); do
+    resp="$(request GET /api/v1/notifications "" "$token")"
+    status="$(status_of "$resp")"
+    body="$(body_of "$resp")"
+    if [[ "$status" == "200" ]] && echo "$body" | jq -e --arg rid "$review_request_id" '.items[] | select((.payload.review_request_id // "") == $rid)' >/dev/null; then
+      echo "$body"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+wait_for_sql_count_ge() {
+  local sql="$1" min="$2" timeout_seconds="${3:-40}"
+  local deadline=$((SECONDS + timeout_seconds))
+  local current
+  while (( SECONDS < deadline )); do
+    current="$(psql_q "$sql" | tr -d '[:space:]')"
+    if [[ "${current:-0}" =~ ^[0-9]+$ ]] && (( current >= min )); then
+      echo "$current"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 psql_q() { psql "$PG_URL" -Atc "$1"; }
 b64url() {
   openssl base64 -A | tr '+/' '-_' | tr -d '='
@@ -56,6 +94,9 @@ b64url() {
 
 mint_dev_token() {
   local user_id="$1" username="$2" role="$3"
+  local secret="${JWT_SECRET:-LunaTrade2026_SecureKey_A1x9}"
+  local issuer="${JWT_ISSUER:-data-trading-platform}"
+  local audience="${JWT_AUDIENCE:-data-trading-platform-api}"
   local now exp sid jti header payload header_b64 payload_b64 sig
   now="$(date +%s)"
   exp="$((now + 900))"
@@ -68,32 +109,28 @@ mint_dev_token() {
     --arg role "$role" \
     --arg sid "$sid" \
     --arg jti "$jti" \
-    --arg iss "$JWT_ISSUER" \
-    --arg aud "$JWT_AUDIENCE" \
+    --arg iss "$issuer" \
+    --arg aud "$audience" \
     --argjson iat "$now" \
     --argjson exp "$exp" \
     '{sub:$sub,username:$username,role:$role,sid:$sid,jti:$jti,iss:$iss,aud:$aud,iat:$iat,exp:$exp,status:"active",email_verified:true}')"
   header_b64="$(printf '%s' "$header" | b64url)"
   payload_b64="$(printf '%s' "$payload" | b64url)"
-  sig="$(printf '%s.%s' "$header_b64" "$payload_b64" | openssl dgst -sha256 -hmac "$JWT_SECRET" -binary | b64url)"
+  sig="$(printf '%s.%s' "$header_b64" "$payload_b64" | openssl dgst -sha256 -hmac "$secret" -binary | b64url)"
   printf '%s.%s.%s\n' "$header_b64" "$payload_b64" "$sig"
 }
-switch_user_role() {
-  local user_id="$1" role="$2"
-  psql "$PG_URL" -v ON_ERROR_STOP=1 -c "
-    UPDATE users
-    SET role='${role}', updated_at=NOW()
-    WHERE id='${user_id}'::uuid;
 
-    UPDATE authz_policy_versions
-    SET version = version + 1, updated_at = NOW()
-    WHERE key = 'global';
-  " >/dev/null
+mailbox_target_for_email() {
+  local email="$1"
+  if tbox_use_inbox_email "$email" >/dev/null 2>&1; then
+    echo "$TEST_INBOX_ID"
+  else
+    echo "$email"
+  fi
 }
 
 login_token() {
-  local username="$1" password="$2" mailbox_target="$3" subject_contains="${4:-登录}"
-  local mailbox_email="${5:-$mailbox_target}"
+  local username="$1" password="$2" mailbox_target="$3" mailbox_email="$4" subject_contains="${5:-登录}"
   TEST_EMAIL="$mailbox_email"
   tbox_clean_inbox "$mailbox_target"
   IFS='|' read -r captcha_id captcha_answer < <(get_api_captcha_pair "$API_BASE" "review_full_login")
@@ -108,7 +145,7 @@ login_token() {
   local challenge_id
   challenge_id="$(body_of "$start" | jq -r '.challenge_id')"
   local code
-  code="$(tbox_extract_code "$mailbox_target" 80 "" "$subject_contains" "$since")" || fail "cannot read login code for $username"
+  code="$(tbox_extract_code "$mailbox_target" 90 "" "$subject_contains" "$since")" || fail "cannot read login code for $username"
   local verify
   verify="$(request POST /api/v1/auth/login/verify "$(jq -n --arg c "$challenge_id" --arg ec "$code" '{challenge_id:$c,email_code:$ec}')")"
   if [[ "$(status_of "$verify")" != "200" ]]; then
@@ -171,20 +208,19 @@ ensure_review_ready_sql() {
 
 echo "=== Review Notification Full Chain E2E ==="
 
-# health
 "${CURL[@]}" "$API_BASE/health/ready" >/dev/null || fail "health/ready failed"
 pass "health/ready"
 
-# seller inbox bound to fixed email
-if ! tbox_use_inbox_email "$SELLER_EMAIL"; then
-  export TEST_INBOX_ID="$SELLER_EMAIL"
-  export TEST_EMAIL="$SELLER_EMAIL"
-  info "no local inbox mapping for $SELLER_EMAIL; fallback to direct tbox email mode"
-fi
-tbox_clean_inbox "$TEST_INBOX_ID"
+SELLER_MAILBOX_TARGET="$(mailbox_target_for_email "$SELLER_EMAIL")"
+TEST_EMAIL="$SELLER_EMAIL"
+tbox_clean_inbox "$SELLER_MAILBOX_TARGET"
 pass "seller inbox bound: $SELLER_EMAIL"
 
-# register seller candidate (register only allows buyer role)
+ADMIN_MAILBOX_TARGET="$(mailbox_target_for_email "$ADMIN_EMAIL")"
+TEST_EMAIL="$ADMIN_EMAIL"
+tbox_clean_inbox "$ADMIN_MAILBOX_TARGET"
+pass "admin inbox bound: $ADMIN_EMAIL"
+
 IFS='|' read -r reg_cap reg_ans < <(get_api_captcha_pair "$API_BASE" "review_full_register")
 reg_since="$(date +%s)"
 reg_send=""
@@ -202,26 +238,35 @@ for _i in 1 2; do
 done
 if [[ "$(status_of "$reg_send")" != "200" ]]; then
   echo "$(body_of "$reg_send")" | jq . || true
-  fail "register/email-code failed for $SELLER_EMAIL. If user exists, run: cargo run -p cli -- db migrate reset"
+  fail "register/email-code failed for $SELLER_EMAIL"
 fi
 pass "send register code"
-reg_code="$(tbox_extract_code "$TEST_INBOX_ID" 80 "" "注册" "$reg_since")" || { tbox_latest_email "$TEST_INBOX_ID"; fail "register code read failed"; }
+
+TEST_EMAIL="$SELLER_EMAIL"
+reg_code="$(tbox_extract_code "$SELLER_MAILBOX_TARGET" 90 "" "注册" "$reg_since")" || { tbox_latest_email "$SELLER_MAILBOX_TARGET"; fail "register code read failed"; }
 reg="$(request POST /api/v1/auth/register "$(jq -n --arg u "$SELLER_USERNAME" --arg e "$SELLER_EMAIL" --arg p "$SELLER_PASSWORD" --arg ec "$reg_code" '{username:$u,email:$e,display_name:$u,password:$p,role:"buyer",email_code:$ec}')")"
-if [[ "$(status_of "$reg")" != "200" ]]; then
-  echo "$(body_of "$reg")" | jq . || true
-  fail "register seller candidate failed"
-fi
-pass "register seller candidate"
+assert_status "$(status_of "$reg")" 200 "register seller candidate" "$(body_of "$reg")"
 seller_user_id="$(body_of "$reg" | jq -r '.user.id')"
 [[ -n "$seller_user_id" && "$seller_user_id" != "null" ]] || fail "register response missing user.id"
 
-# switch role -> seller and login
-switch_user_role "$seller_user_id" "seller"
-pass "switch role to seller"
-SELLER_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "seller")"
-pass "seller token minted"
+TEST_EMAIL="$ADMIN_EMAIL"
+if ADMIN_TOKEN="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_MAILBOX_TARGET" "$ADMIN_EMAIL")"; then
+  pass "admin login"
+else
+  info "admin OTP login failed; fallback to local dev token"
+  admin_user_id="$(psql_q "SELECT id FROM users WHERE username='${ADMIN_USERNAME}' LIMIT 1;")"
+  [[ -n "$admin_user_id" ]] || fail "admin user not found for token fallback"
+  ADMIN_TOKEN="$(mint_dev_token "$admin_user_id" "$ADMIN_USERNAME" "admin")"
+  pass "admin token fallback"
+fi
 
-# create asset/version/upload
+grant="$(request POST "/api/v1/admin/users/${seller_user_id}/roles" '{"role_code":"seller","reason":"review_full_e2e"}' "$ADMIN_TOKEN")"
+assert_status "$(status_of "$grant")" 200 "grant seller role" "$(body_of "$grant")"
+
+TEST_EMAIL="$SELLER_EMAIL"
+SELLER_TOKEN="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_MAILBOX_TARGET" "$SELLER_EMAIL")"
+pass "seller login"
+
 slug="review-full-$(date +%s)"
 asset_raw="$(request POST /api/v1/seller/assets "$(jq -n --arg t "Review Full Asset" --arg s "$slug" '{title:$t,slug:$s,description:"full flow",category:"finance",tags:["review","e2e"]}')" "$SELLER_TOKEN")"
 assert_status "$(status_of "$asset_raw")" 200 "create asset" "$(body_of "$asset_raw")"
@@ -230,15 +275,16 @@ version_id="$(body_of "$asset_raw" | jq -r '.current_version_id')"
 
 if [[ -z "$version_id" || "$version_id" == "null" ]]; then
   version_raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions" '{"version_label":"v1"}' "$SELLER_TOKEN")"
-  assert_status "$(status_of "$version_raw")" 200 "create version"
+  assert_status "$(status_of "$version_raw")" 200 "create version" "$(body_of "$version_raw")"
   version_id="$(body_of "$version_raw" | jq -r '.id')"
 fi
 
 upload_raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/files/upload-url" '{"original_filename":"review.csv","declared_mime":"text/csv","file_role":"source"}' "$SELLER_TOKEN")"
-assert_status "$(status_of "$upload_raw")" 200 "create upload url"
+assert_status "$(status_of "$upload_raw")" 200 "create upload url" "$(body_of "$upload_raw")"
 file_id="$(body_of "$upload_raw" | jq -r '.file_id')"
 upload_url="$(body_of "$upload_raw" | jq -r '.upload_url')"
 upload_headers_json="$(body_of "$upload_raw" | jq -c '.required_headers // {}')"
+
 upload_tmp_file="$(mktemp)"
 printf 'id,name\n1,alice\n2,bob\n' > "$upload_tmp_file"
 file_sha256="$(sha256sum "$upload_tmp_file" | awk '{print $1}')"
@@ -248,6 +294,7 @@ while IFS=$'\t' read -r hkey hval; do
   [[ -n "${hkey:-}" ]] || continue
   upload_header_args+=(-H "${hkey}: ${hval}")
 done < <(echo "$upload_headers_json" | jq -r 'to_entries[] | "\(.key)\t\(.value)"')
+
 upload_status="$(
   curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X PUT \
     "$upload_url" \
@@ -276,134 +323,78 @@ if [[ "$(status_of "$complete_raw")" != "200" ]]; then
   " >/dev/null
   pass "complete upload (sql fallback)"
 else
-  pass "complete upload (200)"
+  pass "complete upload"
 fi
 
 ensure_review_ready_sql "$asset_id" "$version_id" "$file_id"
 pass "seed review prerequisites"
 
-# submit round 1
 idem1="idem-r1-$(date +%s)"
 submit1="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" "" "$SELLER_TOKEN" "Idempotency-Key: $idem1")"
-if [[ "$(status_of "$submit1")" == "200" ]]; then
-  pass "submit review round1 (200)"
-  review_request_id_r1="$(body_of "$submit1" | jq -r '.id')"
-else
-  echo "$(body_of "$submit1")" | jq . || true
-  review_request_id_r1="$(psql_q "SELECT id FROM asset_review_requests WHERE asset_id='${asset_id}'::uuid AND asset_version_id='${version_id}'::uuid AND status='pending_review' ORDER BY submitted_at DESC LIMIT 1;")"
-  [[ -n "$review_request_id_r1" ]] || fail "submit review round1 failed and no pending review fallback found"
-  pass "submit review round1 (fallback from db)"
-fi
+assert_status "$(status_of "$submit1")" 200 "submit review round1" "$(body_of "$submit1")"
+review_request_id_r1="$(body_of "$submit1" | jq -r '.id')"
 
 status1="$(request GET "/api/v1/assets/${asset_id}/review-status" "" "$SELLER_TOKEN")"
-assert_status "$(status_of "$status1")" 200 "review-status api"
+assert_status "$(status_of "$status1")" 200 "review-status api" "$(body_of "$status1")"
 echo "$(body_of "$status1")" | jq -e '.current_review.status == "pending_review"' >/dev/null || fail "expected pending_review"
 
 history1="$(request GET "/api/v1/assets/${asset_id}/review-history" "" "$SELLER_TOKEN")"
-assert_status "$(status_of "$history1")" 200 "review-history api"
+assert_status "$(status_of "$history1")" 200 "review-history api" "$(body_of "$history1")"
 echo "$(body_of "$history1")" | jq -e --arg rid "$review_request_id_r1" '.items[] | select(.review_request_id == $rid)' >/dev/null || fail "history missing round1"
 
-# admin queue alias + start review
-switch_user_role "$seller_user_id" "admin"
-pass "switch role to admin"
-ADMIN_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "admin")"
-pass "admin token minted"
-
 queue_alias="$(request GET /api/v1/admin/reviews/assets "" "$ADMIN_TOKEN")"
-assert_status "$(status_of "$queue_alias")" 200 "admin queue alias"
+assert_status "$(status_of "$queue_alias")" 200 "admin queue alias" "$(body_of "$queue_alias")"
 
 detail="$(request GET "/api/v1/admin/assets/${asset_id}/versions/${version_id}/review" "" "$ADMIN_TOKEN")"
-assert_status "$(status_of "$detail")" 200 "admin get review detail"
+assert_status "$(status_of "$detail")" 200 "admin get review detail" "$(body_of "$detail")"
 
 status_in_review="$(request GET "/api/v1/assets/${asset_id}/review-status" "" "$SELLER_TOKEN")"
-assert_status "$(status_of "$status_in_review")" 200 "review-status after admin read"
+assert_status "$(status_of "$status_in_review")" 200 "review-status after admin read" "$(body_of "$status_in_review")"
 echo "$(body_of "$status_in_review")" | jq -e '.review_status == "in_review"' >/dev/null || fail "expected in_review status"
 
-# cancel round 1
-switch_user_role "$seller_user_id" "seller"
-pass "switch role to seller"
-SELLER_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "seller")"
-pass "seller token minted (round1 cancel)"
-
 cancel1="$(request POST "/api/v1/seller/assets/${asset_id}/cancel-review" "{}" "$SELLER_TOKEN")"
-assert_status "$(status_of "$cancel1")" 200 "seller cancel review"
+assert_status "$(status_of "$cancel1")" 200 "seller cancel review" "$(body_of "$cancel1")"
 echo "$(body_of "$cancel1")" | jq -e '.review_status == "cancelled"' >/dev/null || fail "cancel result mismatch"
 
 asset_status_after_cancel="$(psql_q "SELECT status FROM data_assets WHERE id='${asset_id}'::uuid;")"
 [[ "$asset_status_after_cancel" == "profile_ready" ]] || fail "asset status after cancel should be profile_ready"
 pass "cancel flow persisted"
 
-# submit round 2 -> request changes via review_request_id API
+sleep 65
 idem2="idem-r2-$(date +%s)"
 submit2="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" "" "$SELLER_TOKEN" "Idempotency-Key: $idem2")"
-if [[ "$(status_of "$submit2")" == "200" ]]; then
-  pass "submit review round2 (200)"
-  review_request_id_r2="$(body_of "$submit2" | jq -r '.id')"
-else
-  echo "$(body_of "$submit2")" | jq . || true
-  review_request_id_r2="$(psql_q "SELECT id FROM asset_review_requests WHERE asset_id='${asset_id}'::uuid AND asset_version_id='${version_id}'::uuid AND status='pending_review' ORDER BY submitted_at DESC LIMIT 1;")"
-  [[ -n "$review_request_id_r2" ]] || fail "submit review round2 failed and no pending review fallback found"
-  pass "submit review round2 (fallback from db)"
-fi
+assert_status "$(status_of "$submit2")" 200 "submit review round2" "$(body_of "$submit2")"
+review_request_id_r2="$(body_of "$submit2" | jq -r '.id')"
 
 changes_payload='{"review_comment":"needs fixes","reason":"schema and metadata incomplete","requirements":[{"field":"metadata.description","message":"请补充数据来源"},{"field":"tables.main.columns.id","message":"请补充字段含义"}]}'
-switch_user_role "$seller_user_id" "admin"
-pass "switch role to admin"
-ADMIN_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "admin")"
-pass "admin token minted (round2 request changes)"
-
 changes2="$(request POST "/api/v1/admin/reviews/assets/${review_request_id_r2}/request-changes" "$changes_payload" "$ADMIN_TOKEN")"
-assert_status "$(status_of "$changes2")" 200 "admin request changes by review_request_id"
+assert_status "$(status_of "$changes2")" 200 "admin request changes by review_request_id" "$(body_of "$changes2")"
 echo "$(body_of "$changes2")" | jq -e '.review_status == "changes_requested"' >/dev/null || fail "changes_requested mismatch"
 
-# submit round 3 -> approve with comment body
-switch_user_role "$seller_user_id" "seller"
-pass "switch role to seller"
-SELLER_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "seller")"
-pass "seller token minted (round3 submit)"
-
+sleep 65
 idem3="idem-r3-$(date +%s)"
 submit3="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" "" "$SELLER_TOKEN" "Idempotency-Key: $idem3")"
-if [[ "$(status_of "$submit3")" == "200" ]]; then
-  pass "submit review round3 (200)"
-  review_request_id_r3="$(body_of "$submit3" | jq -r '.id')"
-else
-  echo "$(body_of "$submit3")" | jq . || true
-  review_request_id_r3="$(psql_q "SELECT id FROM asset_review_requests WHERE asset_id='${asset_id}'::uuid AND asset_version_id='${version_id}'::uuid AND status='pending_review' ORDER BY submitted_at DESC LIMIT 1;")"
-  [[ -n "$review_request_id_r3" ]] || fail "submit review round3 failed and no pending review fallback found"
-  pass "submit review round3 (fallback from db)"
-fi
-
-switch_user_role "$seller_user_id" "admin"
-pass "switch role to admin"
-ADMIN_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "admin")"
-pass "admin token minted (round3 approve)"
+assert_status "$(status_of "$submit3")" 200 "submit review round3" "$(body_of "$submit3")"
+review_request_id_r3="$(body_of "$submit3" | jq -r '.id')"
 
 approve3="$(request POST "/api/v1/admin/assets/${asset_id}/versions/${version_id}/approve" '{"comment":"审核通过，数据画像完整。"}' "$ADMIN_TOKEN")"
-assert_status "$(status_of "$approve3")" 200 "admin approve with comment"
+assert_status "$(status_of "$approve3")" 200 "admin approve with comment" "$(body_of "$approve3")"
 echo "$(body_of "$approve3")" | jq -e '.review_status == "approved" and (.review_comment // "" | length > 0)' >/dev/null || fail "approve comment not persisted"
 
-# notification preferences permission + notifications
-switch_user_role "$seller_user_id" "seller"
-pass "switch role to seller"
-SELLER_TOKEN="$(mint_dev_token "$seller_user_id" "$SELLER_USERNAME" "seller")"
-pass "seller token minted (final verify)"
-
 prefs_get="$(request GET /api/v1/notification-preferences "" "$SELLER_TOKEN")"
-assert_status "$(status_of "$prefs_get")" 200 "get notification preferences"
+assert_status "$(status_of "$prefs_get")" 200 "get notification preferences" "$(body_of "$prefs_get")"
 prefs_put="$(request PUT /api/v1/notification-preferences '{"asset_review_email_enabled":true,"asset_review_in_app_enabled":true,"system_email_enabled":true}' "$SELLER_TOKEN")"
-assert_status "$(status_of "$prefs_put")" 200 "update notification preferences"
+assert_status "$(status_of "$prefs_put")" 200 "update notification preferences" "$(body_of "$prefs_put")"
 
 notif="$(request GET /api/v1/notifications "" "$SELLER_TOKEN")"
-assert_status "$(status_of "$notif")" 200 "seller notifications"
-echo "$(body_of "$notif")" | jq -e --arg rid "$review_request_id_r3" '.items[] | select((.payload.review_request_id // "") == $rid)' >/dev/null || fail "seller decision notification missing"
+assert_status "$(status_of "$notif")" 200 "seller notifications" "$(body_of "$notif")"
+wait_for_notification_by_review_request "$SELLER_TOKEN" "$review_request_id_r3" 50 >/dev/null || fail "seller decision notification missing"
 
-# DB assertions
-audit_cnt="$(psql_q "SELECT COUNT(1) FROM audit_logs WHERE action IN ('asset.review.submitted','asset.review.started','asset.review.cancelled','asset.review.changes_requested','asset.review.approved') AND payload->>'asset_id'='${asset_id}';")"
+audit_cnt="$(wait_for_sql_count_ge "SELECT COUNT(1) FROM audit_logs WHERE action IN ('asset.review.submitted','asset.review.started','asset.review.cancelled','asset.review.changes_requested','asset.review.approved') AND payload->>'asset_id'='${asset_id}';" 5 50 || true)"
 [[ "${audit_cnt:-0}" -ge 5 ]] || fail "audit logs insufficient"
 pass "audit logs complete"
 
-outbox_cnt="$(psql_q "SELECT COUNT(1) FROM outbox_events WHERE event_type IN ('asset.review.requested.v1','asset.review.cancelled.v1','asset.review.changes_requested.v1','asset.review.approved.v1') AND payload->>'asset_id'='${asset_id}';")"
+outbox_cnt="$(wait_for_sql_count_ge "SELECT COUNT(1) FROM outbox_events WHERE event_type IN ('asset.review.requested.v1','asset.review.cancelled.v1','asset.review.changes_requested.v1','asset.review.approved.v1') AND payload->>'asset_id'='${asset_id}';" 4 50 || true)"
 [[ "${outbox_cnt:-0}" -ge 4 ]] || fail "outbox events insufficient"
 pass "outbox events complete"
 
@@ -411,7 +402,7 @@ notif_dupe_cnt="$(psql_q "SELECT COUNT(1) FROM (SELECT user_id, notification_typ
 [[ "${notif_dupe_cnt:-0}" == "0" ]] || fail "duplicate notifications detected"
 pass "notification dedupe holds"
 
-email_cnt="$(psql_q "SELECT COUNT(1) FROM email_outbox WHERE template_payload->>'asset_id'='${asset_id}';")"
+email_cnt="$(wait_for_sql_count_ge "SELECT COUNT(1) FROM email_outbox WHERE template_payload->>'asset_id'='${asset_id}';" 2 50 || true)"
 [[ "${email_cnt:-0}" -ge 2 ]] || fail "email_outbox expected >=2 rows"
 pass "email outbox populated"
 
