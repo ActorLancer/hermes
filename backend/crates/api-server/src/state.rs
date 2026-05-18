@@ -3,6 +3,7 @@ use std::sync::Arc;
 use app_assets::AssetService;
 use app_auth::AuthService;
 use app_authz::DefaultAuthorizationService;
+use app_marketplace::MarketplaceService;
 use infra_config::AppConfig;
 use infra_db::DbState;
 use infra_redis::RedisState;
@@ -15,6 +16,7 @@ pub struct AppState {
     pub auth_service: Arc<AuthService>,
     pub authz_service: Arc<DefaultAuthorizationService>,
     pub asset_service: Option<Arc<AssetService>>,
+    pub marketplace_service: Option<Arc<MarketplaceService>>,
 }
 
 impl AppState {
@@ -32,11 +34,17 @@ impl AppState {
             auth_service: Arc::new(auth_service),
             authz_service: Arc::new(authz_service),
             asset_service: None,
+            marketplace_service: None,
         }
     }
 
     pub fn with_asset_service(mut self, asset_service: AssetService) -> Self {
         self.asset_service = Some(Arc::new(asset_service));
+        self
+    }
+
+    pub fn with_marketplace_service(mut self, marketplace_service: MarketplaceService) -> Self {
+        self.marketplace_service = Some(Arc::new(marketplace_service));
         self
     }
 }

@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 domain-assets = { path = "../domain-assets" }
+domain-marketplace = { path = "../domain-marketplace" }
 domain-events = { path = "../domain-events" }
 domain-kernel = { path = "../domain-kernel" }
 domain-user = { path = "../domain-user" }
@@ -21,6 +22,7 @@ uuid.workspace = true
 sha2.workspace = true
 blake3.workspace = true
 hex.workspace = true
+rust_decimal.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

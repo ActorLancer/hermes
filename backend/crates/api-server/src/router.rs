@@ -17,7 +17,10 @@ use crate::{
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
         health::{live, ready},
-        listings::{admin_listings_router, public_listings_router, seller_listings_router},
+        listings::{
+            admin_listings_router, buyer_listings_router, public_listings_router,
+            seller_listings_router,
+        },
         notifications::notification_router,
     },
     state::AppState,
@@ -81,6 +84,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/seller", seller_listings_router(state.clone()))
         .nest("/api/v1/admin", admin_assets_router(state.clone()))
         .nest("/api/v1/admin", admin_listings_router(state.clone()))
+        .nest("/api/v1/buyer", buyer_listings_router(state.clone()))
         .nest("/api/v1", review_assets_router(state.clone()))
         .nest("/api/v1", public_listings_router(state.clone()))
         .nest("/api/v1/public", public_assets_router(state.clone()))
@@ -120,6 +124,7 @@ mod tests {
     use infra_persistence::SqlxAuthRepositories;
     use infra_redis::connect_redis;
     use secrecy::ExposeSecret;
+    use std::sync::Arc;
     use tokio::sync::OnceCell;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -234,6 +239,9 @@ mod tests {
             auth_service,
             authz_service,
         )
+        .with_marketplace_service(app_marketplace::MarketplaceService {
+            repo: Arc::new(repos),
+        })
     }
 
     async fn seed_user(state: &AppState, user_id: Uuid, username: &str, role: &str) {

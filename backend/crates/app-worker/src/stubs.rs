@@ -1,4 +1,11 @@
-// Phase-4 handlers reserved for downstream integrations.
+// Downstream handlers reserved for later phases.
+//
+// TODO(phase6+):
+// - `audit.append.v1`: persist business audit append workflow with retry semantics.
+// - `chain.anchor.requested.v1`: submit anchor request and reconcile tx hash/status.
+// - `quality.profile.requested.v1`: trigger quality profiling pipeline and persist report hash.
+// - `file.scan.requested.v1`: run malware/content scan and update file risk state.
+// Until those phases land, these handlers intentionally ACK and only emit observability logs.
 
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
@@ -38,7 +45,8 @@ macro_rules! define_stub_handler {
                     _ctx: HandlerContext,
                     event: EventEnvelope,
                 ) -> Result<HandlerResult, HandlerError> {
-                    // Intentionally no side effect in this phase; observability-only execution.
+                    // Placeholder behavior: consume + log only. Future phases replace this with
+                    // real side effects and failure/retry semantics for each event type.
                     info!(
                         handler_name = $id,
                         event_id = %event.event_id,

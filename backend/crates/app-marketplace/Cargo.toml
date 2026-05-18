@@ -1,0 +1,10 @@
+[package]
+name = "app-marketplace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-assets = { path = "../app-assets" }
+domain-marketplace = { path = "../domain-marketplace" }
+rust_decimal.workspace = true
+uuid.workspace = true

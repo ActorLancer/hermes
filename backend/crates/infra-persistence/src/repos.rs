@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
@@ -1578,65 +1579,6 @@ fn row_to_public_asset_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<Pu
     })
 }
 
-fn listing_status_from_db(v: &str) -> AppAssetResult<ListingStatus> {
-    match v {
-        "draft" => Ok(ListingStatus::Draft),
-        "active" => Ok(ListingStatus::Active),
-        "paused" => Ok(ListingStatus::Paused),
-        "archived" => Ok(ListingStatus::Archived),
-        "force_unlisted" => Ok(ListingStatus::ForceUnlisted),
-        _ => Err(AppAssetError::Internal),
-    }
-}
-
-fn listing_visibility_from_db(v: &str) -> AppAssetResult<ListingVisibility> {
-    match v {
-        "private" => Ok(ListingVisibility::Private),
-        "unlisted" => Ok(ListingVisibility::Unlisted),
-        "public" => Ok(ListingVisibility::Public),
-        _ => Err(AppAssetError::Internal),
-    }
-}
-
-fn sales_plan_status_from_db(v: &str) -> AppAssetResult<SalesPlanStatus> {
-    match v {
-        "draft" => Ok(SalesPlanStatus::Draft),
-        "active" => Ok(SalesPlanStatus::Active),
-        "paused" => Ok(SalesPlanStatus::Paused),
-        "archived" => Ok(SalesPlanStatus::Archived),
-        _ => Err(AppAssetError::Internal),
-    }
-}
-
-fn billing_model_from_db(v: &str) -> AppAssetResult<BillingModel> {
-    match v {
-        "one_time" => Ok(BillingModel::OneTime),
-        "subscription" => Ok(BillingModel::Subscription),
-        "usage_based" => Ok(BillingModel::UsageBased),
-        _ => Err(AppAssetError::Internal),
-    }
-}
-
-fn license_scope_from_db(v: &str) -> AppAssetResult<LicenseScope> {
-    match v {
-        "download_once" => Ok(LicenseScope::DownloadOnce),
-        "time_limited" => Ok(LicenseScope::TimeLimited),
-        "api_subscription" => Ok(LicenseScope::ApiSubscription),
-        "usage_based" => Ok(LicenseScope::UsageBased),
-        "hybrid" => Ok(LicenseScope::Hybrid),
-        _ => Err(AppAssetError::Internal),
-    }
-}
-
-fn delivery_mode_from_db(v: &str) -> AppAssetResult<DeliveryMode> {
-    match v {
-        "download" => Ok(DeliveryMode::Download),
-        "api" => Ok(DeliveryMode::Api),
-        "download_and_api" => Ok(DeliveryMode::DownloadAndApi),
-        _ => Err(AppAssetError::Internal),
-    }
-}
-
 fn listing_status_as_str(v: &ListingStatus) -> &'static str {
     match v {
         ListingStatus::Draft => "draft",
@@ -1662,6 +1604,22 @@ fn sales_plan_status_as_str(v: &SalesPlanStatus) -> &'static str {
         SalesPlanStatus::Paused => "paused",
         SalesPlanStatus::Archived => "archived",
     }
+}
+
+fn parse_price_amount_decimal(value: &str) -> AppAssetResult<Decimal> {
+    let amount = value
+        .parse::<Decimal>()
+        .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
+    if amount.is_sign_negative() {
+        return Err(AppAssetError::InvalidInput(
+            "price_amount must be >= 0".to_string(),
+        ));
+    }
+    Ok(amount)
+}
+
+fn decimal_to_price_string(value: Decimal) -> String {
+    value.normalize().to_string()
 }
 
 fn billing_model_as_str(v: &BillingModel) -> &'static str {
@@ -1755,14 +1713,10 @@ fn row_to_listing_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<Listing
         description: row
             .try_get("description")
             .map_err(|_| AppAssetError::Internal)?,
-        visibility: listing_visibility_from_db(
-            &row.try_get::<String, _>("visibility")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?,
-        status: listing_status_from_db(
-            &row.try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?,
+        visibility: row
+            .try_get("visibility")
+            .map_err(|_| AppAssetError::Internal)?,
+        status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
         category_id: row
             .try_get("category_id")
             .map_err(|_| AppAssetError::Internal)?,
@@ -1822,28 +1776,23 @@ fn row_to_sales_plan_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<Sale
         description: row
             .try_get("description")
             .map_err(|_| AppAssetError::Internal)?,
-        status: sales_plan_status_from_db(
-            &row.try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?,
-        billing_model: billing_model_from_db(
-            &row.try_get::<String, _>("billing_model")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?,
-        license_scope: license_scope_from_db(
-            &row.try_get::<String, _>("license_scope")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?,
-        delivery_mode: delivery_mode_from_db(
-            &row.try_get::<String, _>("delivery_mode")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?,
+        status: row.try_get("status").map_err(|_| AppAssetError::Internal)?,
+        billing_model: row
+            .try_get("billing_model")
+            .map_err(|_| AppAssetError::Internal)?,
+        license_scope: row
+            .try_get("license_scope")
+            .map_err(|_| AppAssetError::Internal)?,
+        delivery_mode: row
+            .try_get("delivery_mode")
+            .map_err(|_| AppAssetError::Internal)?,
         currency: row
             .try_get("currency")
             .map_err(|_| AppAssetError::Internal)?,
-        price_amount: row
-            .try_get("price_amount")
-            .map_err(|_| AppAssetError::Internal)?,
+        price_amount: decimal_to_price_string(
+            row.try_get("price_amount")
+                .map_err(|_| AppAssetError::Internal)?,
+        ),
         valid_days: row
             .try_get("valid_days")
             .map_err(|_| AppAssetError::Internal)?,
@@ -4489,11 +4438,9 @@ impl AssetRepository for SqlxAuthRepositories {
         if seller_id != seller_user_id {
             return Err(AppAssetError::Forbidden);
         }
-        let from_status = listing_status_from_db(
-            &current
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: ListingStatus = current
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         if from_status == ListingStatus::Archived {
             return Err(AppAssetError::Unprocessable(
                 "archived listing cannot be updated".to_string(),
@@ -4775,11 +4722,9 @@ impl AssetRepository for SqlxAuthRepositories {
         if listing_seller_id != seller_user_id {
             return Err(AppAssetError::Forbidden);
         }
-        let from_status = listing_status_from_db(
-            &listing_row
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: ListingStatus = listing_row
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         validate_listing_transition(from_status.clone(), ListingStatus::Active)?;
         let asset_id: Uuid = listing_row
             .try_get("asset_id")
@@ -4859,12 +4804,9 @@ impl AssetRepository for SqlxAuthRepositories {
         }
 
         let to_visibility = visibility.unwrap_or_else(|| {
-            listing_visibility_from_db(
-                &listing_row
-                    .try_get::<String, _>("visibility")
-                    .unwrap_or_else(|_| "private".to_string()),
-            )
-            .unwrap_or(ListingVisibility::Private)
+            listing_row
+                .try_get::<ListingVisibility, _>("visibility")
+                .unwrap_or(ListingVisibility::Private)
         });
         let updated = sqlx::query(
             r#"
@@ -5042,11 +4984,9 @@ impl AssetRepository for SqlxAuthRepositories {
         if seller_id != seller_user_id {
             return Err(AppAssetError::Forbidden);
         }
-        let from_status = listing_status_from_db(
-            &current
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: ListingStatus = current
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         validate_listing_transition(from_status.clone(), ListingStatus::Paused)?;
         let updated = sqlx::query(
             r#"
@@ -5221,11 +5161,9 @@ impl AssetRepository for SqlxAuthRepositories {
         if seller_id != seller_user_id {
             return Err(AppAssetError::Forbidden);
         }
-        let from_status = listing_status_from_db(
-            &current
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: ListingStatus = current
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         validate_listing_transition(from_status.clone(), ListingStatus::Archived)?;
 
         let updated = sqlx::query(
@@ -5394,11 +5332,9 @@ impl AssetRepository for SqlxAuthRepositories {
             tx.commit().await.map_err(map_asset_error)?;
             return Ok(None);
         };
-        let from_status = listing_status_from_db(
-            &current
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: ListingStatus = current
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         validate_listing_transition(from_status.clone(), ListingStatus::ForceUnlisted)?;
         let updated = sqlx::query(
             r#"
@@ -5591,11 +5527,9 @@ impl AssetRepository for SqlxAuthRepositories {
             tx.commit().await.map_err(map_asset_error)?;
             return Ok(None);
         };
-        let from_status = listing_status_from_db(
-            &current
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: ListingStatus = current
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         if from_status != ListingStatus::ForceUnlisted {
             return Err(AppAssetError::Unprocessable(
                 "only force_unlisted listing can be restored".to_string(),
@@ -5793,15 +5727,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 "currency must be uppercase 3-char code".to_string(),
             ));
         }
-        let price_amount = req
-            .price_amount
-            .parse::<f64>()
-            .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
-        if price_amount < 0.0 {
-            return Err(AppAssetError::InvalidInput(
-                "price_amount must be >= 0".to_string(),
-            ));
-        }
+        let price_amount = parse_price_amount_decimal(&req.price_amount)?;
 
         let mut tx = self.pool.begin().await.map_err(map_asset_error)?;
         let listing_row = sqlx::query("SELECT * FROM listings WHERE id = $1 FOR UPDATE")
@@ -5816,11 +5742,9 @@ impl AssetRepository for SqlxAuthRepositories {
         if listing_seller_id != seller_user_id {
             return Err(AppAssetError::Forbidden);
         }
-        let listing_status = listing_status_from_db(
-            &listing_row
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let listing_status: ListingStatus = listing_row
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         if matches!(
             listing_status,
             ListingStatus::Archived | ListingStatus::ForceUnlisted
@@ -5895,7 +5819,7 @@ impl AssetRepository for SqlxAuthRepositories {
             "license_scope": license_scope_as_str(&req_license_scope),
             "delivery_mode": delivery_mode_as_str(&req_delivery_mode),
             "currency": req_currency.clone(),
-            "price_amount": price_amount,
+            "price_amount": decimal_to_price_string(price_amount),
             "valid_days": req.valid_days,
             "download_limit": req.download_limit,
             "api_call_limit": req.api_call_limit,
@@ -5980,7 +5904,7 @@ impl AssetRepository for SqlxAuthRepositories {
             "asset_version_id": asset_version_id,
             "from_status": serde_json::Value::Null,
             "to_status": "draft",
-            "price_amount": price_amount,
+            "price_amount": decimal_to_price_string(price_amount),
             "currency": plan_row.try_get::<String, _>("currency").unwrap_or_else(|_| "CNY".to_string()),
             "billing_model": plan_row.try_get::<String, _>("billing_model").unwrap_or_else(|_| "one_time".to_string()),
             "license_scope": plan_row.try_get::<String, _>("license_scope").unwrap_or_else(|_| "download_once".to_string()),
@@ -6040,7 +5964,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 "license_scope": plan_row.try_get::<String, _>("license_scope").unwrap_or_else(|_| "download_once".to_string()),
                 "delivery_mode": plan_row.try_get::<String, _>("delivery_mode").unwrap_or_else(|_| "download".to_string()),
                 "currency": plan_row.try_get::<String, _>("currency").unwrap_or_else(|_| "CNY".to_string()),
-                "price_amount": price_amount,
+                "price_amount": decimal_to_price_string(price_amount),
                 "status": "draft"
             }
         });
@@ -6164,20 +6088,14 @@ impl AssetRepository for SqlxAuthRepositories {
                 "currency must be uppercase 3-char code".to_string(),
             ));
         }
-        let current_price: f64 = current_row
+        let current_price: Decimal = current_row
             .try_get("price_amount")
             .map_err(|_| AppAssetError::Internal)?;
         let price_amount = if let Some(p) = req.price_amount.as_deref() {
-            p.parse::<f64>()
-                .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?
+            parse_price_amount_decimal(p)?
         } else {
             current_price
         };
-        if price_amount < 0.0 {
-            return Err(AppAssetError::InvalidInput(
-                "price_amount must be >= 0".to_string(),
-            ));
-        }
 
         let valid_days = req
             .valid_days
@@ -6214,28 +6132,19 @@ impl AssetRepository for SqlxAuthRepositories {
             .clone()
             .or_else(|| current_row.try_get("description").ok().flatten());
         let billing_model = req.billing_model.clone().unwrap_or_else(|| {
-            billing_model_from_db(
-                &current_row
-                    .try_get::<String, _>("billing_model")
-                    .unwrap_or_else(|_| "one_time".to_string()),
-            )
-            .unwrap_or(BillingModel::OneTime)
+            current_row
+                .try_get::<BillingModel, _>("billing_model")
+                .unwrap_or(BillingModel::OneTime)
         });
         let license_scope = req.license_scope.clone().unwrap_or_else(|| {
-            license_scope_from_db(
-                &current_row
-                    .try_get::<String, _>("license_scope")
-                    .unwrap_or_else(|_| "download_once".to_string()),
-            )
-            .unwrap_or(LicenseScope::DownloadOnce)
+            current_row
+                .try_get::<LicenseScope, _>("license_scope")
+                .unwrap_or(LicenseScope::DownloadOnce)
         });
         let delivery_mode = req.delivery_mode.clone().unwrap_or_else(|| {
-            delivery_mode_from_db(
-                &current_row
-                    .try_get::<String, _>("delivery_mode")
-                    .unwrap_or_else(|_| "download".to_string()),
-            )
-            .unwrap_or(DeliveryMode::Download)
+            current_row
+                .try_get::<DeliveryMode, _>("delivery_mode")
+                .unwrap_or(DeliveryMode::Download)
         });
         let min_purchase_quantity = req
             .min_purchase_quantity
@@ -6250,10 +6159,10 @@ impl AssetRepository for SqlxAuthRepositories {
             .clone()
             .or_else(|| current_row.try_get("terms").ok())
             .unwrap_or_else(|| serde_json::json!({}));
-        let status: String = current_row
+        let status: SalesPlanStatus = current_row
             .try_get("status")
             .map_err(|_| AppAssetError::Internal)?;
-        if status == "archived" {
+        if status == SalesPlanStatus::Archived {
             return Err(AppAssetError::Unprocessable(
                 "archived sales plan cannot be updated".to_string(),
             ));
@@ -6281,7 +6190,7 @@ impl AssetRepository for SqlxAuthRepositories {
             "license_scope": license_scope_as_str(&license_scope.clone()),
             "delivery_mode": delivery_mode_as_str(&delivery_mode.clone()),
             "currency": currency,
-            "price_amount": price_amount,
+            "price_amount": decimal_to_price_string(price_amount),
             "valid_days": valid_days,
             "download_limit": download_limit,
             "api_call_limit": api_call_limit,
@@ -6413,7 +6322,7 @@ impl AssetRepository for SqlxAuthRepositories {
             "asset_version_id": asset_version_id,
             "from_status": serde_json::Value::Null,
             "to_status": serde_json::Value::Null,
-            "price_amount": price_amount,
+            "price_amount": decimal_to_price_string(price_amount),
             "currency": currency,
             "billing_model": billing_model_as_str(&billing_model.clone()),
             "license_scope": license_scope_as_str(&license_scope.clone()),
@@ -6473,7 +6382,7 @@ impl AssetRepository for SqlxAuthRepositories {
                 "license_scope": license_scope_as_str(&license_scope),
                 "delivery_mode": delivery_mode_as_str(&delivery_mode),
                 "currency": currency,
-                "price_amount": price_amount,
+                "price_amount": decimal_to_price_string(price_amount),
                 "status": status
             }
         });
@@ -6547,11 +6456,9 @@ impl AssetRepository for SqlxAuthRepositories {
         if seller_id != seller_user_id {
             return Err(AppAssetError::Forbidden);
         }
-        let from_status = sales_plan_status_from_db(
-            &current
-                .try_get::<String, _>("status")
-                .map_err(|_| AppAssetError::Internal)?,
-        )?;
+        let from_status: SalesPlanStatus = current
+            .try_get("status")
+            .map_err(|_| AppAssetError::Internal)?;
         validate_sales_plan_transition(from_status.clone(), to_status.clone())?;
         let listing_id: Uuid = current
             .try_get("listing_id")
@@ -6643,19 +6550,19 @@ impl AssetRepository for SqlxAuthRepositories {
         .await
         .map_err(map_asset_error)?;
 
-        let billing_model: String = updated
+        let billing_model: BillingModel = updated
             .try_get("billing_model")
             .map_err(|_| AppAssetError::Internal)?;
-        let license_scope: String = updated
+        let license_scope: LicenseScope = updated
             .try_get("license_scope")
             .map_err(|_| AppAssetError::Internal)?;
-        let delivery_mode: String = updated
+        let delivery_mode: DeliveryMode = updated
             .try_get("delivery_mode")
             .map_err(|_| AppAssetError::Internal)?;
         let currency: String = updated
             .try_get("currency")
             .map_err(|_| AppAssetError::Internal)?;
-        let price_amount: f64 = updated
+        let price_amount: Decimal = updated
             .try_get("price_amount")
             .map_err(|_| AppAssetError::Internal)?;
         let audit_payload = serde_json::json!({
@@ -6666,11 +6573,11 @@ impl AssetRepository for SqlxAuthRepositories {
             "asset_version_id": asset_version_id,
             "from_status": sales_plan_status_as_str(&from_status),
             "to_status": to_status_str,
-            "price_amount": price_amount,
+            "price_amount": decimal_to_price_string(price_amount),
             "currency": currency,
-            "billing_model": billing_model,
-            "license_scope": license_scope,
-            "delivery_mode": delivery_mode,
+            "billing_model": billing_model_as_str(&billing_model),
+            "license_scope": license_scope_as_str(&license_scope),
+            "delivery_mode": delivery_mode_as_str(&delivery_mode),
             "request_id": request_id,
             "correlation_id": correlation_id,
         });
@@ -6723,11 +6630,11 @@ impl AssetRepository for SqlxAuthRepositories {
                 "seller_id": seller_user_id,
                 "asset_id": asset_id,
                 "asset_version_id": asset_version_id,
-                "billing_model": billing_model,
-                "license_scope": license_scope,
-                "delivery_mode": delivery_mode,
+                "billing_model": billing_model_as_str(&billing_model),
+                "license_scope": license_scope_as_str(&license_scope),
+                "delivery_mode": delivery_mode_as_str(&delivery_mode),
                 "currency": currency,
-                "price_amount": price_amount,
+                "price_amount": decimal_to_price_string(price_amount),
                 "status": to_status_str
             }
         });
@@ -7106,8 +7013,10 @@ impl SqlxAuthRepositories {
 #[cfg(test)]
 mod tests {
     use app_assets::{
-        AppAssetError, AssetRepository, ChangeRequirementItem, ListingStatus, NewAssetInput,
-        NewAssetVersionInput, SalesPlanStatus,
+        AppAssetError, AssetRepository, BillingModel, ChangeRequirementItem, CreateListingRequest,
+        CreateSalesPlanRequest, DeliveryMode, LicenseScope, ListingStatus, ListingVisibility,
+        NewAssetInput, NewAssetVersionInput, RestoreListingRequest, SalesPlanStatus,
+        UpdateSalesPlanRequest,
     };
     use app_auth::{
         AuthAuditRepository, AuthRequestContext, CreateEmailCodeInput, CredentialRepository,
@@ -7245,6 +7154,116 @@ mod tests {
         .expect("update version to pending review");
 
         (seller.id, admin.id, asset.id, version.id, review_request_id)
+    }
+
+    async fn create_user_with_role(
+        repo: &SqlxAuthRepositories,
+        role: domain_user::UserRole,
+        label: &str,
+    ) -> Uuid {
+        let email = format!("{}@example.com", uniq(label));
+        repo.create_user(app_auth::NewUserRecord {
+            username: uniq(label),
+            email: email.clone(),
+            email_normalized: email,
+            display_name: format!("{label} user"),
+            role,
+            email_verified_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .expect("create user should succeed")
+        .id
+    }
+
+    async fn seed_approved_asset_version(
+        repo: &SqlxAuthRepositories,
+        pool: &sqlx::PgPool,
+    ) -> (Uuid, Uuid, Uuid) {
+        let seller_id =
+            create_user_with_role(repo, domain_user::UserRole::Seller, "mk-seller").await;
+        let asset = repo
+            .create_asset(NewAssetInput {
+                owner_user_id: seller_id,
+                title: "Market Asset".to_string(),
+                slug: uniq("market-asset"),
+                description: Some("asset for marketplace tests".to_string()),
+                category: Some("finance".to_string()),
+                tags: vec!["marketplace".to_string()],
+            })
+            .await
+            .expect("create asset should succeed");
+        let version = repo
+            .create_version(NewAssetVersionInput {
+                asset_id: asset.id,
+                created_by: seller_id,
+                version_label: Some("v1".to_string()),
+            })
+            .await
+            .expect("create version should succeed");
+
+        sqlx::query(
+            r#"
+            UPDATE data_assets
+            SET status='approved',
+                review_status='approved',
+                current_version_id=$2,
+                approved_at=NOW(),
+                updated_at=NOW()
+            WHERE id=$1
+            "#,
+        )
+        .bind(asset.id)
+        .bind(version.id)
+        .execute(pool)
+        .await
+        .expect("update asset approved");
+        sqlx::query(
+            r#"
+            UPDATE data_asset_versions
+            SET status='approved',
+                content_fingerprint='content-hash-v1',
+                schema_fingerprint='metadata-hash-v1',
+                row_count=1000,
+                table_count=20,
+                updated_at=NOW()
+            WHERE id=$1
+            "#,
+        )
+        .bind(version.id)
+        .execute(pool)
+        .await
+        .expect("update version approved");
+
+        (seller_id, asset.id, version.id)
+    }
+
+    async fn create_listing_for_approved_asset(
+        repo: &SqlxAuthRepositories,
+        seller_id: Uuid,
+        asset_id: Uuid,
+        version_id: Uuid,
+        slug: &str,
+    ) -> app_assets::ListingSummary {
+        repo.create_listing(
+            seller_id,
+            CreateListingRequest {
+                asset_id,
+                asset_version_id: version_id,
+                title: "Listing Title".to_string(),
+                slug: slug.to_string(),
+                summary: "Listing Summary".to_string(),
+                description: Some("Listing Description".to_string()),
+                visibility: ListingVisibility::Private,
+                category_id: None,
+                tags: vec!["tag1".to_string()],
+                cover_object_key: None,
+            },
+            Some(format!("idem-listing-{slug}")),
+            Some(format!("req-{}", Uuid::now_v7())),
+            Some(format!("corr-{}", Uuid::now_v7())),
+        )
+        .await
+        .expect("create listing should succeed")
     }
 
     #[tokio::test]
@@ -7678,6 +7697,507 @@ mod tests {
             .expect("get by request id should succeed")
             .expect("review by request id should exist");
         assert_eq!(by_asset_version.id, by_request_id.id);
+    }
+
+    #[tokio::test]
+    async fn create_listing_for_approved_asset_writes_audit_event_and_outbox() {
+        let (repo, pool) = setup().await;
+        let (seller_id, asset_id, version_id) = seed_approved_asset_version(&repo, &pool).await;
+
+        let request_id = format!("req-{}", Uuid::now_v7());
+        let listing = repo
+            .create_listing(
+                seller_id,
+                CreateListingRequest {
+                    asset_id,
+                    asset_version_id: version_id,
+                    title: "Approved Listing".to_string(),
+                    slug: uniq("approved-listing"),
+                    summary: "summary".to_string(),
+                    description: Some("desc".to_string()),
+                    visibility: ListingVisibility::Private,
+                    category_id: None,
+                    tags: vec!["phase5".to_string()],
+                    cover_object_key: None,
+                },
+                Some(format!("idem-{}", Uuid::now_v7())),
+                Some(request_id.clone()),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("create listing should succeed");
+        assert_eq!(listing.status, ListingStatus::Draft);
+
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM listing_events WHERE listing_id = $1 AND action = 'listing.created'",
+        )
+        .bind(listing.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count listing events");
+        assert_eq!(events, 1);
+
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM audit_logs WHERE resource_type='listing' AND resource_id=$1 AND action='listing.created' AND request_id=$2",
+        )
+        .bind(listing.id)
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count audit logs");
+        assert_eq!(audits, 1);
+
+        let outbox_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM outbox_events WHERE aggregate_type='listing' AND aggregate_id=$1 AND event_type='listing.created.v1'",
+        )
+        .bind(listing.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count outbox");
+        assert_eq!(outbox_count, 1);
+    }
+
+    #[tokio::test]
+    async fn create_listing_rejects_non_approved_asset() {
+        let (repo, _pool) = setup().await;
+        let seller_id =
+            create_user_with_role(&repo, domain_user::UserRole::Seller, "mk-non-approved").await;
+        let asset = repo
+            .create_asset(NewAssetInput {
+                owner_user_id: seller_id,
+                title: "Draft Asset".to_string(),
+                slug: uniq("draft-asset"),
+                description: None,
+                category: None,
+                tags: vec![],
+            })
+            .await
+            .expect("create asset should succeed");
+        let version = repo
+            .create_version(NewAssetVersionInput {
+                asset_id: asset.id,
+                created_by: seller_id,
+                version_label: Some("v1".to_string()),
+            })
+            .await
+            .expect("create version should succeed");
+
+        let err = repo
+            .create_listing(
+                seller_id,
+                CreateListingRequest {
+                    asset_id: asset.id,
+                    asset_version_id: version.id,
+                    title: "Invalid Listing".to_string(),
+                    slug: uniq("invalid-listing"),
+                    summary: "summary".to_string(),
+                    description: None,
+                    visibility: ListingVisibility::Private,
+                    category_id: None,
+                    tags: vec![],
+                    cover_object_key: None,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("non-approved asset should be rejected");
+        assert!(matches!(err, AppAssetError::Unprocessable(_)));
+    }
+
+    #[tokio::test]
+    async fn create_listing_rejects_other_owner_asset() {
+        let (repo, pool) = setup().await;
+        let (owner_id, asset_id, version_id) = seed_approved_asset_version(&repo, &pool).await;
+        let other_seller_id =
+            create_user_with_role(&repo, domain_user::UserRole::Seller, "mk-other").await;
+
+        let err = repo
+            .create_listing(
+                other_seller_id,
+                CreateListingRequest {
+                    asset_id,
+                    asset_version_id: version_id,
+                    title: "Other Seller Listing".to_string(),
+                    slug: uniq("other-seller-listing"),
+                    summary: "summary".to_string(),
+                    description: None,
+                    visibility: ListingVisibility::Private,
+                    category_id: None,
+                    tags: vec![],
+                    cover_object_key: None,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("other seller should be forbidden");
+        assert!(matches!(err, AppAssetError::Forbidden));
+        assert_ne!(owner_id, other_seller_id);
+    }
+
+    #[tokio::test]
+    async fn publish_listing_requires_active_sales_plan() {
+        let (repo, pool) = setup().await;
+        let (seller_id, asset_id, version_id) = seed_approved_asset_version(&repo, &pool).await;
+        let listing = create_listing_for_approved_asset(
+            &repo,
+            seller_id,
+            asset_id,
+            version_id,
+            &uniq("no-plan"),
+        )
+        .await;
+
+        let err = repo
+            .publish_listing(
+                seller_id,
+                listing.id,
+                Some(ListingVisibility::Public),
+                Some("go live".to_string()),
+                None,
+                None,
+            )
+            .await
+            .expect_err("publish without active sales plan should fail");
+        assert!(matches!(err, AppAssetError::Unprocessable(_)));
+    }
+
+    #[tokio::test]
+    async fn publish_listing_succeeds_with_active_sales_plan_and_becomes_publicly_visible() {
+        let (repo, pool) = setup().await;
+        let (seller_id, asset_id, version_id) = seed_approved_asset_version(&repo, &pool).await;
+        let listing = create_listing_for_approved_asset(
+            &repo,
+            seller_id,
+            asset_id,
+            version_id,
+            &uniq("publish-ok"),
+        )
+        .await;
+
+        let sales_plan = repo
+            .create_sales_plan(
+                seller_id,
+                listing.id,
+                CreateSalesPlanRequest {
+                    name: "Pro Plan".to_string(),
+                    description: Some("pro".to_string()),
+                    billing_model: BillingModel::OneTime,
+                    license_scope: LicenseScope::DownloadOnce,
+                    delivery_mode: DeliveryMode::Download,
+                    currency: "CNY".to_string(),
+                    price_amount: "88.123456".to_string(),
+                    valid_days: Some(30),
+                    download_limit: Some(10),
+                    api_call_limit: Some(1000),
+                    api_rate_limit_per_minute: Some(10),
+                    min_purchase_quantity: Some(1),
+                    max_purchase_quantity: Some(10),
+                    terms: serde_json::json!({"license":"basic"}),
+                },
+                Some(format!("idem-plan-{}", Uuid::now_v7())),
+                Some(format!("req-{}", Uuid::now_v7())),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("create sales plan should succeed");
+
+        repo.change_sales_plan_status(
+            seller_id,
+            sales_plan.id,
+            SalesPlanStatus::Active,
+            Some(format!("req-{}", Uuid::now_v7())),
+            Some(format!("corr-{}", Uuid::now_v7())),
+        )
+        .await
+        .expect("activate sales plan should succeed");
+
+        let published = repo
+            .publish_listing(
+                seller_id,
+                listing.id,
+                Some(ListingVisibility::Public),
+                Some("go live".to_string()),
+                Some(format!("req-{}", Uuid::now_v7())),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("publish listing should succeed")
+            .expect("published listing should exist");
+        assert_eq!(published.status, ListingStatus::Active);
+        assert_eq!(published.visibility, ListingVisibility::Public);
+
+        let public_listing = repo
+            .get_public_listing_by_id(listing.id)
+            .await
+            .expect("get public listing should succeed");
+        assert!(public_listing.is_some());
+
+        let outbox_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM outbox_events WHERE aggregate_id=$1 AND event_type='listing.published.v1'",
+        )
+        .bind(listing.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count publish outbox events");
+        assert_eq!(outbox_count, 1);
+    }
+
+    #[tokio::test]
+    async fn second_active_listing_for_same_asset_version_is_rejected() {
+        let (repo, pool) = setup().await;
+        let (seller_id, asset_id, version_id) = seed_approved_asset_version(&repo, &pool).await;
+
+        let listing1 = create_listing_for_approved_asset(
+            &repo,
+            seller_id,
+            asset_id,
+            version_id,
+            &uniq("listing-a"),
+        )
+        .await;
+        let listing2 = create_listing_for_approved_asset(
+            &repo,
+            seller_id,
+            asset_id,
+            version_id,
+            &uniq("listing-b"),
+        )
+        .await;
+
+        for listing in [listing1.clone(), listing2.clone()] {
+            let plan = repo
+                .create_sales_plan(
+                    seller_id,
+                    listing.id,
+                    CreateSalesPlanRequest {
+                        name: "Plan".to_string(),
+                        description: None,
+                        billing_model: BillingModel::OneTime,
+                        license_scope: LicenseScope::DownloadOnce,
+                        delivery_mode: DeliveryMode::Download,
+                        currency: "CNY".to_string(),
+                        price_amount: "10".to_string(),
+                        valid_days: Some(7),
+                        download_limit: Some(1),
+                        api_call_limit: Some(10),
+                        api_rate_limit_per_minute: Some(1),
+                        min_purchase_quantity: Some(1),
+                        max_purchase_quantity: None,
+                        terms: serde_json::json!({}),
+                    },
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("create sales plan");
+            repo.change_sales_plan_status(seller_id, plan.id, SalesPlanStatus::Active, None, None)
+                .await
+                .expect("activate sales plan");
+        }
+
+        repo.publish_listing(
+            seller_id,
+            listing1.id,
+            Some(ListingVisibility::Public),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("first listing publish should succeed");
+
+        let err = repo
+            .publish_listing(
+                seller_id,
+                listing2.id,
+                Some(ListingVisibility::Public),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("second listing publish should fail");
+        assert!(matches!(err, AppAssetError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn force_unlist_hides_public_listing_and_restore_moves_to_paused() {
+        let (repo, _pool) = setup().await;
+        let (seller_id, asset_id, version_id) = seed_approved_asset_version(&repo, &_pool).await;
+        let admin_id = create_user_with_role(&repo, domain_user::UserRole::Admin, "mk-admin").await;
+        let listing = create_listing_for_approved_asset(
+            &repo,
+            seller_id,
+            asset_id,
+            version_id,
+            &uniq("force-unlist"),
+        )
+        .await;
+
+        let plan = repo
+            .create_sales_plan(
+                seller_id,
+                listing.id,
+                CreateSalesPlanRequest {
+                    name: "Force Plan".to_string(),
+                    description: None,
+                    billing_model: BillingModel::OneTime,
+                    license_scope: LicenseScope::DownloadOnce,
+                    delivery_mode: DeliveryMode::Download,
+                    currency: "CNY".to_string(),
+                    price_amount: "66.000001".to_string(),
+                    valid_days: Some(15),
+                    download_limit: Some(2),
+                    api_call_limit: Some(200),
+                    api_rate_limit_per_minute: Some(5),
+                    min_purchase_quantity: Some(1),
+                    max_purchase_quantity: None,
+                    terms: serde_json::json!({}),
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create plan");
+        repo.change_sales_plan_status(seller_id, plan.id, SalesPlanStatus::Active, None, None)
+            .await
+            .expect("activate plan");
+        repo.publish_listing(
+            seller_id,
+            listing.id,
+            Some(ListingVisibility::Public),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("publish listing");
+
+        let forced = repo
+            .force_unlist_listing(
+                admin_id,
+                listing.id,
+                "policy".to_string(),
+                Some(format!("req-{}", Uuid::now_v7())),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("force unlist should succeed")
+            .expect("listing should exist");
+        assert_eq!(forced.status, ListingStatus::ForceUnlisted);
+
+        let public_listing = repo
+            .get_public_listing_by_id(listing.id)
+            .await
+            .expect("public read should succeed");
+        assert!(public_listing.is_none());
+
+        let plans = repo
+            .list_sales_plans_for_listing_seller(seller_id, listing.id)
+            .await
+            .expect("list plans should succeed");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].status, SalesPlanStatus::Paused);
+
+        let restored = repo
+            .restore_listing(
+                admin_id,
+                listing.id,
+                RestoreListingRequest {
+                    reason: Some("appeal passed".to_string()),
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("restore should succeed")
+            .expect("listing should exist");
+        assert_eq!(restored.status, ListingStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn update_sales_plan_price_creates_new_version_row() {
+        let (repo, pool) = setup().await;
+        let (seller_id, asset_id, version_id) = seed_approved_asset_version(&repo, &pool).await;
+        let listing = create_listing_for_approved_asset(
+            &repo,
+            seller_id,
+            asset_id,
+            version_id,
+            &uniq("update-plan"),
+        )
+        .await;
+
+        let created = repo
+            .create_sales_plan(
+                seller_id,
+                listing.id,
+                CreateSalesPlanRequest {
+                    name: "Starter".to_string(),
+                    description: None,
+                    billing_model: BillingModel::OneTime,
+                    license_scope: LicenseScope::DownloadOnce,
+                    delivery_mode: DeliveryMode::Download,
+                    currency: "CNY".to_string(),
+                    price_amount: "9.990000".to_string(),
+                    valid_days: Some(30),
+                    download_limit: Some(10),
+                    api_call_limit: Some(100),
+                    api_rate_limit_per_minute: Some(10),
+                    min_purchase_quantity: Some(1),
+                    max_purchase_quantity: None,
+                    terms: serde_json::json!({}),
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("create sales plan");
+
+        let updated = repo
+            .update_sales_plan(
+                seller_id,
+                created.id,
+                UpdateSalesPlanRequest {
+                    name: None,
+                    description: None,
+                    billing_model: None,
+                    license_scope: None,
+                    delivery_mode: None,
+                    currency: None,
+                    price_amount: Some("19.123456".to_string()),
+                    valid_days: Some(60),
+                    download_limit: None,
+                    api_call_limit: None,
+                    api_rate_limit_per_minute: None,
+                    min_purchase_quantity: None,
+                    max_purchase_quantity: None,
+                    terms: None,
+                },
+                Some(format!("req-{}", Uuid::now_v7())),
+                Some(format!("corr-{}", Uuid::now_v7())),
+            )
+            .await
+            .expect("update sales plan")
+            .expect("updated row should exist");
+        assert_eq!(updated.active_version_no, 2);
+        assert_eq!(updated.price_amount, "19.123456");
+
+        let version_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(1)::bigint FROM sales_plan_versions WHERE sales_plan_id=$1",
+        )
+        .bind(created.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count plan versions");
+        assert_eq!(version_rows, 2);
     }
 
     #[test]

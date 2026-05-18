@@ -1,0 +1,12 @@
+[package]
+name = "domain-marketplace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+time.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

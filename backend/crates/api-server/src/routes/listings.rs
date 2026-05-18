@@ -4,9 +4,10 @@ use std::{
     time::Duration,
 };
 
-use app_assets::{
-    AppAssetError, ChangeListingStatusRequest, CreateListingRequest, CreateSalesPlanRequest,
-    ForceUnlistRequest, ListingSummary, RestoreListingRequest, SalesPlanSummary,
+use app_assets::AppAssetError;
+use app_marketplace::{
+    ChangeListingStatusRequest, CreateListingRequest, CreateSalesPlanRequest, ForceUnlistRequest,
+    ListingEventSummary, ListingSummary, RestoreListingRequest, SalesPlanSummary,
     UpdateListingRequest, UpdateSalesPlanRequest,
 };
 use axum::{
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    extractors::current_user::{AdminUser, AuthenticatedUser, SellerUser},
+    extractors::current_user::{AdminUser, BuyerUser, SellerUser},
     routes::assets::{
         correlation_id_from_headers, ip_address_from_headers, request_id_from_headers,
         require_permission, require_permission_with_request, user_agent_from_headers,
@@ -41,9 +42,9 @@ fn map_asset_error(err: AppAssetError) -> ApiError {
     }
 }
 
-fn asset_service(state: &AppState) -> Result<&app_assets::AssetService, ApiError> {
+fn marketplace_service(state: &AppState) -> Result<&app_marketplace::MarketplaceService, ApiError> {
     state
-        .asset_service
+        .marketplace_service
         .as_deref()
         .ok_or(ApiError::InternalServerError)
 }
@@ -144,6 +145,17 @@ pub fn public_listings_router(state: AppState) -> Router<AppState> {
         .with_state(state)
 }
 
+pub fn buyer_listings_router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/listings/{listing_id}", get(get_buyer_listing))
+        .route(
+            "/listings/{listing_id}/sales-plans",
+            get(get_buyer_listing_sales_plans),
+        )
+        .route("/sales-plans/{sales_plan_id}", get(get_buyer_sales_plan))
+        .with_state(state)
+}
+
 pub fn admin_listings_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/listings", get(list_admin_listings))
@@ -215,7 +227,7 @@ pub async fn create_listing(
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned);
 
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .create_listing(
             user.user_id,
             req,
@@ -247,7 +259,7 @@ pub async fn update_listing(
     .await?;
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .update_listing(user.user_id, listing_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -284,7 +296,7 @@ pub async fn list_seller_listings(
         return Ok(Json(parsed));
     }
 
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .list_seller_listings(user.user_id, q.status, page, page_size)
         .await
         .map_err(map_asset_error)?;
@@ -313,7 +325,7 @@ pub async fn get_seller_listing(
         Some(listing_id),
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .get_seller_listing(user.user_id, listing_id)
         .await
         .map_err(map_asset_error)?;
@@ -352,7 +364,7 @@ pub async fn publish_listing(
     }
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .publish_listing(user.user_id, listing_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -378,7 +390,7 @@ pub async fn pause_listing(
     .await?;
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .pause_listing(user.user_id, listing_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -404,7 +416,7 @@ pub async fn archive_listing(
     .await?;
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .archive_listing(user.user_id, listing_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -439,7 +451,7 @@ pub async fn create_sales_plan(
 
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .create_sales_plan(
             user.user_id,
             listing_id,
@@ -468,7 +480,7 @@ pub async fn list_seller_sales_plans(
         Some(listing_id),
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .list_seller_sales_plans(user.user_id, listing_id)
         .await
         .map_err(map_asset_error)?;
@@ -507,7 +519,7 @@ pub async fn update_sales_plan(
     }
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .update_sales_plan(user.user_id, sales_plan_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -532,7 +544,7 @@ pub async fn activate_sales_plan(
     .await?;
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .activate_sales_plan(user.user_id, sales_plan_id, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -557,7 +569,7 @@ pub async fn pause_sales_plan(
     .await?;
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .pause_sales_plan(user.user_id, sales_plan_id, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -582,7 +594,7 @@ pub async fn archive_sales_plan(
     .await?;
     let request_id = request_id_from_headers(&headers);
     let correlation_id = correlation_id_from_headers(&headers);
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .archive_sales_plan(user.user_id, sales_plan_id, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -605,7 +617,7 @@ pub async fn get_public_listing(
             serde_json::from_str(&cached).map_err(|_| ApiError::InternalServerError)?;
         return Ok(Json(parsed));
     }
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .get_public_listing(listing_id)
         .await
         .map_err(map_asset_error)?;
@@ -638,7 +650,7 @@ pub async fn get_public_listing_sales_plans(
             serde_json::from_str(&cached).map_err(|_| ApiError::InternalServerError)?;
         return Ok(Json(parsed));
     }
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .get_public_listing_sales_plans(listing_id)
         .await
         .map_err(map_asset_error)?;
@@ -671,7 +683,7 @@ pub async fn get_public_sales_plan(
             serde_json::from_str(&cached).map_err(|_| ApiError::InternalServerError)?;
         return Ok(Json(parsed));
     }
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .get_public_sales_plan(sales_plan_id)
         .await
         .map_err(map_asset_error)?;
@@ -689,6 +701,57 @@ pub async fn get_public_sales_plan(
     Ok(Json(out))
 }
 
+#[utoipa::path(get, path = "/api/v1/buyer/listings/{listing_id}", tag = "buyer-listings", security(("bearerAuth" = [])), params(("listing_id"=Uuid, Path)), responses((status=200, body=ListingSummary)))]
+pub async fn get_buyer_listing(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+    Path(listing_id): Path<Uuid>,
+) -> Result<Json<ListingSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "buyer:listing:read",
+        ResourceKind::Listing,
+        None,
+    )
+    .await?;
+    get_public_listing(State(state), Path(listing_id)).await
+}
+
+#[utoipa::path(get, path = "/api/v1/buyer/listings/{listing_id}/sales-plans", tag = "buyer-listings", security(("bearerAuth" = [])), params(("listing_id"=Uuid, Path)), responses((status=200, body=[SalesPlanSummary])))]
+pub async fn get_buyer_listing_sales_plans(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+    Path(listing_id): Path<Uuid>,
+) -> Result<Json<Vec<SalesPlanSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "buyer:listing:read",
+        ResourceKind::Listing,
+        None,
+    )
+    .await?;
+    get_public_listing_sales_plans(State(state), Path(listing_id)).await
+}
+
+#[utoipa::path(get, path = "/api/v1/buyer/sales-plans/{sales_plan_id}", tag = "buyer-listings", security(("bearerAuth" = [])), params(("sales_plan_id"=Uuid, Path)), responses((status=200, body=SalesPlanSummary)))]
+pub async fn get_buyer_sales_plan(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+    Path(sales_plan_id): Path<Uuid>,
+) -> Result<Json<SalesPlanSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "buyer:listing:read",
+        ResourceKind::Listing,
+        None,
+    )
+    .await?;
+    get_public_sales_plan(State(state), Path(sales_plan_id)).await
+}
+
 #[utoipa::path(get, path = "/api/v1/admin/listings", tag = "admin-listings", security(("bearerAuth" = [])), responses((status=200, body=[ListingSummary])))]
 pub async fn list_admin_listings(
     State(state): State<AppState>,
@@ -703,7 +766,7 @@ pub async fn list_admin_listings(
         None,
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .list_admin_listings(q.status, q.page.unwrap_or(1), q.page_size.unwrap_or(20))
         .await
         .map_err(map_asset_error)?;
@@ -724,19 +787,19 @@ pub async fn get_admin_listing(
         None,
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .get_admin_listing(listing_id)
         .await
         .map_err(map_asset_error)?;
     Ok(Json(out))
 }
 
-#[utoipa::path(get, path = "/api/v1/admin/listings/{listing_id}/events", tag = "admin-listings", security(("bearerAuth" = [])), params(("listing_id"=Uuid, Path)), responses((status=200, body=[app_assets::ListingEventSummary])))]
+#[utoipa::path(get, path = "/api/v1/admin/listings/{listing_id}/events", tag = "admin-listings", security(("bearerAuth" = [])), params(("listing_id"=Uuid, Path)), responses((status=200, body=[ListingEventSummary])))]
 pub async fn list_admin_listing_events(
     State(state): State<AppState>,
     AdminUser(user): AdminUser,
     Path(listing_id): Path<Uuid>,
-) -> Result<Json<Vec<app_assets::ListingEventSummary>>, ApiError> {
+) -> Result<Json<Vec<ListingEventSummary>>, ApiError> {
     require_permission(
         &state,
         &user,
@@ -745,7 +808,7 @@ pub async fn list_admin_listing_events(
         None,
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .list_admin_listing_events(listing_id)
         .await
         .map_err(map_asset_error)?;
@@ -774,7 +837,7 @@ pub async fn force_unlist_listing(
         user_agent_from_headers(&headers),
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .force_unlist_listing(user.user_id, listing_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
@@ -804,13 +867,10 @@ pub async fn restore_listing(
         user_agent_from_headers(&headers),
     )
     .await?;
-    let out = asset_service(&state)?
+    let out = marketplace_service(&state)?
         .restore_listing(user.user_id, listing_id, req, request_id, correlation_id)
         .await
         .map_err(map_asset_error)?;
     invalidate_listing_caches(&state, out.seller_id, listing_id).await;
     Ok(Json(out))
 }
-
-#[allow(dead_code)]
-async fn _buyer_probe(_: AuthenticatedUser) {}

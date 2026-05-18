@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 app-assets = { path = "../app-assets" }
+domain-marketplace = { path = "../domain-marketplace" }
 app-auth = { path = "../app-auth" }
 app-outbox = { path = "../app-outbox" }
 domain-assets = { path = "../domain-assets" }
@@ -24,6 +25,7 @@ hex.workspace = true
 argon2.workspace = true
 rand_core.workspace = true
 anyhow.workspace = true
+rust_decimal.workspace = true
 
 [dev-dependencies]
 infra-config = { path = "../infra-config" }

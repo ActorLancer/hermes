@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use crate::{
@@ -1017,10 +1018,10 @@ impl AssetService {
     }
 
     fn parse_non_negative_decimal(&self, s: &str) -> AppAssetResult<()> {
-        let amount: f64 = s
-            .parse()
+        let amount = s
+            .parse::<Decimal>()
             .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
-        if amount < 0.0 {
+        if amount.is_sign_negative() {
             return Err(AppAssetError::InvalidInput(
                 "price_amount must be >= 0".to_string(),
             ));
