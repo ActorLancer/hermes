@@ -7,6 +7,7 @@ edition.workspace = true
 app-worker = { path = "../app-worker" }
 app-assets = { path = "../app-assets" }
 app-auth = { path = "../app-auth" }
+app-payment = { path = "../app-payment" }
 infra-config = { path = "../infra-config" }
 infra-db = { path = "../infra-db" }
 infra-nats = { path = "../infra-nats" }

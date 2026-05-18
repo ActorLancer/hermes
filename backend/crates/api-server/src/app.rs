@@ -6,6 +6,7 @@ use app_assets::AssetService;
 use app_auth::Mailer;
 use app_authz::DefaultAuthorizationService;
 use app_marketplace::MarketplaceService;
+use app_payment::PaymentService;
 use axum::serve;
 use infra_auth::{
     Argon2PasswordHasher, HmacRefreshTokenGenerator, HmacVerificationCodeGenerator, JwtTokenIssuer,
@@ -207,10 +208,17 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let marketplace_service = MarketplaceService {
         repo: Arc::new(repos.clone()),
     };
+    let payment_service = PaymentService {
+        pool: sqlx_pool.clone(),
+        redis: Some(redis.clone()),
+        env: config.nats.environment.clone(),
+        config: config.payment.clone(),
+    };
 
     let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service)
         .with_asset_service(asset_service)
-        .with_marketplace_service(marketplace_service);
+        .with_marketplace_service(marketplace_service)
+        .with_payment_service(payment_service);
 
     let app = build_router(state.clone());
     let addr: SocketAddr = config

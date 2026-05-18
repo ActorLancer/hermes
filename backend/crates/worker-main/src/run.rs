@@ -53,6 +53,7 @@ use crate::{
 use anyhow::Context;
 use app_assets::ObjectStorage;
 use app_auth::Mailer;
+use app_payment::PaymentService;
 use app_worker::{
     AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
     FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig,
@@ -343,6 +344,12 @@ pub async fn run_embedded(
     };
 
     let mut shutdown_rx_loop = shutdown_rx.clone();
+    let payment_service = PaymentService {
+        pool: pool.clone(),
+        redis: registry.redis_state.as_deref().cloned(),
+        env: env.clone(),
+        config: config.payment.clone(),
+    };
     loop {
         if *shutdown_rx_loop.borrow() {
             info!("worker loop stopping due to shutdown request");
@@ -384,6 +391,15 @@ pub async fn run_embedded(
             && let Err(e) = dispatcher.process_due_once(20).await
         {
             error!(error=?e, "email outbox poller failed");
+        }
+
+        if role.includes_consumer() && config.worker.enabled {
+            if let Err(e) = payment_service.process_order_timeout_once(100).await {
+                error!(error=?e, "order timeout worker iteration failed");
+            }
+            if let Err(e) = payment_service.process_payment_reconcile_once(100).await {
+                error!(error=?e, "payment reconcile worker iteration failed");
+            }
         }
 
         if role.includes_dlq() && config.dlq_watcher.enabled {
@@ -545,6 +561,8 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.quality.>"),
         format!("hermes.{env}.file.>"),
         format!("hermes.{env}.authz.>"),
+        format!("hermes.{env}.order.>"),
+        format!("hermes.{env}.payment.>"),
     ]
 }
 
@@ -706,7 +724,7 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let subjects = default_event_subjects(env);
-        assert_eq!(subjects.len(), 7);
+        assert_eq!(subjects.len(), 9);
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);

@@ -1,0 +1,25 @@
+[package]
+name = "app-payment"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+infra-config = { path = "../infra-config" }
+infra-redis = { path = "../infra-redis" }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+time.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

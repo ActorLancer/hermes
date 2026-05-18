@@ -1,0 +1,19 @@
+[payment]
+default_provider = "mock"
+order_ttl_minutes = 30
+payment_ttl_minutes = 30
+currency = "CNY"
+enable_outbox = true
+enable_audit_log = true
+
+[payment.mock]
+enabled = true
+method = "mock_balance"
+auto_confirm = true
+require_sufficient_balance = true
+allow_negative_balance = false
+buyer_default_balance = "100000.00"
+seller_default_balance = "0.00"
+admin_default_balance = "0.00"
+platform_fee_rate = "0.0000"
+create_wallet_on_register = true

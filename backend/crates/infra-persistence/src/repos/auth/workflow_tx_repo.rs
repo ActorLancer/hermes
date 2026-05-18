@@ -119,6 +119,46 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
         .await
         .map_err(|_| AppAuthError::Internal)?;
 
+        let create_wallet_on_register = std::env::var("MOCK_CREATE_WALLET_ON_REGISTER")
+            .ok()
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+            .unwrap_or(true);
+        if create_wallet_on_register {
+            let currency = std::env::var("PAYMENT_CURRENCY")
+                .ok()
+                .unwrap_or_else(|| "CNY".to_string())
+                .to_ascii_uppercase();
+            let default_balance = match user.role {
+                domain_user::UserRole::Buyer => std::env::var("MOCK_BUYER_DEFAULT_BALANCE")
+                    .ok()
+                    .unwrap_or_else(|| "100000.00".to_string()),
+                domain_user::UserRole::Seller => std::env::var("MOCK_SELLER_DEFAULT_BALANCE")
+                    .ok()
+                    .unwrap_or_else(|| "0.00".to_string()),
+                domain_user::UserRole::Admin => std::env::var("MOCK_ADMIN_DEFAULT_BALANCE")
+                    .ok()
+                    .unwrap_or_else(|| "0.00".to_string()),
+            };
+
+            let wallet_id = Uuid::now_v7();
+            sqlx::query(
+                r#"
+                INSERT INTO user_wallets (
+                    id, user_id, currency, available_balance, frozen_balance,
+                    total_income, total_expense, version, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, 0, 0, 0, 0, NOW(), NOW())
+                ON CONFLICT (user_id, currency) DO NOTHING
+                "#,
+            )
+            .bind(wallet_id)
+            .bind(user.id)
+            .bind(&currency)
+            .bind(&default_balance)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppAuthError::Internal)?;
+        }
+
         sqlx::query(
             "UPDATE email_verification_codes SET consumed_at = NOW(), attempts = attempts + 1 WHERE id = $1",
         )

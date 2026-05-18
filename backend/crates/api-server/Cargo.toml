@@ -13,6 +13,7 @@ domain-user = { path = "../domain-user" }
 app-auth = { path = "../app-auth" }
 app-assets = { path = "../app-assets" }
 app-marketplace = { path = "../app-marketplace" }
+app-payment = { path = "../app-payment" }
 app-authz = { path = "../app-authz" }
 domain-authz = { path = "../domain-authz" }
 infra-auth = { path = "../infra-auth" }

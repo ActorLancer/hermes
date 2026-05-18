@@ -10,6 +10,7 @@ members = [
   "crates/domain-kernel",
   "crates/domain-user",
   "crates/app-marketplace",
+  "crates/app-payment",
   "crates/app-assets",
   "crates/app-auth",
   "crates/app-authz",

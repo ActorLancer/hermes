@@ -23,6 +23,11 @@ impl ResourceResolver for DatabaseResourceResolver {
             ResourceKind::Asset => self.resolve_asset(resource_id).await,
             ResourceKind::Listing => self.resolve_listing(resource_id).await,
             ResourceKind::SalesPlan => self.resolve_sales_plan(resource_id).await,
+            ResourceKind::Order => self.resolve_order(resource_id).await,
+            ResourceKind::Payment => self.resolve_payment(resource_id).await,
+            ResourceKind::Wallet => self.resolve_wallet(resource_id).await,
+            ResourceKind::WalletLedger => self.resolve_wallet_ledger(resource_id).await,
+            ResourceKind::Revenue => self.resolve_revenue(resource_id).await,
             ResourceKind::AssetFile => self.resolve_asset_file(resource_id).await,
             ResourceKind::QualityProfile => self.resolve_quality_profile(resource_id).await,
             ResourceKind::Admin
@@ -155,6 +160,133 @@ impl DatabaseResourceResolver {
             kind: ResourceKind::SalesPlan,
             id: Some(id),
             owner_user_id: Some(owner_user_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({}),
+        })
+    }
+
+    async fn resolve_order(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT buyer_id, seller_id, status::text AS status
+            FROM orders
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let buyer_id: Uuid = row.get("buyer_id");
+        let seller_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::Order,
+            id: Some(id),
+            owner_user_id: Some(buyer_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({ "buyer_id": buyer_id, "seller_id": seller_id }),
+        })
+    }
+
+    async fn resolve_payment(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT buyer_id, seller_id, status::text AS status
+            FROM payments
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let buyer_id: Uuid = row.get("buyer_id");
+        let seller_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::Payment,
+            id: Some(id),
+            owner_user_id: Some(buyer_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({ "buyer_id": buyer_id, "seller_id": seller_id }),
+        })
+    }
+
+    async fn resolve_wallet(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT user_id, currency
+            FROM user_wallets
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let user_id: Uuid = row.get("user_id");
+        let currency: String = row.get("currency");
+        Ok(ResourceContext {
+            kind: ResourceKind::Wallet,
+            id: Some(id),
+            owner_user_id: Some(user_id),
+            status: Some("active".to_string()),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({ "currency": currency }),
+        })
+    }
+
+    async fn resolve_wallet_ledger(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT user_id
+            FROM wallet_ledger_entries
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let user_id: Uuid = row.get("user_id");
+        Ok(ResourceContext {
+            kind: ResourceKind::WalletLedger,
+            id: Some(id),
+            owner_user_id: Some(user_id),
+            status: Some("active".to_string()),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({}),
+        })
+    }
+
+    async fn resolve_revenue(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT seller_id, status::text AS status
+            FROM seller_revenue_records
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let seller_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::Revenue,
+            id: Some(id),
+            owner_user_id: Some(seller_id),
             status: Some(status),
             sensitivity: ResourceSensitivity::PrivateMetadata,
             metadata: serde_json::json!({}),

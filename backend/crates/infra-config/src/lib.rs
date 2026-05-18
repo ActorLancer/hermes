@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub mail: MailConfig,
     pub captcha: CaptchaConfig,
     pub authz: AuthzConfig,
+    pub payment: PaymentConfig,
     pub pii: PiiConfig,
     pub lakehouse: LakehouseConfig,
     pub nats: NatsConfig,
@@ -244,6 +245,38 @@ impl AppConfig {
             .set_default("authz.audit_deny_enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("authz.audit_admin_action_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.default_provider", "mock")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.order_ttl_minutes", 30)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.payment_ttl_minutes", 30)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.currency", "CNY")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.enable_outbox", true)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.enable_audit_log", true)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.method", "mock_balance")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.auto_confirm", true)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.require_sufficient_balance", true)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.allow_negative_balance", false)
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.buyer_default_balance", "100000.00")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.seller_default_balance", "0.00")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.admin_default_balance", "0.00")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.platform_fee_rate", "0.0000")
+            .map_err(ConfigError::Build)?
+            .set_default("payment.mock.create_wallet_on_register", true)
             .map_err(ConfigError::Build)?
             .set_default("pii.enabled", true)
             .map_err(ConfigError::Build)?
@@ -777,6 +810,63 @@ impl AppConfig {
             "AUTHZ_AUDIT_ADMIN_ACTION_ENABLED",
             "authz.audit_admin_action_enabled",
         )?;
+        builder = override_if_set(
+            builder,
+            "PAYMENT_DEFAULT_PROVIDER",
+            "payment.default_provider",
+        )?;
+        builder = override_if_set(
+            builder,
+            "PAYMENT_ORDER_TTL_MINUTES",
+            "payment.order_ttl_minutes",
+        )?;
+        builder = override_if_set(
+            builder,
+            "PAYMENT_PAYMENT_TTL_MINUTES",
+            "payment.payment_ttl_minutes",
+        )?;
+        builder = override_if_set(builder, "PAYMENT_CURRENCY", "payment.currency")?;
+        builder = override_if_set(builder, "MOCK_PAYMENT_ENABLED", "payment.mock.enabled")?;
+        builder = override_if_set(
+            builder,
+            "MOCK_PAYMENT_AUTO_CONFIRM",
+            "payment.mock.auto_confirm",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_PAYMENT_REQUIRE_SUFFICIENT_BALANCE",
+            "payment.mock.require_sufficient_balance",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_PAYMENT_ALLOW_NEGATIVE_BALANCE",
+            "payment.mock.allow_negative_balance",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_BUYER_DEFAULT_BALANCE",
+            "payment.mock.buyer_default_balance",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_SELLER_DEFAULT_BALANCE",
+            "payment.mock.seller_default_balance",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_ADMIN_DEFAULT_BALANCE",
+            "payment.mock.admin_default_balance",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_PLATFORM_FEE_RATE",
+            "payment.mock.platform_fee_rate",
+        )?;
+        builder = override_if_set(
+            builder,
+            "MOCK_CREATE_WALLET_ON_REGISTER",
+            "payment.mock.create_wallet_on_register",
+        )?;
         builder = override_if_set(builder, "LAKEHOUSE_ENABLED", "lakehouse.enabled")?;
         builder = override_if_set(
             builder,
@@ -1250,6 +1340,38 @@ impl AppConfig {
         require_positive_u64(
             "authz.decision_cache_ttl_seconds",
             self.authz.decision_cache_ttl_seconds,
+        )?;
+        require_non_empty("payment.default_provider", &self.payment.default_provider)?;
+        require_positive_u64("payment.order_ttl_minutes", self.payment.order_ttl_minutes)?;
+        require_positive_u64(
+            "payment.payment_ttl_minutes",
+            self.payment.payment_ttl_minutes,
+        )?;
+        require_non_empty("payment.currency", &self.payment.currency)?;
+        if self.payment.currency.len() != 3
+            || self.payment.currency != self.payment.currency.to_ascii_uppercase()
+        {
+            return Err(ConfigError::Validation {
+                field: "payment.currency",
+                reason: "must be uppercase 3-char code".to_string(),
+            });
+        }
+        require_non_empty("payment.mock.method", &self.payment.mock.method)?;
+        require_non_empty(
+            "payment.mock.buyer_default_balance",
+            &self.payment.mock.buyer_default_balance,
+        )?;
+        require_non_empty(
+            "payment.mock.seller_default_balance",
+            &self.payment.mock.seller_default_balance,
+        )?;
+        require_non_empty(
+            "payment.mock.admin_default_balance",
+            &self.payment.mock.admin_default_balance,
+        )?;
+        require_non_empty(
+            "payment.mock.platform_fee_rate",
+            &self.payment.mock.platform_fee_rate,
         )?;
 
         require_non_empty(

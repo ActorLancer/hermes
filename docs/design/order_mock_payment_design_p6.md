@@ -1336,29 +1336,29 @@ GET /api/v1/admin/seller-revenue-records
 新增权限动作：
 
 ```text
-order.create
-order.read_own
-order.cancel_own
+order:create
+order:read_own
+order:cancel_own
 
-seller.order.read_related
-seller.revenue.read_own
+seller:order:read_related
+seller:revenue:read_own
 
-payment.create_own
-payment.read_own
-payment.refresh_own
+payment:create_own
+payment:read_own
+payment:refresh_own
 
-wallet.read_own
-wallet.ledger.read_own
+wallet:read_own
+wallet:ledger:read_own
 
-admin.order.list
-admin.order.read
-admin.payment.list
-admin.payment.read
-admin.payment.reconcile
-admin.wallet.list
-admin.wallet.read
-admin.wallet_ledger.read
-admin.seller_revenue.read
+admin:order:list
+admin:order:read
+admin:payment:list
+admin:payment:read
+admin:payment:reconcile
+admin:wallet:list
+admin:wallet:read
+admin:wallet_ledger:read
+admin:seller_revenue:read
 ```
 
 规则：
@@ -1621,6 +1621,15 @@ order.expires_at - now()
 4. 将 pending / created payment 更新为 closed
 5. 写 order_events / payment_events / audit_logs / outbox_events
 6. 提交事务
+```
+
+实现对齐说明：
+
+```text
+本阶段不新增 inbox_events / failed_tasks 表。
+消费执行记录与失败回放继续复用 Phase 1 既有表：
+- event_handler_runs
+- dead_letter_events
 ```
 
 ## 2. `worker-payment-reconcile`

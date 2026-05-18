@@ -22,6 +22,7 @@ use crate::{
             seller_listings_router,
         },
         notifications::notification_router,
+        orders::{admin_order_payment_router, order_payment_router},
     },
     state::AppState,
 };
@@ -89,9 +90,11 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", public_listings_router(state.clone()))
         .nest("/api/v1/public", public_assets_router(state.clone()))
         .nest("/api/v1", notification_router(state.clone()))
+        .nest("/api/v1", order_payment_router(state.clone()))
         .nest("/api/v1/me", me_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .nest("/api/v1/admin", admin_authz_router(state.clone()))
+        .nest("/api/v1/admin", admin_order_payment_router(state.clone()))
         .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", api_doc))
         // Axum applies layers inside-out, so this order yields:
         // SetRequestId -> TraceLayer -> PropagateRequestId -> CorsLayer
@@ -161,7 +164,7 @@ mod tests {
             .expect("redis connection should succeed");
         let redis_state = redis.expect("redis should be enabled");
         let sqlx_pool = db.sqlx.clone().expect("sqlx should be enabled");
-        let repos = SqlxAuthRepositories::new(sqlx_pool);
+        let repos = SqlxAuthRepositories::new(sqlx_pool.clone());
         let auth_service = app_auth::AuthService {
             users: std::sync::Arc::new(repos.clone()),
             credentials: std::sync::Arc::new(repos.clone()),
@@ -233,14 +236,20 @@ mod tests {
         };
 
         AppState::new(
-            app_config,
+            app_config.clone(),
             db,
-            Some(redis_state),
+            Some(redis_state.clone()),
             auth_service,
             authz_service,
         )
         .with_marketplace_service(app_marketplace::MarketplaceService {
             repo: Arc::new(repos),
+        })
+        .with_payment_service(app_payment::PaymentService {
+            pool: sqlx_pool,
+            redis: Some(redis_state),
+            env: "test".to_string(),
+            config: app_config.payment.clone(),
         })
     }
 
@@ -627,5 +636,41 @@ mod tests {
             .await
             .expect("response should be returned");
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn mock_pay_requires_authentication() {
+        let app = build_router(test_state().await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/orders/{}/payments/mock/pay",
+                        Uuid::now_v7()
+                    ))
+                    .header("Idempotency-Key", Uuid::now_v7().to_string())
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn alipay_notify_route_not_present() {
+        let app = build_router(test_state().await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/payments/alipay/notify")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

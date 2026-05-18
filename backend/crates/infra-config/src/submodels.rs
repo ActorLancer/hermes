@@ -259,6 +259,31 @@ pub struct AuthzConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct PaymentConfig {
+    pub default_provider: String,
+    pub order_ttl_minutes: u64,
+    pub payment_ttl_minutes: u64,
+    pub currency: String,
+    pub enable_outbox: bool,
+    pub enable_audit_log: bool,
+    pub mock: MockPaymentConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MockPaymentConfig {
+    pub enabled: bool,
+    pub method: String,
+    pub auto_confirm: bool,
+    pub require_sufficient_balance: bool,
+    pub allow_negative_balance: bool,
+    pub buyer_default_balance: String,
+    pub seller_default_balance: String,
+    pub admin_default_balance: String,
+    pub platform_fee_rate: String,
+    pub create_wallet_on_register: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct LakehouseConfig {
     pub enabled: bool,
     pub lakekeeper_catalog_url: String,

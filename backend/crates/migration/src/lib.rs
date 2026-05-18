@@ -17,6 +17,7 @@ mod m20260517_000014_enforce_single_upload_per_version;
 mod m20260517_000015_review_notification_hardening;
 mod m20260518_000016_phase5_listing_sales_plan;
 mod m20260518_000017_seed_market_categories;
+mod m20260518_000018_phase6_order_mock_payment;
 
 pub struct Migrator;
 
@@ -41,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260517_000015_review_notification_hardening::Migration),
             Box::new(m20260518_000016_phase5_listing_sales_plan::Migration),
             Box::new(m20260518_000017_seed_market_categories::Migration),
+            Box::new(m20260518_000018_phase6_order_mock_payment::Migration),
         ]
     }
 }
