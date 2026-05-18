@@ -1,11 +1,37 @@
 use app_auth::{AppAuthError, AppAuthResult, UserAuthRecord};
 use domain_user::UserRole;
+use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
+
+#[derive(Debug, Clone)]
+pub struct WalletInitSettings {
+    pub create_wallet_on_register: bool,
+    pub currency: String,
+    pub buyer_default_balance: Decimal,
+    pub seller_default_balance: Decimal,
+    pub admin_default_balance: Decimal,
+}
+
+impl Default for WalletInitSettings {
+    fn default() -> Self {
+        Self {
+            create_wallet_on_register: true,
+            currency: "CNY".to_string(),
+            buyer_default_balance: Decimal::from_str_exact("100000.00")
+                .expect("valid buyer default balance"),
+            seller_default_balance: Decimal::from_str_exact("0.00")
+                .expect("valid seller default balance"),
+            admin_default_balance: Decimal::from_str_exact("0.00")
+                .expect("valid admin default balance"),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SqlxAuthRepositories {
     pub(crate) pool: PgPool,
     pub(crate) nats_environment: String,
+    pub(crate) wallet_init: WalletInitSettings,
 }
 
 impl SqlxAuthRepositories {
@@ -15,11 +41,18 @@ impl SqlxAuthRepositories {
         Self {
             pool,
             nats_environment,
+            wallet_init: WalletInitSettings::default(),
         }
     }
 
     pub fn with_nats_environment(mut self, nats_environment: impl Into<String>) -> Self {
         self.nats_environment = nats_environment.into();
+        self
+    }
+
+    pub fn with_wallet_init(mut self, wallet_init: WalletInitSettings) -> Self {
+        self.wallet_init = wallet_init;
+        self.wallet_init.currency = self.wallet_init.currency.to_ascii_uppercase();
         self
     }
 

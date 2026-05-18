@@ -19,9 +19,12 @@ use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
 use infra_config::{AppConfig, CaptchaConfig};
 use infra_db::{check_database_health, connect_database, run_migrations};
 use infra_mail::SmtpMailer;
-use infra_persistence::{BootstrapAdminInput, SqlxAuthRepositories, seed_bootstrap_admin};
+use infra_persistence::{
+    BootstrapAdminInput, SqlxAuthRepositories, WalletInitSettings, seed_bootstrap_admin,
+};
 use infra_redis::{cleanup::cleanup_mode_name, connect_redis};
 use infra_storage::S3ObjectStorage;
+use rust_decimal::Decimal;
 use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tokio::signal;
@@ -86,7 +89,18 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     .await
     .context("failed to seed bootstrap admin")?;
 
-    let repos = SqlxAuthRepositories::new(sqlx_pool.clone());
+    let repos = SqlxAuthRepositories::new(sqlx_pool.clone()).with_wallet_init(WalletInitSettings {
+        create_wallet_on_register: config.payment.mock.create_wallet_on_register,
+        currency: config.payment.currency.to_ascii_uppercase(),
+        buyer_default_balance: Decimal::from_str_exact(&config.payment.mock.buyer_default_balance)
+            .context("invalid payment.mock.buyer_default_balance")?,
+        seller_default_balance: Decimal::from_str_exact(
+            &config.payment.mock.seller_default_balance,
+        )
+        .context("invalid payment.mock.seller_default_balance")?,
+        admin_default_balance: Decimal::from_str_exact(&config.payment.mock.admin_default_balance)
+            .context("invalid payment.mock.admin_default_balance")?,
+    });
 
     let password_hasher = Argon2PasswordHasher::new(
         config.auth.password_argon2_memory_cost_kib,

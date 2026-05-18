@@ -119,25 +119,11 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
         .await
         .map_err(|_| AppAuthError::Internal)?;
 
-        let create_wallet_on_register = std::env::var("MOCK_CREATE_WALLET_ON_REGISTER")
-            .ok()
-            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-            .unwrap_or(true);
-        if create_wallet_on_register {
-            let currency = std::env::var("PAYMENT_CURRENCY")
-                .ok()
-                .unwrap_or_else(|| "CNY".to_string())
-                .to_ascii_uppercase();
+        if self.wallet_init.create_wallet_on_register {
             let default_balance = match user.role {
-                domain_user::UserRole::Buyer => std::env::var("MOCK_BUYER_DEFAULT_BALANCE")
-                    .ok()
-                    .unwrap_or_else(|| "100000.00".to_string()),
-                domain_user::UserRole::Seller => std::env::var("MOCK_SELLER_DEFAULT_BALANCE")
-                    .ok()
-                    .unwrap_or_else(|| "0.00".to_string()),
-                domain_user::UserRole::Admin => std::env::var("MOCK_ADMIN_DEFAULT_BALANCE")
-                    .ok()
-                    .unwrap_or_else(|| "0.00".to_string()),
+                domain_user::UserRole::Buyer => self.wallet_init.buyer_default_balance,
+                domain_user::UserRole::Seller => self.wallet_init.seller_default_balance,
+                domain_user::UserRole::Admin => self.wallet_init.admin_default_balance,
             };
 
             let wallet_id = Uuid::now_v7();
@@ -152,8 +138,8 @@ impl AuthWorkflowTxRepository for SqlxAuthRepositories {
             )
             .bind(wallet_id)
             .bind(user.id)
-            .bind(&currency)
-            .bind(&default_balance)
+            .bind(&self.wallet_init.currency)
+            .bind(default_balance)
             .execute(&mut *tx)
             .await
             .map_err(|_| AppAuthError::Internal)?;

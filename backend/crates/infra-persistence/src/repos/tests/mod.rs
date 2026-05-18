@@ -5,15 +5,18 @@ use app_assets::{
     UpdateSalesPlanRequest,
 };
 use app_auth::{
-    AuthAuditRepository, AuthRequestContext, CreateEmailCodeInput, CredentialRepository,
-    EmailCodePurpose, EmailCodeRepository, RefreshTokenRepository, UserRepository,
+    AuthAuditRepository, AuthRequestContext, AuthWorkflowTxRepository, CreateEmailCodeInput,
+    CredentialRepository, EmailCodePurpose, EmailCodeRepository, NewUserRecord,
+    RefreshTokenRepository, RegisterTxInput, UserRepository,
 };
 use infra_config::AppConfig;
 use infra_db::connect_database;
+use rust_decimal::Decimal;
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::WalletInitSettings;
 use crate::repos::asset::{
     build_change_requirements_payload, derive_change_decision_reason, validate_listing_transition,
     validate_sales_plan_transition,
@@ -40,6 +43,29 @@ fn ctx() -> AuthRequestContext {
 
 fn uniq(label: &str) -> String {
     format!("{label}-{}", Uuid::now_v7())
+}
+
+async fn insert_register_email_code(pool: &sqlx::PgPool, email_normalized: &str, code_hash: &str) {
+    sqlx::query(
+        r#"
+        INSERT INTO email_verification_codes (
+            id, purpose, user_id, email_normalized, email_masked, code_hash,
+            challenge_id, attempts, max_attempts, expires_at, consumed_at,
+            request_ip, user_agent, request_id, created_at
+        )
+        VALUES (
+            $1, 'register', NULL, $2, 'm***@example.com', $3,
+            NULL, 0, 5, NOW() + INTERVAL '30 minute', NULL,
+            NULL, NULL, NULL, NOW()
+        )
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(email_normalized)
+    .bind(code_hash)
+    .execute(pool)
+    .await
+    .expect("insert register email code");
 }
 
 async fn seed_pending_review_case(
@@ -278,6 +304,93 @@ async fn create_user_and_credential() {
         .await
         .expect("get credential should succeed");
     assert_eq!(found.as_deref(), Some("hash-v1"));
+}
+
+#[tokio::test]
+async fn register_tx_creates_wallet_with_injected_settings() {
+    let (_repo, pool) = setup().await;
+    let repo = SqlxAuthRepositories::new(pool.clone()).with_wallet_init(WalletInitSettings {
+        create_wallet_on_register: true,
+        currency: "CNY".to_string(),
+        buyer_default_balance: Decimal::from_str_exact("4321.000000").expect("valid buyer balance"),
+        seller_default_balance: Decimal::from_str_exact("0.000000").expect("valid seller balance"),
+        admin_default_balance: Decimal::from_str_exact("0.000000").expect("valid admin balance"),
+    });
+
+    let email = format!("{}@example.com", uniq("register-wallet"));
+    let code_hash = format!("code-hash-{}", Uuid::now_v7());
+    insert_register_email_code(&pool, &email, &code_hash).await;
+
+    let user = repo
+        .register_tx(RegisterTxInput {
+            new_user: NewUserRecord {
+                username: uniq("register-wallet-user"),
+                email: email.clone(),
+                email_normalized: email.clone(),
+                display_name: "Register Wallet".to_string(),
+                role: domain_user::UserRole::Buyer,
+                email_verified_at: OffsetDateTime::now_utc(),
+            },
+            password_hash: "argon2-hash-placeholder".to_string(),
+            email_code_hash: code_hash,
+            context: ctx(),
+        })
+        .await
+        .expect("register tx should succeed");
+
+    let wallet_balance: Decimal = sqlx::query_scalar(
+        "SELECT available_balance FROM user_wallets WHERE user_id=$1 AND currency='CNY'",
+    )
+    .bind(user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("wallet should be created");
+    assert_eq!(
+        wallet_balance,
+        Decimal::from_str_exact("4321.000000").expect("valid decimal")
+    );
+}
+
+#[tokio::test]
+async fn register_tx_respects_disable_wallet_creation_setting() {
+    let (_repo, pool) = setup().await;
+    let repo = SqlxAuthRepositories::new(pool.clone()).with_wallet_init(WalletInitSettings {
+        create_wallet_on_register: false,
+        currency: "CNY".to_string(),
+        buyer_default_balance: Decimal::from_str_exact("1234.000000").expect("valid buyer balance"),
+        seller_default_balance: Decimal::from_str_exact("0.000000").expect("valid seller balance"),
+        admin_default_balance: Decimal::from_str_exact("0.000000").expect("valid admin balance"),
+    });
+
+    let email = format!("{}@example.com", uniq("register-no-wallet"));
+    let code_hash = format!("code-hash-{}", Uuid::now_v7());
+    insert_register_email_code(&pool, &email, &code_hash).await;
+
+    let user = repo
+        .register_tx(RegisterTxInput {
+            new_user: NewUserRecord {
+                username: uniq("register-no-wallet-user"),
+                email: email.clone(),
+                email_normalized: email.clone(),
+                display_name: "Register No Wallet".to_string(),
+                role: domain_user::UserRole::Buyer,
+                email_verified_at: OffsetDateTime::now_utc(),
+            },
+            password_hash: "argon2-hash-placeholder".to_string(),
+            email_code_hash: code_hash,
+            context: ctx(),
+        })
+        .await
+        .expect("register tx should succeed");
+
+    let wallet_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM user_wallets WHERE user_id=$1 AND currency='CNY'",
+    )
+    .bind(user.id)
+    .fetch_one(&pool)
+    .await
+    .expect("wallet count query should succeed");
+    assert_eq!(wallet_count, 0);
 }
 
 #[tokio::test]

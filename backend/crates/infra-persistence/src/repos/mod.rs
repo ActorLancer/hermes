@@ -7,4 +7,4 @@ mod repository;
 #[cfg(test)]
 mod tests;
 
-pub use repository::SqlxAuthRepositories;
+pub use repository::{SqlxAuthRepositories, WalletInitSettings};

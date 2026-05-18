@@ -30,6 +30,7 @@ pub struct CancelOrderRequest {
 pub struct OrderSummary {
     pub id: Uuid,
     pub order_no: String,
+    pub correlation_id: Option<String>,
     pub buyer_id: Uuid,
     pub seller_id: Uuid,
     pub listing_id: Uuid,
@@ -179,6 +180,12 @@ impl PaymentService {
             "seller:{seller_id}:orders:status:{}:page:{page}:size:{page_size}:filter:{filter_hash}",
             status.unwrap_or("all")
         )
+    }
+
+    async fn release_payment_create_lock(&self, lock_key: Option<&str>) {
+        if let (Some(redis), Some(key)) = (&self.redis, lock_key) {
+            let _ = redis.del(key).await;
+        }
     }
 
     async fn ensure_wallet_in_tx(
@@ -501,13 +508,14 @@ impl PaymentService {
         let request_id = normalize_non_empty(request_id);
         let correlation_id = normalize_non_empty(correlation_id).or_else(|| request_id.clone());
 
-        if let Some(row) =
-            sqlx::query("SELECT * FROM orders WHERE buyer_id=$1 AND idempotency_key=$2 LIMIT 1")
-                .bind(buyer_id)
-                .bind(&idem)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|_| AppPaymentError::Internal)?
+        if let Some(row) = sqlx::query(
+            "SELECT *, status::text AS status_text FROM orders WHERE buyer_id=$1 AND idempotency_key=$2 LIMIT 1",
+        )
+        .bind(buyer_id)
+        .bind(&idem)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppPaymentError::Internal)?
         {
             return row_to_order_summary(&row);
         }
@@ -701,11 +709,11 @@ impl PaymentService {
                 id, order_no, buyer_id, seller_id, listing_id, sales_plan_id, sales_plan_version_id,
                 asset_id, asset_version_id, status, currency, total_amount, payable_amount,
                 listing_snapshot, sales_plan_snapshot, price_snapshot, license_terms_snapshot,
-                delivery_terms_snapshot, idempotency_key, expires_at, created_at, updated_at
+                delivery_terms_snapshot, idempotency_key, correlation_id, expires_at, created_at, updated_at
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,
                 $8,$9,'pending_payment',$10,$11,$12,
-                $13,$14,$15,$16,$17,$18,$19,NOW(),NOW()
+                $13,$14,$15,$16,$17,$18,$19,$20,NOW(),NOW()
             )
             "#,
         )
@@ -727,6 +735,7 @@ impl PaymentService {
         .bind(license_terms_snapshot.clone())
         .bind(delivery_terms_snapshot.clone())
         .bind(&idem)
+        .bind(correlation_id.as_deref())
         .bind(expires_at)
         .execute(&mut *tx)
         .await
@@ -890,7 +899,7 @@ impl PaymentService {
 
         let rows = if let Some(status) = status {
             sqlx::query(
-                "SELECT * FROM orders WHERE buyer_id=$1 AND status=$2::order_status ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                "SELECT *, status::text AS status_text FROM orders WHERE buyer_id=$1 AND status=$2::order_status ORDER BY created_at DESC LIMIT $3 OFFSET $4",
             )
             .bind(buyer_id)
             .bind(status)
@@ -901,7 +910,7 @@ impl PaymentService {
             .map_err(|_| AppPaymentError::Internal)?
         } else {
             sqlx::query(
-                "SELECT * FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                "SELECT *, status::text AS status_text FROM orders WHERE buyer_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
             )
             .bind(buyer_id)
             .bind(page_size)
@@ -955,7 +964,7 @@ impl PaymentService {
 
         let rows = if let Some(status) = status {
             sqlx::query(
-                "SELECT * FROM orders WHERE seller_id=$1 AND status=$2::order_status ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                "SELECT *, status::text AS status_text FROM orders WHERE seller_id=$1 AND status=$2::order_status ORDER BY created_at DESC LIMIT $3 OFFSET $4",
             )
             .bind(seller_id)
             .bind(status)
@@ -966,7 +975,7 @@ impl PaymentService {
             .map_err(|_| AppPaymentError::Internal)?
         } else {
             sqlx::query(
-                "SELECT * FROM orders WHERE seller_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                "SELECT *, status::text AS status_text FROM orders WHERE seller_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
             )
             .bind(seller_id)
             .bind(page_size)
@@ -1006,13 +1015,15 @@ impl PaymentService {
             return Ok(parsed);
         }
 
-        let row = sqlx::query("SELECT * FROM orders WHERE id=$1 AND buyer_id=$2 LIMIT 1")
-            .bind(order_id)
-            .bind(buyer_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|_| AppPaymentError::Internal)?
-            .ok_or(AppPaymentError::NotFound)?;
+        let row = sqlx::query(
+            "SELECT *, status::text AS status_text FROM orders WHERE id=$1 AND buyer_id=$2 LIMIT 1",
+        )
+        .bind(order_id)
+        .bind(buyer_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppPaymentError::Internal)?
+        .ok_or(AppPaymentError::NotFound)?;
         let summary = row_to_order_summary(&row)?;
         if let Some(redis) = &self.redis
             && let Ok(raw) = serde_json::to_string(&summary)
@@ -1033,7 +1044,9 @@ impl PaymentService {
         seller_id: Uuid,
         order_id: Uuid,
     ) -> AppPaymentResult<OrderSummary> {
-        let row = sqlx::query("SELECT * FROM orders WHERE id=$1 AND seller_id=$2 LIMIT 1")
+        let row = sqlx::query(
+            "SELECT *, status::text AS status_text FROM orders WHERE id=$1 AND seller_id=$2 LIMIT 1",
+        )
             .bind(order_id)
             .bind(seller_id)
             .fetch_optional(&self.pool)
@@ -1044,12 +1057,13 @@ impl PaymentService {
     }
 
     pub async fn get_order_admin(&self, order_id: Uuid) -> AppPaymentResult<OrderSummary> {
-        let row = sqlx::query("SELECT * FROM orders WHERE id=$1 LIMIT 1")
-            .bind(order_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|_| AppPaymentError::Internal)?
-            .ok_or(AppPaymentError::NotFound)?;
+        let row =
+            sqlx::query("SELECT *, status::text AS status_text FROM orders WHERE id=$1 LIMIT 1")
+                .bind(order_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| AppPaymentError::Internal)?
+                .ok_or(AppPaymentError::NotFound)?;
         row_to_order_summary(&row)
     }
 
@@ -1063,7 +1077,7 @@ impl PaymentService {
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1) * page_size;
         let rows = if let Some(status) = status {
-            sqlx::query("SELECT * FROM orders WHERE status=$1::order_status ORDER BY created_at DESC LIMIT $2 OFFSET $3")
+            sqlx::query("SELECT *, status::text AS status_text FROM orders WHERE status=$1::order_status ORDER BY created_at DESC LIMIT $2 OFFSET $3")
                 .bind(status)
                 .bind(page_size)
                 .bind(offset)
@@ -1071,7 +1085,7 @@ impl PaymentService {
                 .await
                 .map_err(|_| AppPaymentError::Internal)?
         } else {
-            sqlx::query("SELECT * FROM orders ORDER BY created_at DESC LIMIT $1 OFFSET $2")
+            sqlx::query("SELECT *, status::text AS status_text FROM orders ORDER BY created_at DESC LIMIT $1 OFFSET $2")
                 .bind(page_size)
                 .bind(offset)
                 .fetch_all(&self.pool)
@@ -1097,12 +1111,13 @@ impl PaymentService {
             .await
             .map_err(|_| AppPaymentError::Internal)?;
 
-        let order = sqlx::query("SELECT * FROM orders WHERE id=$1 FOR UPDATE")
-            .bind(order_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| AppPaymentError::Internal)?
-            .ok_or(AppPaymentError::NotFound)?;
+        let order =
+            sqlx::query("SELECT *, status::text AS status_text FROM orders WHERE id=$1 FOR UPDATE")
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| AppPaymentError::Internal)?
+                .ok_or(AppPaymentError::NotFound)?;
 
         let owner_buyer: Uuid = order
             .try_get("buyer_id")
@@ -1114,7 +1129,7 @@ impl PaymentService {
             .try_get("seller_id")
             .map_err(|_| AppPaymentError::Internal)?;
         let from_status: String = order
-            .try_get::<String, _>("status")
+            .try_get::<String, _>("status_text")
             .map_err(|_| AppPaymentError::Internal)?;
         if from_status != "pending_payment" {
             return Err(AppPaymentError::Conflict(
@@ -1284,6 +1299,7 @@ impl PaymentService {
             return Ok(parsed);
         }
 
+        let mut payment_lock_key: Option<String> = None;
         if let Some(redis) = &self.redis {
             let lock_key = format!("payment:create_lock:{order_id}");
             let lock_ok = redis
@@ -1293,6 +1309,7 @@ impl PaymentService {
             if !lock_ok {
                 return Err(AppPaymentError::Conflict("payment in progress".into()));
             }
+            payment_lock_key = Some(lock_key);
         }
 
         let mut tx = self
@@ -1301,27 +1318,20 @@ impl PaymentService {
             .await
             .map_err(|_| AppPaymentError::Internal)?;
 
-        let order_row = sqlx::query("SELECT * FROM orders WHERE id=$1 FOR UPDATE")
-            .bind(order_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| AppPaymentError::Internal)?
-            .ok_or(AppPaymentError::NotFound)?;
+        let order_row =
+            sqlx::query("SELECT *, status::text AS status_text FROM orders WHERE id=$1 FOR UPDATE")
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| AppPaymentError::Internal)?
+                .ok_or(AppPaymentError::NotFound)?;
 
         let order_status: String = order_row
-            .try_get("status")
+            .try_get("status_text")
             .map_err(|_| AppPaymentError::Internal)?;
-        if order_status != "pending_payment" {
-            return Err(AppPaymentError::Conflict(
-                "order is not pending payment".into(),
-            ));
-        }
         let expires_at: OffsetDateTime = order_row
             .try_get("expires_at")
             .map_err(|_| AppPaymentError::Internal)?;
-        if expires_at <= OffsetDateTime::now_utc() {
-            return Err(AppPaymentError::Conflict("order is expired".into()));
-        }
         let order_buyer_id: Uuid = order_row
             .try_get("buyer_id")
             .map_err(|_| AppPaymentError::Internal)?;
@@ -1387,13 +1397,16 @@ impl PaymentService {
                 hash_event("payment.amount_mismatch", &[order_id.to_string()]),
             )
             .await?;
+            tx.commit().await.map_err(|_| AppPaymentError::Internal)?;
+            self.release_payment_create_lock(payment_lock_key.as_deref())
+                .await;
             return Err(AppPaymentError::Unprocessable(
                 "order.payable_amount and price_snapshot.amount mismatch".into(),
             ));
         }
 
         if let Some(row) = sqlx::query(
-            "SELECT * FROM payments WHERE order_id=$1 AND idempotency_key=$2 FOR UPDATE",
+            "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE order_id=$1 AND idempotency_key=$2 FOR UPDATE",
         )
         .bind(order_id)
         .bind(&idem)
@@ -1413,7 +1426,7 @@ impl PaymentService {
             let existing_payment_id: Uuid =
                 row.try_get("id").map_err(|_| AppPaymentError::Internal)?;
             let existing_status: String = row
-                .try_get("status")
+                .try_get("status_text")
                 .map_err(|_| AppPaymentError::Internal)?;
             if existing_status == "succeeded" {
                 let buyer_wallet: Decimal = sqlx::query_scalar(
@@ -1434,7 +1447,7 @@ impl PaymentService {
                 .map_err(|_| AppPaymentError::Internal)?;
                 let payment = row_to_payment_summary(&row)?;
                 tx.commit().await.map_err(|_| AppPaymentError::Internal)?;
-                return Ok(MockPayResponse {
+                let response = MockPayResponse {
                     payment_id: existing_payment_id,
                     payment_no: payment.payment_no,
                     out_trade_no: payment.out_trade_no,
@@ -1447,8 +1460,20 @@ impl PaymentService {
                     paid_at: payment.paid_at,
                     buyer_wallet_balance_after: buyer_wallet.to_string(),
                     seller_wallet_balance_after: seller_wallet.to_string(),
-                });
+                };
+                self.release_payment_create_lock(payment_lock_key.as_deref())
+                    .await;
+                return Ok(response);
             }
+        }
+
+        if order_status != "pending_payment" {
+            return Err(AppPaymentError::Conflict(
+                "order is not pending payment".into(),
+            ));
+        }
+        if expires_at <= OffsetDateTime::now_utc() {
+            return Err(AppPaymentError::Conflict("order is expired".into()));
         }
 
         let existing_succeeded: Option<Uuid> = sqlx::query_scalar(
@@ -1465,7 +1490,7 @@ impl PaymentService {
         }
 
         let payment_row = sqlx::query(
-            "SELECT * FROM payments WHERE order_id=$1 AND status IN ('created','pending') ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+            "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE order_id=$1 AND status IN ('created','pending') ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
         )
         .bind(order_id)
         .fetch_optional(&mut *tx)
@@ -1578,7 +1603,9 @@ impl PaymentService {
             )
             .await?;
 
-            sqlx::query("SELECT * FROM payments WHERE id=$1 LIMIT 1")
+            sqlx::query(
+                "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE id=$1 LIMIT 1",
+            )
                 .bind(payment_id)
                 .fetch_one(&mut *tx)
                 .await
@@ -1588,12 +1615,12 @@ impl PaymentService {
         if !self.config.mock.auto_confirm {
             let summary = row_to_payment_summary(&payment)?;
             tx.commit().await.map_err(|_| AppPaymentError::Internal)?;
-            return Ok(MockPayResponse {
+            let response = MockPayResponse {
                 payment_id: summary.id,
                 payment_no: summary.payment_no,
                 out_trade_no: summary.out_trade_no,
                 trade_no: summary.trade_no,
-                status: "created".into(),
+                status: summary.status,
                 provider: summary.provider,
                 method: summary.method,
                 currency: summary.currency,
@@ -1601,7 +1628,10 @@ impl PaymentService {
                 paid_at: summary.paid_at,
                 buyer_wallet_balance_after: "0".into(),
                 seller_wallet_balance_after: "0".into(),
-            });
+            };
+            self.release_payment_create_lock(payment_lock_key.as_deref())
+                .await;
+            return Ok(response);
         }
 
         let payment_id: Uuid = payment
@@ -1615,6 +1645,9 @@ impl PaymentService {
             .map_err(|_| AppPaymentError::Internal)?;
         let payment_amount: Decimal = payment
             .try_get("amount")
+            .map_err(|_| AppPaymentError::Internal)?;
+        let payment_status_before_success: String = payment
+            .try_get("status_text")
             .map_err(|_| AppPaymentError::Internal)?;
         if payment_amount != payable_amount {
             return Err(AppPaymentError::Unprocessable(
@@ -1676,7 +1709,7 @@ impl PaymentService {
                 Some(buyer_id),
                 Some("buyer"),
                 "payment_failed",
-                Some("created"),
+                Some(payment_status_before_success.as_str()),
                 Some("failed"),
                 Some("MOCK_FAILED"),
                 Some("insufficient balance"),
@@ -1745,6 +1778,74 @@ impl PaymentService {
                 }),
             )
             .await?;
+
+            sqlx::query("UPDATE orders SET status='payment_failed', updated_at=NOW() WHERE id=$1")
+                .bind(order_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| AppPaymentError::Internal)?;
+
+            self.insert_order_event_in_tx(
+                &mut tx,
+                order_id,
+                Some(buyer_id),
+                Some("buyer"),
+                "order_payment_failed",
+                Some("pending_payment"),
+                Some("payment_failed"),
+                Some("insufficient balance"),
+                serde_json::json!({
+                    "order_id": order_id,
+                    "payment_id": payment_id,
+                    "available_balance": buyer_available.to_string(),
+                    "required_amount": payable_amount.to_string(),
+                }),
+                request_id.as_deref(),
+                correlation_id.as_deref(),
+            )
+            .await?;
+
+            self.insert_audit_log_in_tx(
+                &mut tx,
+                Some(buyer_id),
+                Some("buyer"),
+                "order.payment_failed",
+                "order",
+                Some(order_id),
+                request_id.as_deref(),
+                correlation_id.as_deref(),
+                serde_json::json!({
+                    "order_id": order_id,
+                    "payment_id": payment_id,
+                    "from_status": "pending_payment",
+                    "to_status": "payment_failed",
+                    "reason": "insufficient balance",
+                }),
+                hash_event("order.payment_failed", &[order_id.to_string()]),
+            )
+            .await?;
+
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "order.payment_failed.v1",
+                "order",
+                Some(order_id),
+                Some(buyer_id),
+                correlation_id.as_deref(),
+                parse_uuid_opt(request_id.as_deref()),
+                serde_json::json!({
+                    "order_id": order_id,
+                    "order_no": order_no,
+                    "payment_id": payment_id,
+                    "status": "payment_failed",
+                    "reason": "insufficient balance",
+                }),
+            )
+            .await?;
+
+            tx.commit().await.map_err(|_| AppPaymentError::Internal)?;
+            self.release_payment_create_lock(payment_lock_key.as_deref())
+                .await;
             return Err(AppPaymentError::InsufficientBalance);
         }
 
@@ -2034,7 +2135,7 @@ impl PaymentService {
             Some(buyer_id),
             Some("buyer"),
             "mock_payment_confirmed",
-            Some("created"),
+            Some(payment_status_before_success.as_str()),
             Some("succeeded"),
             Some("MOCK_SUCCEEDED"),
             None,
@@ -2050,7 +2151,7 @@ impl PaymentService {
             Some(buyer_id),
             Some("buyer"),
             "payment_succeeded",
-            Some("created"),
+            Some(payment_status_before_success.as_str()),
             Some("succeeded"),
             Some("MOCK_SUCCEEDED"),
             None,
@@ -2097,7 +2198,7 @@ impl PaymentService {
                 "sales_plan_version_id": sales_plan_version_id,
                 "asset_id": asset_id,
                 "asset_version_id": asset_version_id,
-                "from_status": "created",
+                "from_status": payment_status_before_success,
                 "to_status": "succeeded",
                 "amount": payable_amount.to_string(),
                 "currency": currency,
@@ -2251,6 +2352,8 @@ impl PaymentService {
                 "sales_plan_version_id": sales_plan_version_id,
                 "asset_id": asset_id,
                 "asset_version_id": asset_version_id,
+                "currency": currency,
+                "payable_amount": payable_amount.to_string(),
                 "price_snapshot": price_snapshot,
                 "license_terms_snapshot": license_terms_snapshot,
                 "delivery_terms_snapshot": delivery_terms_snapshot,
@@ -2289,6 +2392,9 @@ impl PaymentService {
                 .await;
         }
 
+        self.release_payment_create_lock(payment_lock_key.as_deref())
+            .await;
+
         Ok(response)
     }
 
@@ -2307,7 +2413,9 @@ impl PaymentService {
             return Ok(summary);
         }
 
-        let row = sqlx::query("SELECT * FROM payments WHERE id=$1 AND buyer_id=$2 LIMIT 1")
+        let row = sqlx::query(
+            "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE id=$1 AND buyer_id=$2 LIMIT 1",
+        )
             .bind(payment_id)
             .bind(buyer_id)
             .fetch_optional(&self.pool)
@@ -2332,7 +2440,9 @@ impl PaymentService {
     }
 
     pub async fn get_payment_admin(&self, payment_id: Uuid) -> AppPaymentResult<PaymentSummary> {
-        let row = sqlx::query("SELECT * FROM payments WHERE id=$1 LIMIT 1")
+        let row = sqlx::query(
+            "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE id=$1 LIMIT 1",
+        )
             .bind(payment_id)
             .fetch_optional(&self.pool)
             .await
@@ -2352,7 +2462,7 @@ impl PaymentService {
         let offset = (page - 1) * page_size;
         let rows = if let Some(status) = status {
             sqlx::query(
-                "SELECT * FROM payments WHERE status=$1::payment_status ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE status=$1::payment_status ORDER BY created_at DESC LIMIT $2 OFFSET $3",
             )
             .bind(status)
             .bind(page_size)
@@ -2361,7 +2471,9 @@ impl PaymentService {
             .await
             .map_err(|_| AppPaymentError::Internal)?
         } else {
-            sqlx::query("SELECT * FROM payments ORDER BY created_at DESC LIMIT $1 OFFSET $2")
+            sqlx::query(
+                "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+            )
                 .bind(page_size)
                 .bind(offset)
                 .fetch_all(&self.pool)
@@ -2392,6 +2504,17 @@ impl PaymentService {
     }
 
     pub async fn get_wallet_me(&self, user_id: Uuid) -> AppPaymentResult<WalletSummary> {
+        if let Some(row) =
+            sqlx::query("SELECT * FROM user_wallets WHERE user_id=$1 AND currency=$2 LIMIT 1")
+                .bind(user_id)
+                .bind(&self.config.currency)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| AppPaymentError::Internal)?
+        {
+            return row_to_wallet_summary(&row);
+        }
+
         let mut tx = self
             .pool
             .begin()
@@ -2449,7 +2572,7 @@ impl PaymentService {
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1) * page_size;
         let rows = sqlx::query(
-            "SELECT * FROM wallet_ledger_entries WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+            "SELECT *, direction::text AS direction_text, entry_type::text AS entry_type_text FROM wallet_ledger_entries WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
         )
         .bind(user_id)
         .bind(page_size)
@@ -2470,7 +2593,7 @@ impl PaymentService {
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1) * page_size;
         let rows = sqlx::query(
-            "SELECT * FROM wallet_ledger_entries ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+            "SELECT *, direction::text AS direction_text, entry_type::text AS entry_type_text FROM wallet_ledger_entries ORDER BY created_at DESC LIMIT $1 OFFSET $2",
         )
         .bind(page_size)
         .bind(offset)
@@ -2490,7 +2613,7 @@ impl PaymentService {
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1) * page_size;
         let rows = sqlx::query(
-            "SELECT * FROM seller_revenue_records WHERE seller_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+            "SELECT *, status::text AS status_text FROM seller_revenue_records WHERE seller_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
         )
         .bind(seller_id)
         .bind(page_size)
@@ -2510,7 +2633,7 @@ impl PaymentService {
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1) * page_size;
         let rows = sqlx::query(
-            "SELECT * FROM seller_revenue_records ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+            "SELECT *, status::text AS status_text FROM seller_revenue_records ORDER BY created_at DESC LIMIT $1 OFFSET $2",
         )
         .bind(page_size)
         .bind(offset)
@@ -2541,17 +2664,19 @@ impl PaymentService {
             .begin()
             .await
             .map_err(|_| AppPaymentError::Internal)?;
-        let payment = sqlx::query("SELECT * FROM payments WHERE id=$1 FOR UPDATE")
-            .bind(payment_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| AppPaymentError::Internal)?
-            .ok_or(AppPaymentError::NotFound)?;
+        let payment = sqlx::query(
+            "SELECT *, status::text AS status_text FROM payments WHERE id=$1 FOR UPDATE",
+        )
+        .bind(payment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppPaymentError::Internal)?
+        .ok_or(AppPaymentError::NotFound)?;
         let order_id: Uuid = payment
             .try_get("order_id")
             .map_err(|_| AppPaymentError::Internal)?;
         let status: String = payment
-            .try_get("status")
+            .try_get("status_text")
             .map_err(|_| AppPaymentError::Internal)?;
         let payment_amount: Decimal = payment
             .try_get("amount")
@@ -3019,11 +3144,16 @@ fn normalize_non_empty(v: Option<String>) -> Option<String> {
 }
 
 fn row_to_order_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<OrderSummary> {
+    let status = row
+        .try_get::<String, _>("status_text")
+        .or_else(|_| row.try_get::<String, _>("status"))
+        .map_err(|_| AppPaymentError::Internal)?;
     Ok(OrderSummary {
         id: row.try_get("id").map_err(|_| AppPaymentError::Internal)?,
         order_no: row
             .try_get("order_no")
             .map_err(|_| AppPaymentError::Internal)?,
+        correlation_id: row.try_get("correlation_id").ok(),
         buyer_id: row
             .try_get("buyer_id")
             .map_err(|_| AppPaymentError::Internal)?,
@@ -3045,9 +3175,7 @@ fn row_to_order_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<OrderSu
         asset_version_id: row
             .try_get("asset_version_id")
             .map_err(|_| AppPaymentError::Internal)?,
-        status: row
-            .try_get("status")
-            .map_err(|_| AppPaymentError::Internal)?,
+        status,
         currency: row
             .try_get("currency")
             .map_err(|_| AppPaymentError::Internal)?,
@@ -3075,6 +3203,18 @@ fn row_to_order_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<OrderSu
 }
 
 fn row_to_payment_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<PaymentSummary> {
+    let provider = row
+        .try_get::<String, _>("provider_text")
+        .or_else(|_| row.try_get::<String, _>("provider"))
+        .map_err(|_| AppPaymentError::Internal)?;
+    let method = row
+        .try_get::<String, _>("method_text")
+        .or_else(|_| row.try_get::<String, _>("method"))
+        .map_err(|_| AppPaymentError::Internal)?;
+    let status = row
+        .try_get::<String, _>("status_text")
+        .or_else(|_| row.try_get::<String, _>("status"))
+        .map_err(|_| AppPaymentError::Internal)?;
     Ok(PaymentSummary {
         id: row.try_get("id").map_err(|_| AppPaymentError::Internal)?,
         payment_no: row
@@ -3089,15 +3229,9 @@ fn row_to_payment_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<Payme
         seller_id: row
             .try_get("seller_id")
             .map_err(|_| AppPaymentError::Internal)?,
-        provider: row
-            .try_get("provider")
-            .map_err(|_| AppPaymentError::Internal)?,
-        method: row
-            .try_get("method")
-            .map_err(|_| AppPaymentError::Internal)?,
-        status: row
-            .try_get("status")
-            .map_err(|_| AppPaymentError::Internal)?,
+        provider,
+        method,
+        status,
         out_trade_no: row
             .try_get("out_trade_no")
             .map_err(|_| AppPaymentError::Internal)?,
@@ -3160,6 +3294,14 @@ fn row_to_wallet_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<Wallet
 fn row_to_ledger_summary(
     row: &sqlx::postgres::PgRow,
 ) -> AppPaymentResult<WalletLedgerEntrySummary> {
+    let direction = row
+        .try_get::<String, _>("direction_text")
+        .or_else(|_| row.try_get::<String, _>("direction"))
+        .map_err(|_| AppPaymentError::Internal)?;
+    let entry_type = row
+        .try_get::<String, _>("entry_type_text")
+        .or_else(|_| row.try_get::<String, _>("entry_type"))
+        .map_err(|_| AppPaymentError::Internal)?;
     Ok(WalletLedgerEntrySummary {
         id: row.try_get("id").map_err(|_| AppPaymentError::Internal)?,
         wallet_id: row
@@ -3174,12 +3316,8 @@ fn row_to_ledger_summary(
         payment_id: row
             .try_get("payment_id")
             .map_err(|_| AppPaymentError::Internal)?,
-        direction: row
-            .try_get("direction")
-            .map_err(|_| AppPaymentError::Internal)?,
-        entry_type: row
-            .try_get("entry_type")
-            .map_err(|_| AppPaymentError::Internal)?,
+        direction,
+        entry_type,
         amount: row
             .try_get::<Decimal, _>("amount")
             .map_err(|_| AppPaymentError::Internal)?
@@ -3207,6 +3345,10 @@ fn row_to_ledger_summary(
 }
 
 fn row_to_revenue_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<SellerRevenueSummary> {
+    let status = row
+        .try_get::<String, _>("status_text")
+        .or_else(|_| row.try_get::<String, _>("status"))
+        .map_err(|_| AppPaymentError::Internal)?;
     Ok(SellerRevenueSummary {
         id: row.try_get("id").map_err(|_| AppPaymentError::Internal)?,
         seller_id: row
@@ -3248,9 +3390,7 @@ fn row_to_revenue_summary(row: &sqlx::postgres::PgRow) -> AppPaymentResult<Selle
         currency: row
             .try_get("currency")
             .map_err(|_| AppPaymentError::Internal)?,
-        status: row
-            .try_get("status")
-            .map_err(|_| AppPaymentError::Internal)?,
+        status,
         created_at: row
             .try_get("created_at")
             .map_err(|_| AppPaymentError::Internal)?,

@@ -18,6 +18,7 @@ mod m20260517_000015_review_notification_hardening;
 mod m20260518_000016_phase5_listing_sales_plan;
 mod m20260518_000017_seed_market_categories;
 mod m20260518_000018_phase6_order_mock_payment;
+mod m20260519_000019_add_orders_correlation_id;
 
 pub struct Migrator;
 
@@ -43,6 +44,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260518_000016_phase5_listing_sales_plan::Migration),
             Box::new(m20260518_000017_seed_market_categories::Migration),
             Box::new(m20260518_000018_phase6_order_mock_payment::Migration),
+            Box::new(m20260519_000019_add_orders_correlation_id::Migration),
         ]
     }
 }
