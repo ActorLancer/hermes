@@ -10,6 +10,8 @@ pub enum InfraNatsError {
     Serialize(String),
     #[error("consume failed: {0}")]
     Consume(String),
+    #[error("drain failed: {0}")]
+    Drain(String),
 }
 
 #[cfg(test)]
@@ -24,6 +26,7 @@ mod tests {
             InfraNatsError::Publish("x".to_string()),
             InfraNatsError::Serialize("x".to_string()),
             InfraNatsError::Consume("x".to_string()),
+            InfraNatsError::Drain("x".to_string()),
         ];
         for err in cases {
             let rendered = err.to_string();

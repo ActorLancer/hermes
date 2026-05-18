@@ -339,7 +339,7 @@ pub struct SellerProfileRequest {
     pub reason: Option<String>,
 }
 
-// TODO: 不属于 Phase 3.2 范围的设计要求
+// TODO(NOT IMPLEMENTED): 不属于 Phase 3.2 范围的设计要求
 // 卖家入驻/资料提交等功能需要完整实现这个接口
 #[utoipa::path(
     post,

@@ -22,3 +22,5 @@ backend/openapi/
 tmp/
 
 services-go/tbox/config/config.yaml
+AGENTS.md
+services-go/tbox/tbox

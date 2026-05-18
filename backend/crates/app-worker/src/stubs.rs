@@ -75,12 +75,12 @@ macro_rules! define_stub_handler {
     };
 }
 
-define_stub_handler!(
-    email_send_requested,
-    EmailSendRequestedHandler,
-    "email-send-requested",
-    ["hermes.*.email.send.v1"]
-);
+// EmailSendRequestedHandler has a real implementation in
+//   worker-main/src/review_notification_handler.rs
+// It holds an EmailOutboxDispatcher (sqlx::PgPool + Mailer + Redis)
+// and is registered into the HandlerRegistry by
+//   worker-main/src/run.rs → build_handler_registry_state().
+// No stub needed here.
 define_stub_handler!(
     audit_append_requested,
     AuditAppendRequestedHandler,
@@ -113,16 +113,13 @@ mod tests {
     use crate::HandlerRegistry;
 
     use super::{
-        AuditAppendRequestedHandler, ChainAnchorRequestedHandler, EmailSendRequestedHandler,
-        FileScanRequestedHandler, QualityProfileRequestedHandler,
+        AuditAppendRequestedHandler, ChainAnchorRequestedHandler, FileScanRequestedHandler,
+        QualityProfileRequestedHandler,
     };
 
     #[test]
     fn each_stub_matches_its_own_subject() {
         let mut registry = HandlerRegistry::default();
-        registry
-            .register(Arc::new(EmailSendRequestedHandler::default()))
-            .expect("register email");
         registry
             .register(Arc::new(AuditAppendRequestedHandler::default()))
             .expect("register audit");
@@ -137,7 +134,6 @@ mod tests {
             .expect("register file");
 
         let cases = [
-            ("hermes.dev.email.send.v1", "email-send-requested"),
             ("hermes.dev.audit.append.v1", "audit-append-requested"),
             (
                 "hermes.dev.chain.anchor.requested.v1",

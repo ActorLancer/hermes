@@ -783,7 +783,16 @@ pub async fn review_queue(
     Ok(Json(out))
 }
 
-#[utoipa::path(get, path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/review", tag = "assets", security(("bearerAuth" = [])), params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), responses((status = 200, body = app_assets::ReviewRecordSummary)))]
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/assets/{asset_id}/versions/{version_id}/review",
+    tag = "assets",
+    summary = "Read current review by asset version and start review if pending",
+    description = "Admin entry for the current review workflow. When the active request is pending_review, this endpoint transitions it to in_review and records review/audit events before returning the latest record for the asset version.",
+    security(("bearerAuth" = [])),
+    params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)),
+    responses((status = 200, body = app_assets::ReviewRecordSummary))
+)]
 pub async fn get_review(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
@@ -848,25 +857,60 @@ pub async fn get_review(
     Ok(Json(out))
 }
 
-#[utoipa::path(get, path = "/api/v1/admin/reviews/assets/{review_request_id}", tag = "assets", security(("bearerAuth" = [])), params(("review_request_id" = Uuid, Path)), responses((status = 200, body = app_assets::ReviewRecordSummary)))]
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/reviews/assets/{review_request_id}",
+    tag = "assets",
+    summary = "Read one review request by review_request_id",
+    description = "Admin lookup API for a specific review request. For pending/in_review requests, this endpoint applies the same start_review side effect as the asset+version endpoint so review state transition and audit trail remain consistent.",
+    security(("bearerAuth" = [])),
+    params(("review_request_id" = Uuid, Path)),
+    responses((status = 200, body = app_assets::ReviewRecordSummary))
+)]
 pub async fn get_review_by_request_id(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
+    headers: HeaderMap,
     Path(review_request_id): Path<Uuid>,
 ) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+    let svc = asset_service(&state)?;
+    let mut out = svc
+        .get_review_by_request_id(review_request_id)
+        .await
+        .map_err(map_asset_error)?;
     require_permission(
         &state,
         &admin,
         "admin:review.asset.read",
         ResourceKind::Admin,
-        None,
+        Some(out.asset_id),
     )
     .await?;
-    let svc = asset_service(&state)?;
-    let out = svc
-        .get_review_by_request_id(review_request_id)
-        .await
-        .map_err(map_asset_error)?;
+    if matches!(out.review_status.as_str(), "pending_review" | "in_review") {
+        let request_id = request_id_from_headers(&headers);
+        let correlation_id = correlation_id_from_headers(&headers);
+        let started = svc
+            .start_review(
+                admin.user_id,
+                out.asset_id,
+                out.version_id,
+                request_id,
+                correlation_id,
+            )
+            .await
+            .map_err(map_asset_error)?;
+        out = started;
+        if let Some(redis) = &state.redis {
+            let lock_key = format!("review:lock:{}", out.id);
+            let _ = redis
+                .set_nx_ex(
+                    &lock_key,
+                    &admin.user_id.to_string(),
+                    Duration::from_secs(300),
+                )
+                .await;
+        }
+    }
     Ok(Json(out))
 }
 

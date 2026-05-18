@@ -91,12 +91,15 @@ run_category() {
   bold "═══════════════════════════════════════════════"
 
   while IFS=':' read -r script label desc; do
+    script="$(echo "$script" | xargs)"
+    label="$(echo "${label:-}" | xargs)"
+    desc="$(echo "${desc:-}" | xargs)"
     [[ -z "$script" ]] && continue
     total=$((total + 1))
     if run_script "$script" "$label" "$desc"; then
       passed=$((passed + 1))
     fi
-  done <<< "$(echo "$scripts" | tr ' ' '\n' | grep -v '^$')"
+  done <<< "$scripts"
 
   echo ""
   bold "═══════════════════════════════════════════════"

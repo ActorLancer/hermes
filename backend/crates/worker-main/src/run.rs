@@ -77,8 +77,8 @@ use infra_pii::{
 use infra_redis::connect_redis;
 use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
-use tokio::{net::TcpListener, time};
-use tracing::error;
+use tokio::{net::TcpListener, sync::watch, time};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerRole {
@@ -123,6 +123,14 @@ pub async fn run_embedded(
     role: WorkerRole,
     consumer_name: Option<String>,
 ) -> anyhow::Result<()> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_shutdown_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        let reason = shutdown_signal().await;
+        info!(reason=%reason, "worker shutdown signal received");
+        let _ = signal_shutdown_tx.send(true);
+    });
+
     let db = connect_database(&config.database)
         .await
         .context("worker connect db failed")?;
@@ -264,6 +272,7 @@ pub async fn run_embedded(
         ),
     };
 
+    let mut health_server_handle = None;
     if config.worker.health_enabled {
         let addr: SocketAddr = config
             .worker
@@ -275,16 +284,26 @@ pub async fn run_embedded(
             .route("/readyz", get(readyz))
             .route("/metrics", get(metrics_handler))
             .with_state(health_state);
-        tokio::spawn(async move {
+        let mut health_shutdown_rx = shutdown_rx.clone();
+        health_server_handle = Some(tokio::spawn(async move {
             match TcpListener::bind(addr).await {
                 Ok(listener) => {
-                    if let Err(e) = axum::serve(listener, app).await {
+                    let shutdown = async move {
+                        if *health_shutdown_rx.borrow() {
+                            return;
+                        }
+                        let _ = health_shutdown_rx.changed().await;
+                    };
+                    if let Err(e) = axum::serve(listener, app)
+                        .with_graceful_shutdown(shutdown)
+                        .await
+                    {
                         error!(error=%e, "worker health server exited");
                     }
                 }
                 Err(e) => error!(error=%e, "worker health bind failed"),
             }
-        });
+        }));
     }
 
     let relay_repo = repo.clone();
@@ -323,7 +342,13 @@ pub async fn run_embedded(
         None
     };
 
+    let mut shutdown_rx_loop = shutdown_rx.clone();
     loop {
+        if *shutdown_rx_loop.borrow() {
+            info!("worker loop stopping due to shutdown request");
+            break;
+        }
+
         if role.includes_relay()
             && config.outbox_relay.enabled
             && let Err(e) =
@@ -372,7 +397,65 @@ pub async fn run_embedded(
             }
         }
 
-        time::sleep(Duration::from_millis(config.outbox_relay.poll_interval_ms)).await;
+        tokio::select! {
+            _ = time::sleep(Duration::from_millis(config.outbox_relay.poll_interval_ms)) => {}
+            changed = shutdown_rx_loop.changed() => {
+                if changed.is_err() {
+                    warn!("worker shutdown channel closed; stopping loop");
+                    break;
+                }
+                if *shutdown_rx_loop.borrow() {
+                    info!("worker loop stopping due to shutdown signal");
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Err(e) = nats.drain().await {
+        error!(error=%e, "worker nats drain failed during shutdown");
+    } else {
+        info!("worker nats drained");
+    }
+
+    if let Some(handle) = health_server_handle
+        && let Err(e) = handle.await
+    {
+        error!(error=?e, "worker health server join failed");
+    }
+
+    signal_task.abort();
+    Ok(())
+}
+
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(sig) => Some(sig),
+            Err(e) => {
+                warn!(error=%e, "worker failed to install SIGTERM handler; fallback to ctrl_c only");
+                None
+            }
+        };
+
+        if let Some(ref mut sigterm) = term {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "ctrl_c",
+                _ = sigterm.recv() => "sigterm",
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            "ctrl_c"
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "ctrl_c"
     }
 }
 

@@ -23,6 +23,7 @@ use crate::routes::assets;
         assets::submit_review,
         assets::review_queue,
         assets::get_review,
+        assets::get_review_by_request_id,
         assets::approve_review,
         assets::reject_review,
         assets::request_changes_review,

@@ -3,7 +3,9 @@ set -euo pipefail
 
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
 CURL=(curl --noproxy "*" -sS)
-REDIS_CONFIG_FILE="${REDIS_CONFIG_FILE:-config/20-redis.toml}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REDIS_CONFIG_FILE="${REDIS_CONFIG_FILE:-$SCRIPT_DIR/../../config/20-redis.toml}"
+TEST_EMAIL="${TEST_EMAIL:-1507964109@qq.com}"
 
 if ! command -v jq >/dev/null 2>&1; then
   echo "[FAIL] jq is required"
@@ -31,6 +33,24 @@ request() {
   else
     "${CURL[@]}" -X "$method" "$API_BASE$path" "${headers[@]}" -w '\n%{http_code}'
   fi
+}
+request_with_rl_retry() {
+  local method="$1" path="$2" data="${3:-}" header="${4:-}"
+  local retries="${RATE_LIMIT_RETRIES:-8}"
+  local wait_s="${RATE_LIMIT_RETRY_SECONDS:-8}"
+  local i raw st
+  for ((i=1; i<=retries; i++)); do
+    raw="$(request "$method" "$path" "$data" "$header")"
+    st="$(echo "$raw" | tail -n1)"
+    if [[ "$st" != "429" ]]; then
+      echo "$raw"
+      return 0
+    fi
+    echo "[WARN] $method $path hit 429, retry ${i}/${retries} after ${wait_s}s"
+    sleep "$wait_s"
+  done
+  echo "$raw"
+  return 0
 }
 
 assert_status() {
@@ -68,7 +88,7 @@ echo "$BODY" | jq . >/dev/null
 echo "== 2) 错误图片验证码（register/email-code）=="
 CAPTCHA_JSON="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
 CAPTCHA_ID="$(echo "$CAPTCHA_JSON" | jq -r '.captcha_id')"
-RAW="$(request POST '/api/v1/auth/register/email-code' "{\"username\":\"neg_smoke_user_$(date +%s)\",\"email\":\"neg_smoke_$(date +%s)@example.invalid\",\"captcha_id\":\"$CAPTCHA_ID\",\"captcha_answer\":\"WRONG\"}")"
+RAW="$(request_with_rl_retry POST '/api/v1/auth/register/email-code' "$(jq -n --arg u "neg_smoke_user_$(date +%s)" --arg e "$TEST_EMAIL" --arg c "$CAPTCHA_ID" '{username:$u,email:$e,captcha_id:$c,captcha_answer:"WRONG"}')")"
 STATUS="$(echo "$RAW" | tail -n1)"
 assert_status "$STATUS" "422" "wrong captcha"
 
@@ -103,12 +123,12 @@ else
   echo "captcha ttl missing, fallback wait 2s..."
   sleep 2
 fi
-RAW="$(request POST '/api/v1/auth/register/email-code' "{\"username\":\"neg_exp_user_$(date +%s)\",\"email\":\"neg_exp_$(date +%s)@example.invalid\",\"captcha_id\":\"$CAPTCHA_ID\",\"captcha_answer\":\"ANY\"}")"
+RAW="$(request_with_rl_retry POST '/api/v1/auth/register/email-code' "$(jq -n --arg u "neg_exp_user_$(date +%s)" --arg e "$TEST_EMAIL" --arg c "$CAPTCHA_ID" '{username:$u,email:$e,captcha_id:$c,captcha_answer:"ANY"}')")"
 STATUS="$(echo "$RAW" | tail -n1)"
 assert_status "$STATUS" "422" "expired captcha"
 
 echo "== 4) 注册角色非法值 =="
-RAW="$(request POST '/api/v1/auth/register' '{"username":"invalid_role_user","email":"invalid_role@example.invalid","display_name":"Invalid Role","password":"StrongPass123!Aa","role":"super_admin","email_code":"000000"}')"
+RAW="$(request POST '/api/v1/auth/register' "$(jq -n --arg e "$TEST_EMAIL" '{username:"invalid_role_user",email:$e,display_name:"Invalid Role",password:"StrongPass123!Aa",role:"super_admin",email_code:"000000"}')")"
 STATUS="$(echo "$RAW" | tail -n1)"
 if [[ "$STATUS" != "400" && "$STATUS" != "422" ]]; then
   echo "[FAIL] invalid role: expected 400/422, got $STATUS"

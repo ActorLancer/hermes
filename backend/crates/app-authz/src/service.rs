@@ -511,7 +511,13 @@ impl AuthorizationService for DefaultAuthorizationService {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use serde_json::Value;
 
@@ -525,11 +531,14 @@ mod tests {
     struct MockRepo {
         roles: Mutex<HashMap<Uuid, Vec<RoleCode>>>,
         perms: Mutex<HashMap<Uuid, Vec<PermissionCode>>>,
+        load_roles_calls: AtomicUsize,
+        load_permissions_calls: AtomicUsize,
     }
 
     #[async_trait]
     impl AuthzRepository for MockRepo {
         async fn load_user_roles(&self, user_id: Uuid) -> Result<Vec<RoleCode>, AuthzError> {
+            self.load_roles_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self
                 .roles
                 .lock()
@@ -543,6 +552,7 @@ mod tests {
             &self,
             user_id: Uuid,
         ) -> Result<Vec<PermissionCode>, AuthzError> {
+            self.load_permissions_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self
                 .perms
                 .lock()
@@ -1142,7 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_resource_id_pure_rbac_allows() {
-        let repo = MockRepo::default();
+        let repo = Arc::new(MockRepo::default());
         let user_id = Uuid::now_v7();
         repo.roles
             .lock()
@@ -1154,7 +1164,7 @@ mod tests {
         );
 
         let svc = DefaultAuthorizationService {
-            repo: Arc::new(repo),
+            repo,
             cache: None,
             resolver: Arc::new(TestResolver { ctx: None }),
             cache_user_roles_ttl_seconds: 300,
@@ -1238,7 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_actor_returns_unauthorized() {
-        let repo = MockRepo::default();
+        let repo = Arc::new(MockRepo::default());
         let user_id = Uuid::now_v7();
         repo.roles
             .lock()
@@ -1250,7 +1260,7 @@ mod tests {
         );
 
         let svc = DefaultAuthorizationService {
-            repo: Arc::new(repo),
+            repo,
             cache: None,
             resolver: Arc::new(TestResolver { ctx: None }),
             cache_user_roles_ttl_seconds: 300,
@@ -1324,12 +1334,12 @@ mod tests {
 
     #[tokio::test]
     async fn no_active_role_denies() {
-        let repo = MockRepo::default();
+        let repo = Arc::new(MockRepo::default());
         let user_id = Uuid::now_v7();
         repo.roles.lock().unwrap().insert(user_id, vec![]);
 
         let svc = DefaultAuthorizationService {
-            repo: Arc::new(repo),
+            repo,
             cache: None,
             resolver: Arc::new(TestResolver { ctx: None }),
             cache_user_roles_ttl_seconds: 300,
@@ -1369,7 +1379,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_user_denied() {
-        let repo = MockRepo::default();
+        let repo = Arc::new(MockRepo::default());
         let user_id = Uuid::now_v7();
         repo.roles
             .lock()
@@ -1381,7 +1391,7 @@ mod tests {
         );
 
         let svc = DefaultAuthorizationService {
-            repo: Arc::new(repo),
+            repo,
             cache: None,
             resolver: Arc::new(TestResolver { ctx: None }),
             cache_user_roles_ttl_seconds: 300,
@@ -1421,7 +1431,7 @@ mod tests {
 
     #[tokio::test]
     async fn unverified_email_denied_for_sensitive_action() {
-        let repo = MockRepo::default();
+        let repo = Arc::new(MockRepo::default());
         let user_id = Uuid::now_v7();
         repo.roles
             .lock()
@@ -1432,7 +1442,7 @@ mod tests {
             vec![PermissionCode::new("asset:create").expect("valid code")],
         );
 
-        let svc = service(Arc::new(repo), None);
+        let svc = service(repo, None);
 
         let decision = svc
             .can(AuthzRequest {
@@ -1461,7 +1471,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_verified_user_allowed() {
-        let repo = MockRepo::default();
+        let repo = Arc::new(MockRepo::default());
         let user_id = Uuid::now_v7();
         repo.roles
             .lock()
@@ -1472,7 +1482,7 @@ mod tests {
             vec![PermissionCode::new("asset:read_public").expect("valid code")],
         );
 
-        let svc = service(Arc::new(repo), None);
+        let svc = service(repo, None);
 
         let decision = svc
             .can(AuthzRequest {
@@ -1497,5 +1507,63 @@ mod tests {
             .expect("can should succeed");
         assert!(decision.allowed);
         assert_eq!(decision.reason_code, "rbac_allow");
+    }
+
+    #[tokio::test]
+    async fn decision_cache_enabled_hits_cached_decision_for_identical_request() {
+        DECISION_CACHE.lock().expect("decision cache lock").clear();
+
+        let repo = Arc::new(MockRepo::default());
+        let user_id = Uuid::now_v7();
+        repo.roles
+            .lock()
+            .unwrap()
+            .insert(user_id, vec![RoleCode::Buyer]);
+        repo.perms.lock().unwrap().insert(
+            user_id,
+            vec![PermissionCode::new("asset:read_public").expect("valid code")],
+        );
+
+        let mut svc = service(repo.clone(), None);
+        svc.decision_cache_enabled = true;
+        svc.decision_cache_ttl_seconds = 60;
+
+        let req = AuthzRequest {
+            actor: Some(Actor {
+                user_id,
+                roles: vec![RoleCode::Buyer],
+                is_active: true,
+                is_email_verified: true,
+            }),
+            action: "asset:read_public".to_string(),
+            resource: domain_authz::ResourceRef {
+                kind: ResourceKind::Asset,
+                id: None,
+            },
+            context: None,
+            request_id: Some("req-decision-cache".to_string()),
+            correlation_id: Some("corr-decision-cache".to_string()),
+            ip_address: Some("127.0.0.1".to_string()),
+            user_agent: Some("unit-test".to_string()),
+        };
+
+        let first = svc
+            .can(req.clone())
+            .await
+            .expect("first can should succeed");
+        let second = svc.can(req).await.expect("second can should succeed");
+
+        assert!(first.allowed);
+        assert!(second.allowed);
+        assert_eq!(
+            repo.load_roles_calls.load(Ordering::SeqCst),
+            1,
+            "second decision should hit decision cache and skip role loading"
+        );
+        assert_eq!(
+            repo.load_permissions_calls.load(Ordering::SeqCst),
+            1,
+            "second decision should hit decision cache and skip permission loading"
+        );
     }
 }

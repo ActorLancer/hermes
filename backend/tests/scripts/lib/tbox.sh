@@ -75,7 +75,7 @@ tbox_extract_code() {
   local since_unix="${5:-0}"
   local waited=0
   while (( waited < timeout )); do
-    local out code
+    local out code mail_target
     local args=()
     local target="$inbox_id"
     if [[ "$target" != *"@"* && -n "${TEST_EMAIL:-}" ]]; then
@@ -107,9 +107,18 @@ tbox_extract_code() {
       return 0
     fi
     # Fallback to Mailpit when local SMTP provider is enabled.
-    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-1}" == "1" && -n "${TEST_EMAIL:-}" ]]; then
+    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-1}" == "1" ]]; then
       local mid body_txt mcode q created_iso created_unix
-      q="to:${TEST_EMAIL}"
+      mail_target="$target"
+      if [[ "$mail_target" != *"@"* ]]; then
+        mail_target="${TEST_EMAIL:-$mail_target}"
+      fi
+      if [[ -z "$mail_target" || "$mail_target" != *"@"* ]]; then
+        sleep 2
+        waited=$((waited + 2))
+        continue
+      fi
+      q="to:${mail_target}"
       mid="$(
         curl --noproxy '*' -sS --get --data-urlencode "query=${q}" "http://localhost:8025/api/v1/search" \
         | jq -r '.messages[0].ID // empty' 2>/dev/null || true

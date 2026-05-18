@@ -14,4 +14,11 @@ impl NatsRuntime {
         let jetstream = async_nats::jetstream::new(client.clone());
         Ok(Self { client, jetstream })
     }
+
+    pub async fn drain(&self) -> Result<(), InfraNatsError> {
+        self.client
+            .drain()
+            .await
+            .map_err(|e| InfraNatsError::Drain(e.to_string()))
+    }
 }

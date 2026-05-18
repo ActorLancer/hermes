@@ -27,6 +27,17 @@
 - Minimum pre-PR baseline: `make backend-fmt`, `make backend-clippy`, `make backend-test`.
 - For auth/authz/async behavior changes, run matching scripts in `backend/tests/scripts/` and include which suites passed.
 - Prefer focused crate tests near changed code; add integration script coverage for cross-service behavior.
+- For each completed chapter or feature, run a full real end-to-end validation (not mock-only) before marking work complete.
+- During testing, you may use `services-go/tbox` to receive email verification codes and solve/extract image captcha in flows that require them.
+- Current full-flow test mailboxes are fixed to:
+  - seller/test mailbox: `1507964109@qq.com`
+  - admin mailbox: `2756865549@qq.com`
+- If registration state blocks testing (for example user already exists), reset database with `cd backend && cargo run -- db migrate reset`, then restart backend services and workers before rerunning tests.
+- Every implementation delivery must include explicit test evidence (commands + pass/fail result) and an updated current project engineering status.
+
+## Agent Execution & Tooling Policy
+- When permissions are available, the agent should directly use all relevant local tools/services for development, debugging, validation, architecture checks, and end-to-end flow verification instead of stopping at static analysis.
+- The agent should run real services as needed (API server, workers, dependencies) to complete full-path verification for implemented functionality.
 
 ## Commit & Pull Request Guidelines
 - Current history mixes quick fixes and conventional commits; prefer clear, imperative messages and use scopes when useful, e.g. `feat(authz): add permission check for asset publish`.
