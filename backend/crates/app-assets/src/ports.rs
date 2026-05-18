@@ -3,11 +3,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    AppAssetResult, AssetFileSummary, AssetSummary, AssetVersionSummary, ChangeRequirementItem,
-    CreateListingRequest, CreateSalesPlanRequest, IngestionJobSummary, ListingEventSummary,
-    ListingSummary, ListingVisibility, PublicAssetSummary, QualityProfileSummary,
-    RestoreListingRequest, ReviewHistoryItem, ReviewRecordSummary, ReviewStatusSummary,
-    SalesPlanStatus, SalesPlanSummary, TableSummary, UpdateListingRequest, UpdateSalesPlanRequest,
+    AdminReviewRecordSummary, AppAssetResult, AssetFileSummary, AssetSummary, AssetVersionSummary,
+    ChangeRequirementItem, CreateListingRequest, CreateSalesPlanRequest, IngestionJobSummary,
+    ListingEventSummary, ListingSummary, ListingVisibility, PublicAssetSummary,
+    QualityProfileSummary, RestoreListingRequest, ReviewHistoryItem, ReviewRecordSummary,
+    ReviewStatusSummary, SalesPlanStatus, SalesPlanSummary, TableSummary, UpdateListingRequest,
+    UpdateSalesPlanRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -195,6 +196,21 @@ pub trait AssetRepository: Send + Sync {
         &self,
         review_request_id: Uuid,
     ) -> AppAssetResult<Option<ReviewRecordSummary>>;
+    async fn get_review_record_admin(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Option<AdminReviewRecordSummary>> {
+        let _ = (asset_id, version_id);
+        Ok(None)
+    }
+    async fn get_review_record_admin_by_request_id(
+        &self,
+        review_request_id: Uuid,
+    ) -> AppAssetResult<Option<AdminReviewRecordSummary>> {
+        let _ = review_request_id;
+        Ok(None)
+    }
     async fn start_review(
         &self,
         reviewer_user_id: Uuid,

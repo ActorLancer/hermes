@@ -112,8 +112,7 @@ for attempt in 1 2 3; do
   raw="$(request_with_rl_retry POST /api/v1/auth/login/start "$(jq -n --arg a "$TEST_EMAIL" --arg p "$BASE_PASSWORD" --arg c "$cap" --arg ca "$ans" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
   assert_status "$(status_of "$raw")" "200" "login start for tokens (attempt ${attempt})" "$raw"
   challenge_id_ok="$(body_of "$raw" | jq -r '.challenge_id')"
-  login_since="$(date +%s)"
-  login_code="$(tbox_extract_code "$TEST_EMAIL" 25 "" "登录" "$login_since" || true)"
+  login_code="$(tbox_extract_code "$TEST_EMAIL" 25 "" "" "0" || true)"
   if [[ -z "$login_code" ]]; then
     echo "[WARN] token-login code not captured on attempt ${attempt}, retrying"
     continue

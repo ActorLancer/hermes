@@ -1,3 +1,5 @@
+use super::*;
+
 #[async_trait]
 impl AssetRepository for SqlxAuthRepositories {
     async fn create_asset(&self, input: NewAssetInput) -> AppAssetResult<AssetSummary> {
@@ -948,6 +950,73 @@ impl AssetRepository for SqlxAuthRepositories {
         .await
         .map_err(map_asset_error)?;
         row.as_ref().map(row_to_review_summary).transpose()
+    }
+
+    async fn get_review_record_admin(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<Option<AdminReviewRecordSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                rr.id,
+                rr.asset_id,
+                rr.asset_version_id AS version_id,
+                COALESCE(rr.reviewer_id, rr.submitted_by) AS reviewer_user_id,
+                rr.status AS review_status,
+                rr.decision_reason AS review_comment,
+                rr.decision_reason AS rejection_reason,
+                rr.submitted_at,
+                rr.decided_at AS reviewed_at,
+                rr.created_at,
+                rr.review_round,
+                a.review_version
+            FROM asset_review_requests rr
+            JOIN data_assets a ON a.id = rr.asset_id
+            WHERE rr.asset_id = $1 AND rr.asset_version_id = $2
+            ORDER BY rr.created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(asset_id)
+        .bind(version_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_admin_review_summary).transpose()
+    }
+
+    async fn get_review_record_admin_by_request_id(
+        &self,
+        review_request_id: Uuid,
+    ) -> AppAssetResult<Option<AdminReviewRecordSummary>> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                rr.id,
+                rr.asset_id,
+                rr.asset_version_id AS version_id,
+                COALESCE(rr.reviewer_id, rr.submitted_by) AS reviewer_user_id,
+                rr.status AS review_status,
+                rr.decision_reason AS review_comment,
+                rr.decision_reason AS rejection_reason,
+                rr.submitted_at,
+                rr.decided_at AS reviewed_at,
+                rr.created_at,
+                rr.review_round,
+                a.review_version
+            FROM asset_review_requests rr
+            JOIN data_assets a ON a.id = rr.asset_id
+            WHERE rr.id = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(review_request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_asset_error)?;
+        row.as_ref().map(row_to_admin_review_summary).transpose()
     }
 
     async fn start_review(

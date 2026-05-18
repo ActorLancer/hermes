@@ -791,14 +791,14 @@ pub async fn review_queue(
     description = "Admin entry for the current review workflow. When the active request is pending_review, this endpoint transitions it to in_review and records review/audit events before returning the latest record for the asset version.",
     security(("bearerAuth" = [])),
     params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)),
-    responses((status = 200, body = app_assets::ReviewRecordSummary))
+    responses((status = 200, body = app_assets::AdminReviewRecordSummary))
 )]
 pub async fn get_review(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
     headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+) -> Result<Json<app_assets::AdminReviewRecordSummary>, ApiError> {
     require_permission(
         &state,
         &admin,
@@ -826,7 +826,7 @@ pub async fn get_review(
             .await
             .map_err(|_| ApiError::InternalServerError)?
     {
-        let parsed: app_assets::ReviewRecordSummary =
+        let parsed: app_assets::AdminReviewRecordSummary =
             serde_json::from_str(&cached).map_err(|_| ApiError::InternalServerError)?;
         if parsed.version_id == version_id {
             return Ok(Json(parsed));
@@ -834,7 +834,7 @@ pub async fn get_review(
     }
     let svc = asset_service(&state)?;
     let out = svc
-        .get_review(asset_id, version_id)
+        .get_review_admin(asset_id, version_id)
         .await
         .map_err(map_asset_error)?;
     if let Some(redis) = &state.redis {
@@ -865,17 +865,17 @@ pub async fn get_review(
     description = "Admin lookup API for a specific review request. For pending/in_review requests, this endpoint applies the same start_review side effect as the asset+version endpoint so review state transition and audit trail remain consistent.",
     security(("bearerAuth" = [])),
     params(("review_request_id" = Uuid, Path)),
-    responses((status = 200, body = app_assets::ReviewRecordSummary))
+    responses((status = 200, body = app_assets::AdminReviewRecordSummary))
 )]
 pub async fn get_review_by_request_id(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
     headers: HeaderMap,
     Path(review_request_id): Path<Uuid>,
-) -> Result<Json<app_assets::ReviewRecordSummary>, ApiError> {
+) -> Result<Json<app_assets::AdminReviewRecordSummary>, ApiError> {
     let svc = asset_service(&state)?;
     let mut out = svc
-        .get_review_by_request_id(review_request_id)
+        .get_review_by_request_id_admin(review_request_id)
         .await
         .map_err(map_asset_error)?;
     require_permission(
@@ -889,17 +889,19 @@ pub async fn get_review_by_request_id(
     if matches!(out.review_status.as_str(), "pending_review" | "in_review") {
         let request_id = request_id_from_headers(&headers);
         let correlation_id = correlation_id_from_headers(&headers);
-        let started = svc
-            .start_review(
-                admin.user_id,
-                out.asset_id,
-                out.version_id,
-                request_id,
-                correlation_id,
-            )
+        svc.start_review(
+            admin.user_id,
+            out.asset_id,
+            out.version_id,
+            request_id,
+            correlation_id,
+        )
+        .await
+        .map_err(map_asset_error)?;
+        out = svc
+            .get_review_by_request_id_admin(review_request_id)
             .await
             .map_err(map_asset_error)?;
-        out = started;
         if let Some(redis) = &state.redis {
             let lock_key = format!("review:lock:{}", out.id);
             let _ = redis

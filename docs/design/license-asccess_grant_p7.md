@@ -1,5 +1,3 @@
-下面进入：
-
 # Phase 7：License / Access Grant
 
 本阶段目标是：**支付成功后，基于 `order.paid` 自动生成买家的本地授权 License 和访问授权 Access Grant**，为下一阶段 **Delivery / Access** 提供可校验、可撤销、可过期、可审计的授权基础。

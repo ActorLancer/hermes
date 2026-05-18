@@ -29,7 +29,11 @@ _tbox() {
   ensure_tbox_bin
   load_tbox_env
   # Run from tbox project dir so captcha_ocr relative discovery is stable.
-  (cd "$TB_TBOX_DIR" && "$TB_TBOX_BIN" "$@")
+  if command -v timeout >/dev/null 2>&1; then
+    (cd "$TB_TBOX_DIR" && timeout "${TBOX_CMD_TIMEOUT_SECONDS:-20}" "$TB_TBOX_BIN" "$@")
+  else
+    (cd "$TB_TBOX_DIR" && "$TB_TBOX_BIN" "$@")
+  fi
 }
 
 tbox_pick_inbox() {

@@ -3,13 +3,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    AppAssetError, AppAssetResult, ApproveReviewRequest, AssetEventPublisher, AssetFileSummary,
-    AssetRepository, AssetSummary, AssetVersionSummary, CompleteAssetFileInput,
-    CompleteUploadRequest, CreateAssetRequest, CreateAssetVersionRequest, CreateUploadUrlRequest,
-    IngestionJobSummary, NewAssetFileInput, NewAssetInput, NewAssetVersionInput, ObjectStorage,
-    PiiMode, PublicAssetSummary, QualityProfileSummary, RejectReviewRequest,
-    RequestChangesReviewRequest, ReviewHistoryResponse, ReviewRecordSummary, ReviewStatusSummary,
-    TableSummary, UpdateAssetRequest, UploadUrlResponse,
+    AdminReviewRecordSummary, AppAssetError, AppAssetResult, ApproveReviewRequest,
+    AssetEventPublisher, AssetFileSummary, AssetRepository, AssetSummary, AssetVersionSummary,
+    CompleteAssetFileInput, CompleteUploadRequest, CreateAssetRequest, CreateAssetVersionRequest,
+    CreateUploadUrlRequest, IngestionJobSummary, NewAssetFileInput, NewAssetInput,
+    NewAssetVersionInput, ObjectStorage, PiiMode, PublicAssetSummary, QualityProfileSummary,
+    RejectReviewRequest, RequestChangesReviewRequest, ReviewHistoryResponse, ReviewRecordSummary,
+    ReviewStatusSummary, TableSummary, UpdateAssetRequest, UploadUrlResponse,
 };
 
 #[derive(Clone)]
@@ -420,12 +420,33 @@ impl AssetService {
             .ok_or(AppAssetError::NotFound)
     }
 
+    pub async fn get_review_admin(
+        &self,
+        asset_id: Uuid,
+        version_id: Uuid,
+    ) -> AppAssetResult<AdminReviewRecordSummary> {
+        self.repo
+            .get_review_record_admin(asset_id, version_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
     pub async fn get_review_by_request_id(
         &self,
         review_request_id: Uuid,
     ) -> AppAssetResult<ReviewRecordSummary> {
         self.repo
             .get_review_record_by_request_id(review_request_id)
+            .await?
+            .ok_or(AppAssetError::NotFound)
+    }
+
+    pub async fn get_review_by_request_id_admin(
+        &self,
+        review_request_id: Uuid,
+    ) -> AppAssetResult<AdminReviewRecordSummary> {
+        self.repo
+            .get_review_record_admin_by_request_id(review_request_id)
             .await?
             .ok_or(AppAssetError::NotFound)
     }

@@ -683,6 +683,26 @@ async fn review_status_and_history_queries_return_expected_payload() {
         .expect("get by request id should succeed")
         .expect("review by request id should exist");
     assert_eq!(by_asset_version.id, by_request_id.id);
+
+    let admin_by_asset_version = repo
+        .get_review_record_admin(asset_id, version_id)
+        .await
+        .expect("get admin by asset/version should succeed")
+        .expect("admin review record should exist");
+    assert_eq!(admin_by_asset_version.id, by_asset_version.id);
+    assert_eq!(admin_by_asset_version.review_round, 1);
+    assert!(admin_by_asset_version.review_version >= 1);
+
+    let admin_by_request_id = repo
+        .get_review_record_admin_by_request_id(review_request_id)
+        .await
+        .expect("get admin by request id should succeed")
+        .expect("admin review by request id should exist");
+    assert_eq!(admin_by_request_id.id, by_request_id.id);
+    assert_eq!(
+        admin_by_request_id.review_version,
+        admin_by_asset_version.review_version
+    );
 }
 
 #[tokio::test]

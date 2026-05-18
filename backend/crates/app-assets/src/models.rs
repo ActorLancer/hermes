@@ -199,6 +199,22 @@ pub struct ReviewRecordSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AdminReviewRecordSummary {
+    pub id: Uuid,
+    pub asset_id: Uuid,
+    pub version_id: Uuid,
+    pub reviewer_user_id: Uuid,
+    pub review_status: String,
+    pub review_comment: Option<String>,
+    pub rejection_reason: Option<String>,
+    pub submitted_at: Option<OffsetDateTime>,
+    pub reviewed_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub review_round: i32,
+    pub review_version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReviewStatusCurrent {
     pub review_request_id: Uuid,
     pub status: String,

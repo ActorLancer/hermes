@@ -1,17 +1,5 @@
 # 文件一：License / Access Grant + Delivery Access Foundation 技术设计与实施方案
 
-## 0. 当前项目基础确认
-
-当前仓库为：
-
-```text
-https://github.com/ActorLancer/hermes
-```
-
-GitHub 页面显示该仓库为 `ActorLancer/hermes`，当前默认展示分支为 `dev`，仓库根目录已有 `backend`、`docs`、`infra/docker/postgres/init`、`scripts`、`docker-compose.yml`、`AGENTS.md` 等内容。([GitHub][1])
-
-当前 `docker-compose.yml` 已包含 PostgreSQL 16、Redis 7、NATS JetStream、MinIO、Mailpit、Anvil 等服务；PostgreSQL 本机端口使用 `${POSTGRES_HOST_PORT:-15432}`，Redis 使用 AOF 和密码，NATS 已开启 `-js` JetStream，MinIO 已创建 `data-assets`、`data-samples`、`quality-reports`、`exports` 等私有 bucket。([GitHub][2])
-
 本阶段不应该推翻现有架构，而是基于已有：
 
 ```text

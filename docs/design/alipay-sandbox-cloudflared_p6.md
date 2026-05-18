@@ -1,4 +1,3 @@
-
 # Phase 6：Order + Alipay Sandbox Payment
 
 本阶段目标是把 Phase 5 已经完成的 `Listing / Sales Plan` 变成真实可购买的交易流程：

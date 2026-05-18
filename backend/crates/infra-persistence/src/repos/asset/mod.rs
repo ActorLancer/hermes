@@ -1,3 +1,5 @@
+mod repository_impl;
+
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -6,8 +8,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use app_assets::{
-    AppAssetError, AppAssetResult, AssetFileSummary, AssetRepository, AssetSummary,
-    AssetVersionSummary, BillingModel, ChangeRequirementItem, CompleteAssetFileInput,
+    AdminReviewRecordSummary, AppAssetError, AppAssetResult, AssetFileSummary, AssetRepository,
+    AssetSummary, AssetVersionSummary, BillingModel, ChangeRequirementItem, CompleteAssetFileInput,
     CreateListingRequest, CreateSalesPlanRequest, DeliveryMode, IngestionJobSummary, LicenseScope,
     ListListingsFilter, ListingEventSummary, ListingStatus, ListingSummary, ListingVisibility,
     NewAssetFileInput, NewAssetInput, NewAssetVersionInput, PublicAssetSummary,
@@ -333,6 +335,47 @@ fn row_to_review_summary(row: &sqlx::postgres::PgRow) -> AppAssetResult<ReviewRe
             .map_err(|_| AppAssetError::Internal)?,
         created_at: row
             .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+    })
+}
+
+fn row_to_admin_review_summary(
+    row: &sqlx::postgres::PgRow,
+) -> AppAssetResult<AdminReviewRecordSummary> {
+    Ok(AdminReviewRecordSummary {
+        id: row.try_get("id").map_err(|_| AppAssetError::Internal)?,
+        asset_id: row
+            .try_get("asset_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        version_id: row
+            .try_get("version_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        reviewer_user_id: row
+            .try_get("reviewer_user_id")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_status: row
+            .try_get("review_status")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_comment: row
+            .try_get("review_comment")
+            .map_err(|_| AppAssetError::Internal)?,
+        rejection_reason: row
+            .try_get("rejection_reason")
+            .map_err(|_| AppAssetError::Internal)?,
+        submitted_at: row
+            .try_get("submitted_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        reviewed_at: row
+            .try_get("reviewed_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_round: row
+            .try_get("review_round")
+            .map_err(|_| AppAssetError::Internal)?,
+        review_version: row
+            .try_get("review_version")
             .map_err(|_| AppAssetError::Internal)?,
     })
 }
@@ -679,5 +722,3 @@ fn row_to_listing_event_summary(
             .map_err(|_| AppAssetError::Internal)?,
     })
 }
-
-include!("repository_impl.rs");
