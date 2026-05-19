@@ -309,6 +309,8 @@ pub struct LicenseTokenConfig {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct LicenseChainConfig {
+    // TODO(Phase9): enable on-chain sync pipeline and drive
+    // licenses.chain_status transitions: pending -> submitted -> confirmed/failed.
     pub enabled: bool,
 }
 

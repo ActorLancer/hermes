@@ -98,6 +98,86 @@ pub enum LicenseTokenType {
     ApiAccess,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "license_chain_status", rename_all = "snake_case")]
+pub enum LicenseChainStatus {
+    NotRequired,
+    Pending,
+    // TODO(Phase9): chain issuer should move Pending -> Submitted when tx submitted.
+    Submitted,
+    // TODO(Phase9): chain confirmer should move Submitted -> Confirmed after on-chain finality.
+    Confirmed,
+    // TODO(Phase9): chain issuer/confirmer should move to Failed on irreversible chain errors.
+    Failed,
+}
+
+impl LicenseChainStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRequired => "not_required",
+            Self::Pending => "pending",
+            Self::Submitted => "submitted",
+            Self::Confirmed => "confirmed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "license_event_type", rename_all = "snake_case")]
+pub enum LicenseEventType {
+    LicenseIssueRequested,
+    LicenseIssued,
+    LicenseSuspended,
+    LicenseResumed,
+    LicenseRevoked,
+    LicenseExpired,
+    LicenseCancelled,
+    AccessGrantCreated,
+    AccessGrantSuspended,
+    AccessGrantResumed,
+    AccessGrantRevoked,
+    AccessGrantExpired,
+    LicenseTokenIssued,
+    LicenseTokenRotated,
+    LicenseTokenRevoked,
+    LicenseTokenExpired,
+    // TODO(Phase9): emit when chain worker enqueues on-chain sync request.
+    LicenseChainSyncRequested,
+    // TODO(Phase9): emit when chain confirmer marks sync success.
+    LicenseChainSynced,
+    // TODO(Phase9): emit when chain sync reaches terminal failure.
+    LicenseChainFailed,
+}
+
+impl LicenseEventType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LicenseIssueRequested => "license_issue_requested",
+            Self::LicenseIssued => "license_issued",
+            Self::LicenseSuspended => "license_suspended",
+            Self::LicenseResumed => "license_resumed",
+            Self::LicenseRevoked => "license_revoked",
+            Self::LicenseExpired => "license_expired",
+            Self::LicenseCancelled => "license_cancelled",
+            Self::AccessGrantCreated => "access_grant_created",
+            Self::AccessGrantSuspended => "access_grant_suspended",
+            Self::AccessGrantResumed => "access_grant_resumed",
+            Self::AccessGrantRevoked => "access_grant_revoked",
+            Self::AccessGrantExpired => "access_grant_expired",
+            Self::LicenseTokenIssued => "license_token_issued",
+            Self::LicenseTokenRotated => "license_token_rotated",
+            Self::LicenseTokenRevoked => "license_token_revoked",
+            Self::LicenseTokenExpired => "license_token_expired",
+            Self::LicenseChainSyncRequested => "license_chain_sync_requested",
+            Self::LicenseChainSynced => "license_chain_synced",
+            Self::LicenseChainFailed => "license_chain_failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
@@ -212,5 +292,82 @@ mod tests {
         assert!(ensure_non_negative_limits(Some(1), Some(2)).is_ok());
         assert!(ensure_non_negative_limits(Some(-1), Some(2)).is_err());
         assert!(ensure_non_negative_limits(Some(1), Some(-2)).is_err());
+    }
+
+    #[test]
+    fn license_chain_status_values_are_stable() {
+        assert_eq!(LicenseChainStatus::NotRequired.as_str(), "not_required");
+        assert_eq!(LicenseChainStatus::Pending.as_str(), "pending");
+        assert_eq!(LicenseChainStatus::Submitted.as_str(), "submitted");
+        assert_eq!(LicenseChainStatus::Confirmed.as_str(), "confirmed");
+        assert_eq!(LicenseChainStatus::Failed.as_str(), "failed");
+    }
+
+    #[test]
+    fn license_event_type_values_are_stable() {
+        assert_eq!(
+            LicenseEventType::LicenseIssueRequested.as_str(),
+            "license_issue_requested"
+        );
+        assert_eq!(LicenseEventType::LicenseIssued.as_str(), "license_issued");
+        assert_eq!(
+            LicenseEventType::LicenseSuspended.as_str(),
+            "license_suspended"
+        );
+        assert_eq!(LicenseEventType::LicenseResumed.as_str(), "license_resumed");
+        assert_eq!(LicenseEventType::LicenseRevoked.as_str(), "license_revoked");
+        assert_eq!(LicenseEventType::LicenseExpired.as_str(), "license_expired");
+        assert_eq!(
+            LicenseEventType::LicenseCancelled.as_str(),
+            "license_cancelled"
+        );
+        assert_eq!(
+            LicenseEventType::AccessGrantCreated.as_str(),
+            "access_grant_created"
+        );
+        assert_eq!(
+            LicenseEventType::AccessGrantSuspended.as_str(),
+            "access_grant_suspended"
+        );
+        assert_eq!(
+            LicenseEventType::AccessGrantResumed.as_str(),
+            "access_grant_resumed"
+        );
+        assert_eq!(
+            LicenseEventType::AccessGrantRevoked.as_str(),
+            "access_grant_revoked"
+        );
+        assert_eq!(
+            LicenseEventType::AccessGrantExpired.as_str(),
+            "access_grant_expired"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseTokenIssued.as_str(),
+            "license_token_issued"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseTokenRotated.as_str(),
+            "license_token_rotated"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseTokenRevoked.as_str(),
+            "license_token_revoked"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseTokenExpired.as_str(),
+            "license_token_expired"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseChainSyncRequested.as_str(),
+            "license_chain_sync_requested"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseChainSynced.as_str(),
+            "license_chain_synced"
+        );
+        assert_eq!(
+            LicenseEventType::LicenseChainFailed.as_str(),
+            "license_chain_failed"
+        );
     }
 }

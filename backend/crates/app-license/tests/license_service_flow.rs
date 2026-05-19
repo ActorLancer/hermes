@@ -2,11 +2,27 @@ use app_license::{AppLicenseError, LicenseService, OrderPaidEvent};
 use infra_config::AppConfig;
 use infra_db::{connect_database, run_migrations};
 use serial_test::serial;
-use sqlx::PgPool;
+use sqlx::{Error as SqlxError, PgPool};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 static TEST_DB_MIGRATIONS: OnceCell<()> = OnceCell::const_new();
+
+fn assert_constraint_violation(err: SqlxError, constraint_name: &str) {
+    match err {
+        SqlxError::Database(db_err) => {
+            let actual = db_err.constraint();
+            assert_eq!(
+                actual,
+                Some(constraint_name),
+                "expected constraint {constraint_name}, got {:?}, message={}",
+                actual,
+                db_err.message()
+            );
+        }
+        other => panic!("expected database constraint violation, got {other:?}"),
+    }
+}
 
 async fn setup() -> (PgPool, LicenseService, AppConfig) {
     let cfg = AppConfig::load().expect("config load");
@@ -49,6 +65,12 @@ async fn create_user(pool: &PgPool, role: &str, label: &str) -> Uuid {
     .await
     .expect("insert user");
     id
+}
+
+fn issue_advisory_lock_key(order_id: Uuid) -> i64 {
+    let mut key_bytes = [0_u8; 8];
+    key_bytes.copy_from_slice(&order_id.as_bytes()[..8]);
+    i64::from_be_bytes(key_bytes)
 }
 
 struct SeededOrder {
@@ -552,4 +574,345 @@ async fn suspend_resume_revoke_cascades_to_grants_and_tokens() {
     assert!(revoked_tokens >= 1);
 
     let _ = seeded.seller_id;
+}
+
+#[tokio::test]
+#[serial]
+async fn licenses_valid_range_check_rejects_invalid_update() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(
+        &pool,
+        "paid",
+        "download_and_api",
+        Some(30),
+        Some(2),
+        Some(1000),
+    )
+    .await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+
+    let err = sqlx::query(
+        r#"
+        UPDATE licenses
+        SET valid_from = NOW() + INTERVAL '2 day',
+            valid_until = NOW() + INTERVAL '1 day',
+            updated_at = NOW()
+        WHERE order_item_id = $1
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .execute(&pool)
+    .await
+    .expect_err("must reject invalid valid range");
+
+    assert_constraint_violation(err, "licenses_valid_range_ck");
+}
+
+#[tokio::test]
+#[serial]
+async fn licenses_max_downloads_non_negative_check_rejects_invalid_update() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "download", Some(30), Some(2), None).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+
+    let err = sqlx::query(
+        r#"
+        UPDATE licenses
+        SET max_downloads = -1,
+            updated_at = NOW()
+        WHERE order_item_id = $1
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .execute(&pool)
+    .await
+    .expect_err("must reject negative max_downloads");
+
+    assert_constraint_violation(err, "licenses_max_downloads_non_negative_ck");
+}
+
+#[tokio::test]
+#[serial]
+async fn licenses_max_api_calls_non_negative_check_rejects_invalid_update() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(1000)).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+
+    let err = sqlx::query(
+        r#"
+        UPDATE licenses
+        SET max_api_calls = -1,
+            updated_at = NOW()
+        WHERE order_item_id = $1
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .execute(&pool)
+    .await
+    .expect_err("must reject negative max_api_calls");
+
+    assert_constraint_violation(err, "licenses_max_api_calls_non_negative_ck");
+}
+
+#[tokio::test]
+#[serial]
+async fn access_grants_valid_range_check_rejects_invalid_update() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(
+        &pool,
+        "paid",
+        "download_and_api",
+        Some(30),
+        Some(2),
+        Some(1000),
+    )
+    .await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+
+    let err = sqlx::query(
+        r#"
+        UPDATE access_grants
+        SET valid_from = NOW() + INTERVAL '2 day',
+            valid_until = NOW() + INTERVAL '1 day',
+            updated_at = NOW()
+        WHERE order_item_id = $1
+          AND grant_type = 'download'
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .execute(&pool)
+    .await
+    .expect_err("must reject invalid grant valid range");
+
+    assert_constraint_violation(err, "access_grants_valid_range_ck");
+}
+
+#[tokio::test]
+#[serial]
+async fn access_grants_download_usage_check_rejects_invalid_update() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "download", Some(30), Some(2), None).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+
+    let err = sqlx::query(
+        r#"
+        UPDATE access_grants
+        SET used_downloads = max_downloads + 1,
+            updated_at = NOW()
+        WHERE order_item_id = $1
+          AND grant_type = 'download'
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .execute(&pool)
+    .await
+    .expect_err("must reject used_downloads > max_downloads");
+
+    assert_constraint_violation(err, "access_grants_download_usage_ck");
+}
+
+#[tokio::test]
+#[serial]
+async fn access_grants_api_usage_check_rejects_invalid_update() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(1000)).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+
+    let err = sqlx::query(
+        r#"
+        UPDATE access_grants
+        SET used_api_calls = max_api_calls + 1,
+            updated_at = NOW()
+        WHERE order_item_id = $1
+          AND grant_type = 'api'
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .execute(&pool)
+    .await
+    .expect_err("must reject used_api_calls > max_api_calls");
+
+    assert_constraint_violation(err, "access_grants_api_usage_ck");
+}
+
+#[tokio::test]
+#[serial]
+async fn license_chain_status_enum_matches_phase7_design_values() {
+    let (pool, _service, _cfg) = setup().await;
+
+    let labels: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT e.enumlabel
+        FROM pg_enum e
+        JOIN pg_type t ON t.oid = e.enumtypid
+        WHERE t.typname = 'license_chain_status'
+        ORDER BY e.enumsortorder
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("query enum labels");
+
+    assert_eq!(
+        labels,
+        vec![
+            "not_required".to_string(),
+            "pending".to_string(),
+            "submitted".to_string(),
+            "confirmed".to_string(),
+            "failed".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn license_chain_status_enum_rejects_legacy_issued_value() {
+    let (pool, _service, _cfg) = setup().await;
+    let err = sqlx::query("SELECT 'issued'::license_chain_status")
+        .fetch_one(&pool)
+        .await
+        .expect_err("legacy issued enum value must be rejected");
+
+    match err {
+        SqlxError::Database(db_err) => {
+            let msg = db_err.message().to_ascii_lowercase();
+            assert!(
+                msg.contains("invalid input value for enum license_chain_status"),
+                "unexpected error message: {}",
+                db_err.message()
+            );
+        }
+        other => panic!("expected enum cast error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn license_event_type_enum_includes_chain_values() {
+    let (pool, _service, _cfg) = setup().await;
+    let labels: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT e.enumlabel
+        FROM pg_enum e
+        JOIN pg_type t ON t.oid = e.enumtypid
+        WHERE t.typname = 'license_event_type'
+        ORDER BY e.enumsortorder
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("query license_event_type labels");
+
+    assert!(labels.contains(&"license_chain_sync_requested".to_string()));
+    assert!(labels.contains(&"license_chain_synced".to_string()));
+    assert!(labels.contains(&"license_chain_failed".to_string()));
+}
+
+#[tokio::test]
+#[serial]
+async fn license_event_type_enum_accepts_chain_synced_value() {
+    let (pool, _service, _cfg) = setup().await;
+    let value: String =
+        sqlx::query_scalar("SELECT 'license_chain_synced'::license_event_type::text")
+            .fetch_one(&pool)
+            .await
+            .expect("chain synced enum value must be accepted");
+    assert_eq!(value, "license_chain_synced");
+}
+
+#[tokio::test]
+#[serial]
+async fn issue_from_order_paid_uses_postgres_advisory_lock_when_redis_missing() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "download", Some(30), Some(2), None).await;
+
+    let mut blocker_tx = pool.begin().await.expect("begin lock tx");
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(issue_advisory_lock_key(seeded.order_id))
+        .fetch_one(&mut *blocker_tx)
+        .await
+        .expect("acquire advisory lock");
+    assert!(locked);
+
+    let issued = service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("advisory lock contention should degrade to no-op");
+    assert_eq!(issued, 0);
+
+    blocker_tx.rollback().await.expect("rollback lock tx");
 }

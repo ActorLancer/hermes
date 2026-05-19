@@ -21,6 +21,10 @@ mod m20260518_000018_phase6_order_mock_payment;
 mod m20260519_000019_add_orders_correlation_id;
 mod m20260519_000020_phase7_license_access_grant;
 mod m20260519_000021_phase75_delivery_access_foundation;
+mod m20260519_000022_add_licenses_check_constraints;
+mod m20260519_000023_add_access_grants_check_constraints;
+mod m20260519_000024_fix_license_chain_status_enum;
+mod m20260519_000025_add_chain_license_event_types;
 
 pub struct Migrator;
 
@@ -49,6 +53,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20260519_000019_add_orders_correlation_id::Migration),
             Box::new(m20260519_000020_phase7_license_access_grant::Migration),
             Box::new(m20260519_000021_phase75_delivery_access_foundation::Migration),
+            Box::new(m20260519_000022_add_licenses_check_constraints::Migration),
+            Box::new(m20260519_000023_add_access_grants_check_constraints::Migration),
+            Box::new(m20260519_000024_fix_license_chain_status_enum::Migration),
+            Box::new(m20260519_000025_add_chain_license_event_types::Migration),
         ]
     }
 }

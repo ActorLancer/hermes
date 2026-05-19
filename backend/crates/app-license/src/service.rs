@@ -10,9 +10,9 @@ use aws_smithy_http_client::{
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 use domain_license::{
-    AccessGrantStatus, AccessGrantType, DeliveryMode, LicenseStatus, LicenseTokenType,
-    compute_valid_until, ensure_access_grant_transition, ensure_license_transition,
-    ensure_non_negative_limits,
+    AccessGrantStatus, AccessGrantType, DeliveryMode, LicenseChainStatus, LicenseEventType,
+    LicenseStatus, LicenseTokenType, compute_valid_until, ensure_access_grant_transition,
+    ensure_license_transition, ensure_non_negative_limits,
 };
 use hmac::{Hmac, Mac};
 use infra_config::{AppConfig, LicenseConfig, S3ProxyMode};
@@ -297,12 +297,18 @@ impl LicenseService {
         env: impl Into<String>,
         config: LicenseConfig,
     ) -> Self {
-        Self {
+        let service = Self {
             pool,
             redis,
             env: env.into(),
             config,
+        };
+        if service.config.enabled && service.redis.is_none() {
+            warn!(
+                "license service running without redis: cache/rate-limit disabled; using postgres advisory lock fallback for issue flow"
+            );
         }
+        service
     }
 
     pub async fn issue_from_order_paid(&self, evt: OrderPaidEvent) -> AppLicenseResult<usize> {
@@ -342,6 +348,19 @@ impl LicenseService {
             .begin()
             .await
             .map_err(|_| AppLicenseError::Internal)?;
+
+        if self.redis.is_none() {
+            let locked = self
+                .try_acquire_issue_advisory_lock_in_tx(&mut tx, evt.order_id)
+                .await?;
+            if !locked {
+                warn!(
+                    order_id = %evt.order_id,
+                    "skip license issue because postgres advisory lock is held by another worker"
+                );
+                return Ok(0);
+            }
+        }
 
         let inbox_inserted = sqlx::query(
             r#"
@@ -542,6 +561,11 @@ impl LicenseService {
             let license_id = Uuid::now_v7();
             let license_no = generate_license_no();
             let idempotency_key = format!("{}:{}", evt.order_id, order_item_id);
+            let chain_status = if self.config.chain.enabled {
+                LicenseChainStatus::Pending
+            } else {
+                LicenseChainStatus::NotRequired
+            };
             let order_snapshot = json!({
                 "order_id": evt.order_id,
                 "order_no": order_no,
@@ -550,6 +574,9 @@ impl LicenseService {
                 "sales_plan_snapshot": sales_plan_snapshot,
             });
 
+            // TODO(Phase9): when `license.chain.enabled=true`, chain worker should update
+            // `licenses.chain_status` through pending -> submitted -> confirmed/failed and
+            // fill `chain_license_id`/`chain_tx_hash`. Phase 7 keeps default not_required.
             sqlx::query(
                 r#"INSERT INTO licenses (
                     id, license_no, order_id, order_item_id, buyer_id, seller_id,
@@ -558,7 +585,7 @@ impl LicenseService {
                     max_downloads, max_api_calls, api_rate_limit_per_minute,
                     terms, price_snapshot, license_terms_snapshot, delivery_terms_snapshot, order_snapshot,
                     sales_plan_snapshot, asset_snapshot,
-                    source_event_id, idempotency_key, issued_at, created_at, updated_at
+                    source_event_id, idempotency_key, chain_status, issued_at, created_at, updated_at
                 ) VALUES (
                     $1,$2,$3,$4,$5,$6,
                     $7,$8,$9,$10,$11,
@@ -566,7 +593,7 @@ impl LicenseService {
                     $16,$17,$18,
                     $19,$20,$21,$22,$23,
                     $24,$25,
-                    $26,$27,NOW(),NOW(),NOW()
+                    $26,$27,$28::license_chain_status,NOW(),NOW(),NOW()
                 )"#,
             )
             .bind(license_id)
@@ -596,6 +623,7 @@ impl LicenseService {
             .bind(listing_snapshot.clone())
             .bind(evt.source_event_id)
             .bind(&idempotency_key)
+            .bind(chain_status.as_str())
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
@@ -609,7 +637,7 @@ impl LicenseService {
                 Some(order_item_id),
                 evt.actor_user_id,
                 Some("worker"),
-                "license_issued",
+                LicenseEventType::LicenseIssued,
                 Some("pending_issue"),
                 Some("active"),
                 None,
@@ -777,7 +805,7 @@ impl LicenseService {
                     Some(order_item_id),
                     evt.actor_user_id,
                     Some("worker"),
-                    "access_grant_created",
+                    LicenseEventType::AccessGrantCreated,
                     None,
                     Some("active"),
                     None,
@@ -1332,7 +1360,7 @@ impl LicenseService {
             "active",
             "suspended",
             "license.suspended",
-            "license_suspended",
+            LicenseEventType::LicenseSuspended,
             reason,
             request_id,
             correlation_id,
@@ -1355,7 +1383,7 @@ impl LicenseService {
             "suspended",
             "active",
             "license.resumed",
-            "license_resumed",
+            LicenseEventType::LicenseResumed,
             reason,
             request_id,
             correlation_id,
@@ -1440,7 +1468,7 @@ impl LicenseService {
             None,
             Some(admin_id),
             Some("admin"),
-            "license_revoked",
+            LicenseEventType::LicenseRevoked,
             Some(&from_status),
             Some("revoked"),
             reason.as_deref(),
@@ -1520,7 +1548,7 @@ impl LicenseService {
             "active",
             "suspended",
             "access_grant.suspended",
-            "access_grant_suspended",
+            LicenseEventType::AccessGrantSuspended,
             reason,
             request_id,
             correlation_id,
@@ -1542,7 +1570,7 @@ impl LicenseService {
             "suspended",
             "active",
             "access_grant.resumed",
-            "access_grant_resumed",
+            LicenseEventType::AccessGrantResumed,
             reason,
             request_id,
             correlation_id,
@@ -1564,7 +1592,7 @@ impl LicenseService {
             "active_or_suspended",
             "revoked",
             "access_grant.revoked",
-            "access_grant_revoked",
+            LicenseEventType::AccessGrantRevoked,
             reason,
             request_id,
             correlation_id,
@@ -1929,7 +1957,7 @@ impl LicenseService {
             None,
             Some(buyer_id),
             Some("buyer"),
-            "license_token_issued",
+            LicenseEventType::LicenseTokenIssued,
             None,
             Some("active"),
             None,
@@ -2304,7 +2332,7 @@ impl LicenseService {
                 None,
                 None,
                 Some("system"),
-                "license_expired",
+                LicenseEventType::LicenseExpired,
                 Some(&from_status),
                 Some("expired"),
                 None,
@@ -2385,7 +2413,7 @@ impl LicenseService {
         expected_from: &str,
         to_status: &str,
         audit_action: &str,
-        event_type: &str,
+        event_type: LicenseEventType,
         reason: Option<String>,
         request_id: Option<String>,
         correlation_id: Option<String>,
@@ -2546,7 +2574,7 @@ impl LicenseService {
         expected_from: &str,
         to_status: &str,
         audit_action: &str,
-        event_type: &str,
+        event_type: LicenseEventType,
         reason: Option<String>,
         request_id: Option<String>,
         correlation_id: Option<String>,
@@ -2825,6 +2853,26 @@ impl LicenseService {
         }
     }
 
+    async fn try_acquire_issue_advisory_lock_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        order_id: Uuid,
+    ) -> AppLicenseResult<bool> {
+        let row = sqlx::query("SELECT pg_try_advisory_xact_lock($1) AS locked")
+            .bind(Self::issue_advisory_lock_key(order_id))
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        row.try_get::<bool, _>("locked")
+            .map_err(|_| AppLicenseError::Internal)
+    }
+
+    fn issue_advisory_lock_key(order_id: Uuid) -> i64 {
+        let mut key_bytes = [0_u8; 8];
+        key_bytes.copy_from_slice(&order_id.as_bytes()[..8]);
+        i64::from_be_bytes(key_bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_outbox_in_tx(
         &self,
@@ -2924,7 +2972,7 @@ impl LicenseService {
         order_item_id: Option<Uuid>,
         actor_id: Option<Uuid>,
         actor_role: Option<&str>,
-        event_type: &str,
+        event_type: LicenseEventType,
         from_status: Option<&str>,
         to_status: Option<&str>,
         comment: Option<&str>,
@@ -2934,7 +2982,7 @@ impl LicenseService {
         correlation_id: Option<&str>,
     ) -> AppLicenseResult<()> {
         let event_hash = hash_event(
-            event_type,
+            event_type.as_str(),
             &[
                 license_id.map(|v| v.to_string()).unwrap_or_default(),
                 access_grant_id.map(|v| v.to_string()).unwrap_or_default(),
@@ -2970,7 +3018,7 @@ impl LicenseService {
         .bind(order_item_id)
         .bind(actor_id)
         .bind(actor_role)
-        .bind(event_type)
+        .bind(event_type.as_str())
         .bind(from_status)
         .bind(to_status)
         .bind(comment)
