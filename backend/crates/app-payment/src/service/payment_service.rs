@@ -1,5 +1,29 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+enum ReconcileActor {
+    Admin(Uuid),
+    Buyer(Uuid),
+    System,
+}
+
+impl ReconcileActor {
+    fn actor_id(self) -> Option<Uuid> {
+        match self {
+            Self::Admin(actor_id) | Self::Buyer(actor_id) => Some(actor_id),
+            Self::System => None,
+        }
+    }
+
+    fn actor_role(self) -> &'static str {
+        match self {
+            Self::Admin(_) => "admin",
+            Self::Buyer(_) => "buyer",
+            Self::System => "system",
+        }
+    }
+}
+
 impl PaymentService {
     pub async fn pay_order_mock(
         &self,
@@ -231,7 +255,7 @@ impl PaymentService {
             let payment_id = Uuid::now_v7();
             let payment_no = generate_payment_no();
             let out_trade_no = generate_out_trade_no();
-            sqlx::query(
+            let created_payment_row = sqlx::query(
                 r#"
                 INSERT INTO payments (
                     id, payment_no, order_id, buyer_id, seller_id,
@@ -244,6 +268,7 @@ impl PaymentService {
                     $8,$9,$10,$11,
                     NOW(),NOW()
                 )
+                RETURNING *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text
                 "#,
             )
             .bind(payment_id)
@@ -257,7 +282,7 @@ impl PaymentService {
             .bind(format!("Order {order_no}"))
             .bind(&idem)
             .bind(payment_expires_at)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -326,14 +351,7 @@ impl PaymentService {
                 }),
             )
             .await?;
-
-            sqlx::query(
-                "SELECT *, provider::text AS provider_text, method::text AS method_text, status::text AS status_text FROM payments WHERE id=$1 LIMIT 1",
-            )
-                .bind(payment_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| AppPaymentError::Internal)?
+            created_payment_row
         };
 
         if !self.config.mock.auto_confirm {
@@ -1216,13 +1234,7 @@ impl PaymentService {
     ) -> AppPaymentResult<PaymentSummary> {
         let summary = self.get_payment_for_buyer(buyer_id, payment_id).await?;
         let _ = self
-            .reconcile_payment_admin(
-                payment_id,
-                buyer_id,
-                request_id,
-                correlation_id,
-                "buyer".to_string(),
-            )
+            .reconcile_payment_for_buyer(payment_id, buyer_id, request_id, correlation_id)
             .await;
         self.get_payment_for_buyer(buyer_id, summary.id).await
     }
@@ -1230,24 +1242,79 @@ impl PaymentService {
     pub async fn reconcile_payment_admin(
         &self,
         payment_id: Uuid,
-        actor_id: Uuid,
+        actor_admin_id: Uuid,
         request_id: Option<String>,
         correlation_id: Option<String>,
-        actor_role: String,
+    ) -> AppPaymentResult<PaymentSummary> {
+        if actor_admin_id.is_nil() {
+            return Err(AppPaymentError::Forbidden);
+        }
+        self.reconcile_payment_with_actor(
+            payment_id,
+            ReconcileActor::Admin(actor_admin_id),
+            request_id,
+            correlation_id,
+        )
+        .await
+    }
+
+    pub async fn reconcile_payment_for_buyer(
+        &self,
+        payment_id: Uuid,
+        buyer_id: Uuid,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
+    ) -> AppPaymentResult<PaymentSummary> {
+        if buyer_id.is_nil() {
+            return Err(AppPaymentError::Forbidden);
+        }
+        self.reconcile_payment_with_actor(
+            payment_id,
+            ReconcileActor::Buyer(buyer_id),
+            request_id,
+            correlation_id,
+        )
+        .await
+    }
+
+    pub async fn reconcile_payment_system(
+        &self,
+        payment_id: Uuid,
+    ) -> AppPaymentResult<PaymentSummary> {
+        self.reconcile_payment_with_actor(payment_id, ReconcileActor::System, None, None)
+            .await
+    }
+
+    async fn reconcile_payment_with_actor(
+        &self,
+        payment_id: Uuid,
+        actor: ReconcileActor,
+        request_id: Option<String>,
+        correlation_id: Option<String>,
     ) -> AppPaymentResult<PaymentSummary> {
         let request_id = normalize_non_empty(request_id);
         let correlation_id = normalize_non_empty(correlation_id).or_else(|| request_id.clone());
-        let actor_id_opt = if actor_id.is_nil() {
-            None
-        } else {
-            Some(actor_id)
-        };
+        let actor_id_opt = actor.actor_id();
+        let actor_role = actor.actor_role();
 
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|_| AppPaymentError::Internal)?;
+        if let Some(actor_id) = actor_id_opt {
+            let expect_role = actor_role;
+            let actual_role: Option<String> =
+                sqlx::query_scalar("SELECT role::text FROM users WHERE id=$1")
+                    .bind(actor_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| AppPaymentError::Internal)?;
+            if actual_role.as_deref() != Some(expect_role) {
+                return Err(AppPaymentError::Forbidden);
+            }
+        }
+
         let payment = sqlx::query(
             "SELECT *, status::text AS status_text FROM payments WHERE id=$1 FOR UPDATE",
         )
@@ -1259,12 +1326,20 @@ impl PaymentService {
         let order_id: Uuid = payment
             .try_get("order_id")
             .map_err(|_| AppPaymentError::Internal)?;
+        let payment_buyer_id: Uuid = payment
+            .try_get("buyer_id")
+            .map_err(|_| AppPaymentError::Internal)?;
         let status: String = payment
             .try_get("status_text")
             .map_err(|_| AppPaymentError::Internal)?;
         let payment_amount: Decimal = payment
             .try_get("amount")
             .map_err(|_| AppPaymentError::Internal)?;
+        if let ReconcileActor::Buyer(actor_buyer_id) = actor
+            && actor_buyer_id != payment_buyer_id
+        {
+            return Err(AppPaymentError::Forbidden);
+        }
 
         let order = sqlx::query("SELECT status::text AS status FROM orders WHERE id=$1 FOR UPDATE")
             .bind(order_id)
@@ -1328,7 +1403,7 @@ impl PaymentService {
                 payment_id,
                 order_id,
                 actor_id_opt,
-                Some(&actor_role),
+                Some(actor_role),
                 "payment_closed",
                 Some(&status),
                 Some("closed"),
@@ -1362,7 +1437,7 @@ impl PaymentService {
                 &mut tx,
                 order_id,
                 actor_id_opt,
-                Some(&actor_role),
+                Some(actor_role),
                 "order_paid",
                 Some(&order_status),
                 Some("paid"),
@@ -1390,7 +1465,7 @@ impl PaymentService {
             payment_id,
             order_id,
             actor_id_opt,
-            Some(&actor_role),
+            Some(actor_role),
             "payment_reconciled",
             Some(&status),
             Some(&status),
@@ -1405,7 +1480,7 @@ impl PaymentService {
         self.insert_audit_log_in_tx(
             &mut tx,
             actor_id_opt,
-            Some(&actor_role),
+            Some(actor_role),
             "payment.reconciled",
             "payment",
             Some(payment_id),
@@ -1459,9 +1534,7 @@ impl PaymentService {
         let mut processed = 0_i64;
         for row in rows {
             let payment_id: Uuid = row.try_get("id").map_err(|_| AppPaymentError::Internal)?;
-            let _ = self
-                .reconcile_payment_admin(payment_id, Uuid::nil(), None, None, "system".to_string())
-                .await;
+            let _ = self.reconcile_payment_system(payment_id).await;
             processed += 1;
         }
         Ok(processed)

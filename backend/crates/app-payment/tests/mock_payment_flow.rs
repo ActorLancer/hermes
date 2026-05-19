@@ -792,6 +792,46 @@ async fn order_timeout_worker_expires_order_and_closes_created_payment() {
 
 #[tokio::test]
 #[serial]
+async fn order_timeout_worker_skips_non_expired_orders() {
+    let ctx = setup().await;
+    let buyer_id = create_user(&ctx.repo, UserRole::Buyer, "timeout-not-expired-buyer").await;
+    let (_seller_id, _asset_id, _asset_version_id, listing_id, sales_plan_id, active_version_id) =
+        seed_active_public_listing_and_plan(&ctx.repo, &ctx.pool, "31.000000").await;
+
+    let order = ctx
+        .service
+        .create_order(
+            buyer_id,
+            CreateOrderRequest {
+                listing_id,
+                sales_plan_id,
+                sales_plan_version_id: Some(active_version_id),
+                quantity: Some(1),
+            },
+            Some(format!("idem-order-{}", Uuid::now_v7())),
+            Some(format!("req-{}", Uuid::now_v7())),
+            Some(format!("corr-{}", Uuid::now_v7())),
+        )
+        .await
+        .expect("create order should succeed");
+
+    let processed = ctx
+        .service
+        .process_order_timeout_once(20)
+        .await
+        .expect("timeout worker should run");
+    assert_eq!(processed, 0);
+
+    let order_status: String = sqlx::query_scalar("SELECT status::text FROM orders WHERE id=$1")
+        .bind(order.id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("query order status");
+    assert_eq!(order_status, "pending_payment");
+}
+
+#[tokio::test]
+#[serial]
 async fn payment_succeeded_event_uses_actual_from_status() {
     let ctx = setup().await;
     let buyer_id = create_user(&ctx.repo, UserRole::Buyer, "from-status-buyer").await;
@@ -944,4 +984,137 @@ async fn concurrent_payment_requests_do_not_double_debit() {
     .await
     .expect("count buyer debit ledger entries");
     assert_eq!(buyer_ledger_debit_count, 1);
+}
+
+#[tokio::test]
+#[serial]
+async fn concurrent_get_wallet_me_creates_single_wallet_and_audit_once() {
+    let ctx = setup().await;
+    let buyer_id = create_user(&ctx.repo, UserRole::Buyer, "wallet-race-buyer").await;
+
+    sqlx::query("DELETE FROM user_wallets WHERE user_id=$1 AND currency='CNY'")
+        .bind(buyer_id)
+        .execute(&ctx.pool)
+        .await
+        .expect("cleanup auto-initialized wallet");
+    sqlx::query("DELETE FROM audit_logs WHERE action='wallet.created' AND payload->>'user_id'=$1")
+        .bind(buyer_id.to_string())
+        .execute(&ctx.pool)
+        .await
+        .expect("cleanup wallet.created audit logs for test user");
+
+    let svc_a = ctx.service.clone();
+    let svc_b = ctx.service.clone();
+
+    let t1 = tokio::spawn(async move { svc_a.get_wallet_me(buyer_id).await });
+    let t2 = tokio::spawn(async move { svc_b.get_wallet_me(buyer_id).await });
+
+    let r1 = t1.await.expect("task1 join").expect("task1 wallet");
+    let r2 = t2.await.expect("task2 join").expect("task2 wallet");
+    assert_eq!(r1.id, r2.id);
+
+    let wallet_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM user_wallets WHERE user_id=$1 AND currency='CNY'",
+    )
+    .bind(buyer_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("count wallets");
+    assert_eq!(wallet_count, 1);
+
+    let wallet_created_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM audit_logs WHERE action='wallet.created' AND payload->>'user_id'=$1",
+    )
+    .bind(buyer_id.to_string())
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("count wallet.created audit logs");
+    assert_eq!(wallet_created_audit_count, 1);
+}
+
+#[tokio::test]
+#[serial]
+async fn reconcile_payment_admin_rejects_non_admin_actor() {
+    let ctx = setup().await;
+    let buyer_id = create_user(&ctx.repo, UserRole::Buyer, "reconcile-role-buyer").await;
+    let (seller_id, _asset_id, _asset_version_id, listing_id, sales_plan_id, active_version_id) =
+        seed_active_public_listing_and_plan(&ctx.repo, &ctx.pool, "12.340000").await;
+
+    let order = ctx
+        .service
+        .create_order(
+            buyer_id,
+            CreateOrderRequest {
+                listing_id,
+                sales_plan_id,
+                sales_plan_version_id: Some(active_version_id),
+                quantity: Some(1),
+            },
+            Some(format!("idem-order-{}", Uuid::now_v7())),
+            Some(format!("req-{}", Uuid::now_v7())),
+            Some(format!("corr-{}", Uuid::now_v7())),
+        )
+        .await
+        .expect("create order should succeed");
+
+    let payment_id = insert_pending_mock_payment(
+        &ctx.pool,
+        order.id,
+        buyer_id,
+        seller_id,
+        "12.340000",
+        Some(format!("idem-pay-{}", Uuid::now_v7()).as_str()),
+    )
+    .await;
+
+    let err = ctx
+        .service
+        .reconcile_payment_admin(payment_id, buyer_id, None, None)
+        .await
+        .expect_err("buyer actor must not pass admin reconcile");
+    assert!(matches!(err, AppPaymentError::Forbidden));
+}
+
+#[tokio::test]
+#[serial]
+async fn reconcile_payment_for_buyer_rejects_other_buyer_payment() {
+    let ctx = setup().await;
+    let buyer_a = create_user(&ctx.repo, UserRole::Buyer, "reconcile-buyer-a").await;
+    let buyer_b = create_user(&ctx.repo, UserRole::Buyer, "reconcile-buyer-b").await;
+    let (seller_id, _asset_id, _asset_version_id, listing_id, sales_plan_id, active_version_id) =
+        seed_active_public_listing_and_plan(&ctx.repo, &ctx.pool, "23.450000").await;
+
+    let order = ctx
+        .service
+        .create_order(
+            buyer_a,
+            CreateOrderRequest {
+                listing_id,
+                sales_plan_id,
+                sales_plan_version_id: Some(active_version_id),
+                quantity: Some(1),
+            },
+            Some(format!("idem-order-{}", Uuid::now_v7())),
+            Some(format!("req-{}", Uuid::now_v7())),
+            Some(format!("corr-{}", Uuid::now_v7())),
+        )
+        .await
+        .expect("create order should succeed");
+
+    let payment_id = insert_pending_mock_payment(
+        &ctx.pool,
+        order.id,
+        buyer_a,
+        seller_id,
+        "23.450000",
+        Some(format!("idem-pay-{}", Uuid::now_v7()).as_str()),
+    )
+    .await;
+
+    let err = ctx
+        .service
+        .reconcile_payment_for_buyer(payment_id, buyer_b, None, None)
+        .await
+        .expect_err("other buyer should be forbidden");
+    assert!(matches!(err, AppPaymentError::Forbidden));
 }

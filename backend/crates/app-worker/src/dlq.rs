@@ -125,6 +125,7 @@ async fn process_advisory_message(
             now()
         )
         ON CONFLICT (original_stream, original_consumer, original_stream_seq) DO NOTHING
+        RETURNING id
         "#,
     )
     .bind(&original_subject)
@@ -134,7 +135,7 @@ async fn process_advisory_message(
     .bind(original_payload.clone())
     .bind(metadata)
     .bind(deliveries)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| WorkerError::Database(e.to_string()))?;
 

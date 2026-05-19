@@ -845,7 +845,14 @@ impl AppConfig {
             "payment.payment_ttl_minutes",
         )?;
         builder = override_if_set(builder, "PAYMENT_CURRENCY", "payment.currency")?;
+        builder = override_if_set(builder, "PAYMENT_ENABLE_OUTBOX", "payment.enable_outbox")?;
+        builder = override_if_set(
+            builder,
+            "PAYMENT_ENABLE_AUDIT_LOG",
+            "payment.enable_audit_log",
+        )?;
         builder = override_if_set(builder, "MOCK_PAYMENT_ENABLED", "payment.mock.enabled")?;
+        builder = override_if_set(builder, "MOCK_PAYMENT_METHOD", "payment.mock.method")?;
         builder = override_if_set(
             builder,
             "MOCK_PAYMENT_AUTO_CONFIRM",
@@ -1602,6 +1609,8 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use config::{File, FileFormat};
 
     use super::{AppConfig, AppEnv, LogFormat, LogOutput, LogRotation};
@@ -1617,6 +1626,37 @@ mod tests {
         }
         let settings = builder.build().map_err(ConfigError::Build)?;
         AppConfig::from_settings(settings)
+    }
+
+    struct EnvVarGuard {
+        old_values: HashMap<String, Option<String>>,
+    }
+
+    impl EnvVarGuard {
+        fn set(pairs: &[(&str, &str)]) -> Self {
+            let mut old_values = HashMap::new();
+            for (k, v) in pairs {
+                if !old_values.contains_key(*k) {
+                    old_values.insert((*k).to_string(), std::env::var(k).ok());
+                }
+                // SAFETY: test-only process-local env mutation, restored in Drop.
+                unsafe { std::env::set_var(k, v) };
+            }
+            Self { old_values }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, old) in self.old_values.drain() {
+                match old {
+                    // SAFETY: test-only process-local env mutation rollback.
+                    Some(v) => unsafe { std::env::set_var(&k, v) },
+                    // SAFETY: test-only process-local env mutation rollback.
+                    None => unsafe { std::env::remove_var(&k) },
+                }
+            }
+        }
     }
 
     #[test]
@@ -1707,5 +1747,26 @@ pepper = "test-license-token-pepper"
             cfg.redis.cleanup_patterns,
             vec!["auth:captcha:*".to_string(), "!*".to_string()]
         );
+    }
+
+    #[test]
+    fn applies_payment_legacy_env_overrides() {
+        let _env_guard = EnvVarGuard::set(&[
+            ("PAYMENT_ENABLE_OUTBOX", "false"),
+            ("PAYMENT_ENABLE_AUDIT_LOG", "false"),
+            ("MOCK_PAYMENT_METHOD", "mock_gateway"),
+            ("MOCK_BUYER_DEFAULT_BALANCE", "999.99"),
+        ]);
+
+        let mut builder = AppConfig::base_builder().expect("base builder");
+        builder = AppConfig::apply_legacy_env_overrides(builder).expect("env overrides apply");
+        builder = builder.add_source(File::from_str(TEST_SECRETS_TOML, FileFormat::Toml));
+        let settings = builder.build().expect("settings should build");
+        let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
+
+        assert!(!cfg.payment.enable_outbox);
+        assert!(!cfg.payment.enable_audit_log);
+        assert_eq!(cfg.payment.mock.method, "mock_gateway");
+        assert_eq!(cfg.payment.mock.buyer_default_balance, "999.99");
     }
 }

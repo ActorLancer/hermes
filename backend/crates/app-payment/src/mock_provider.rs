@@ -84,13 +84,7 @@ impl PaymentProvider for MockPaymentProvider {
     ) -> AppPaymentResult<ClosePaymentResponse> {
         let summary = self
             .service
-            .reconcile_payment_admin(
-                req.payment_id,
-                req.actor_id,
-                None,
-                None,
-                "admin".to_string(),
-            )
+            .reconcile_payment_admin(req.payment_id, req.actor_id, None, None)
             .await?;
         Ok(ClosePaymentResponse {
             payment_id: summary.id,
@@ -109,7 +103,6 @@ impl PaymentProvider for MockPaymentProvider {
                 req.actor_id,
                 req.request_id,
                 req.correlation_id,
-                "admin".to_string(),
             )
             .await?;
 

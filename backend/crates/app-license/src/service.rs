@@ -2599,6 +2599,7 @@ impl LicenseService {
                 request_id, correlation_id, payload, event_hash, created_at
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
             ON CONFLICT (event_hash) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(Uuid::now_v7())
@@ -2611,7 +2612,7 @@ impl LicenseService {
         .bind(correlation_id)
         .bind(payload)
         .bind(event_hash)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
         Ok(())
@@ -2663,6 +2664,7 @@ impl LicenseService {
                 $12,$13,$14,$15,$16,$17,NOW()
             )
             ON CONFLICT (event_hash) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(Uuid::now_v7())
@@ -2682,7 +2684,7 @@ impl LicenseService {
         .bind(source_event_id)
         .bind(request_id.and_then(parse_uuid_opt))
         .bind(correlation_id.and_then(parse_uuid_opt))
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
 

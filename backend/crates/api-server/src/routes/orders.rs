@@ -522,13 +522,7 @@ pub async fn reconcile_payment_admin(
     .await?;
 
     let out = payment_service(&state)?
-        .reconcile_payment_admin(
-            payment_id,
-            user.user_id,
-            request_id,
-            correlation_id,
-            "admin".to_string(),
-        )
+        .reconcile_payment_admin(payment_id, user.user_id, request_id, correlation_id)
         .await
         .map_err(map_payment_error)?;
     Ok(Json(out))

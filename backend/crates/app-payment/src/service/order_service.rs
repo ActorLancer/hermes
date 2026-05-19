@@ -784,39 +784,32 @@ impl PaymentService {
     }
 
     pub async fn process_order_timeout_once(&self, batch_size: i64) -> AppPaymentResult<i64> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id
-            FROM orders
-            WHERE status='pending_payment' AND expires_at < NOW()
-            ORDER BY expires_at ASC
-            LIMIT $1
-            "#,
-        )
-        .bind(batch_size)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| AppPaymentError::Internal)?;
-
+        let batch_size = batch_size.max(1);
         let mut processed = 0_i64;
-        for row in rows {
-            let order_id: Uuid = row.try_get("id").map_err(|_| AppPaymentError::Internal)?;
+        for _ in 0..batch_size {
             let mut tx = self
                 .pool
                 .begin()
                 .await
                 .map_err(|_| AppPaymentError::Internal)?;
             let order = sqlx::query(
-                "SELECT id, buyer_id, seller_id, status::text AS status FROM orders WHERE id=$1 FOR UPDATE SKIP LOCKED",
+                r#"
+                SELECT id, buyer_id, seller_id, status::text AS status
+                FROM orders
+                WHERE status='pending_payment' AND expires_at < NOW()
+                ORDER BY expires_at ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+                "#,
             )
-            .bind(order_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| AppPaymentError::Internal)?;
             let Some(order) = order else {
                 tx.rollback().await.map_err(|_| AppPaymentError::Internal)?;
-                continue;
+                break;
             };
+            let order_id: Uuid = order.try_get("id").map_err(|_| AppPaymentError::Internal)?;
             let status: String = order
                 .try_get("status")
                 .map_err(|_| AppPaymentError::Internal)?;

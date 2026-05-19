@@ -301,6 +301,7 @@ impl ReviewNotificationHandler {
                 $5, $6, $7, $8, NOW()
             )
             ON CONFLICT (event_hash) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(Uuid::now_v7())
@@ -311,7 +312,7 @@ impl ReviewNotificationHandler {
         .bind(envelope.correlation_id.clone())
         .bind(audit_payload)
         .bind(audit_hash)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
@@ -610,6 +611,7 @@ impl EmailOutboxDispatcher {
                         NULL, $4, $5, $6, NOW()
                     )
                     ON CONFLICT (event_hash) DO NOTHING
+                    RETURNING id
                     "#,
                 )
                 .bind(Uuid::now_v7())
@@ -622,7 +624,7 @@ impl EmailOutboxDispatcher {
                     "template_key": template_key
                 }))
                 .bind(audit_hash)
-                .execute(&self.pool)
+                .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
             }
@@ -661,6 +663,7 @@ impl EmailOutboxDispatcher {
                         NULL, $4, $5, $6, NOW()
                     )
                     ON CONFLICT (event_hash) DO NOTHING
+                    RETURNING id
                     "#,
                 )
                 .bind(Uuid::now_v7())
@@ -676,7 +679,7 @@ impl EmailOutboxDispatcher {
                     "max_attempts": max_attempts
                 }))
                 .bind(audit_hash)
-                .execute(&self.pool)
+                .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
                 if permanent {

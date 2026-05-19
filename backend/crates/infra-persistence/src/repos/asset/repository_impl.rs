@@ -1103,6 +1103,7 @@ impl AssetRepository for SqlxAuthRepositories {
                     'pending_review', 'in_review', NULL, '{}'::jsonb, $6, $7, $8, NOW()
                 )
                 ON CONFLICT (event_hash) DO NOTHING
+                RETURNING id
                 "#,
             )
             .bind(Uuid::now_v7())
@@ -1113,7 +1114,7 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(event_hash.clone())
             .bind(optional_uuid_from_string(&correlation_id))
             .bind(optional_uuid_from_string(&request_id))
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_asset_error)?;
 
@@ -1137,6 +1138,7 @@ impl AssetRepository for SqlxAuthRepositories {
                     $4, $5, $6, $7, NOW()
                 )
                 ON CONFLICT (event_hash) DO NOTHING
+                RETURNING id
                 "#,
             )
             .bind(Uuid::now_v7())
@@ -1146,7 +1148,7 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(correlation_id.clone())
             .bind(audit_payload)
             .bind(event_hash)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_asset_error)?;
         } else {
@@ -2169,6 +2171,7 @@ impl AssetRepository for SqlxAuthRepositories {
                     $4, $5, $6, $7, NOW()
                 )
                 ON CONFLICT (event_hash) DO NOTHING
+                RETURNING id
                 "#,
             )
             .bind(Uuid::now_v7())
@@ -2178,7 +2181,7 @@ impl AssetRepository for SqlxAuthRepositories {
             .bind(correlation_id.clone())
             .bind(payload)
             .bind(audit_hash)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(map_asset_error)?;
         }

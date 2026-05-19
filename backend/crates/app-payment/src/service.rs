@@ -238,59 +238,55 @@ impl PaymentService {
         };
 
         let wallet_id = Uuid::now_v7();
-        sqlx::query(
+        let row = sqlx::query(
             r#"
             INSERT INTO user_wallets (
                 id, user_id, currency, available_balance, frozen_balance,
                 total_income, total_expense, version, created_at, updated_at
             ) VALUES ($1, $2, $3, $4, 0, 0, 0, 0, NOW(), NOW())
-            ON CONFLICT (user_id, currency) DO NOTHING
+            ON CONFLICT (user_id, currency)
+            DO UPDATE SET updated_at = user_wallets.updated_at
+            RETURNING id
             "#,
         )
         .bind(wallet_id)
         .bind(user_id)
         .bind(currency)
         .bind(default_balance)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|_| AppPaymentError::Internal)?;
 
-        let row =
-            sqlx::query("SELECT id FROM user_wallets WHERE user_id=$1 AND currency=$2 LIMIT 1")
-                .bind(user_id)
-                .bind(currency)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|_| AppPaymentError::Internal)?;
-
         let ensured_wallet_id: Uuid = row.try_get("id").map_err(|_| AppPaymentError::Internal)?;
-
-        let event_hash = hash_event(
-            "wallet.created",
-            &[
-                user_id.to_string(),
-                ensured_wallet_id.to_string(),
-                currency.to_string(),
-            ],
-        );
-        let payload = serde_json::json!({
-            "user_id": user_id,
-            "wallet_id": ensured_wallet_id,
-            "currency": currency,
-        });
-        self.insert_audit_log_in_tx(
-            tx,
-            Some(user_id),
-            Some("system"),
-            "wallet.created",
-            "wallet",
-            Some(ensured_wallet_id),
-            None,
-            None,
-            payload,
-            event_hash,
-        )
-        .await?;
+        let created_by_this_tx = ensured_wallet_id == wallet_id;
+        if created_by_this_tx {
+            let event_hash = hash_event(
+                "wallet.created",
+                &[
+                    user_id.to_string(),
+                    ensured_wallet_id.to_string(),
+                    currency.to_string(),
+                ],
+            );
+            let payload = serde_json::json!({
+                "user_id": user_id,
+                "wallet_id": ensured_wallet_id,
+                "currency": currency,
+            });
+            self.insert_audit_log_in_tx(
+                tx,
+                Some(user_id),
+                Some("system"),
+                "wallet.created",
+                "wallet",
+                Some(ensured_wallet_id),
+                None,
+                None,
+                payload,
+                event_hash,
+            )
+            .await?;
+        }
 
         Ok(ensured_wallet_id)
     }
@@ -319,6 +315,7 @@ impl PaymentService {
                 request_id, correlation_id, payload, event_hash, created_at
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
             ON CONFLICT (event_hash) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(Uuid::now_v7())
@@ -331,7 +328,7 @@ impl PaymentService {
         .bind(correlation_id)
         .bind(payload)
         .bind(event_hash)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| AppPaymentError::Internal)?;
         Ok(())
@@ -418,6 +415,7 @@ impl PaymentService {
                 $11, $12, NOW()
             )
             ON CONFLICT (event_hash) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(Uuid::now_v7())
@@ -432,7 +430,7 @@ impl PaymentService {
         .bind(event_hash)
         .bind(request_id)
         .bind(correlation_id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| AppPaymentError::Internal)?;
         Ok(())
@@ -477,6 +475,7 @@ impl PaymentService {
                 $12, $13, $14, NOW()
             )
             ON CONFLICT (event_hash) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(Uuid::now_v7())
@@ -493,7 +492,7 @@ impl PaymentService {
         .bind(event_hash)
         .bind(request_id)
         .bind(correlation_id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| AppPaymentError::Internal)?;
         Ok(())

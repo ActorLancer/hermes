@@ -406,6 +406,7 @@ async fn store_dead_letter(
             $4::dead_letter_source, 'open', $5, '{}'::jsonb, $6, $7,
             now(), now()
         ) ON CONFLICT DO NOTHING
+        RETURNING id
         "#,
     )
     .bind(original_event_id)
@@ -415,7 +416,7 @@ async fn store_dead_letter(
     .bind(payload)
     .bind(message)
     .bind(error_kind)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| WorkerError::Database(e.to_string()))?;
 
