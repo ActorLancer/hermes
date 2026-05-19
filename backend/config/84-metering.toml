@@ -1,0 +1,4 @@
+[metering]
+enabled = true
+openmeter_exporter_enabled = false
+lago_exporter_enabled = false

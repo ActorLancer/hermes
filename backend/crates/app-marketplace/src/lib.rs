@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use app_assets::{AppAssetError, AppAssetResult, AssetRepository, ListListingsFilter};
 use rust_decimal::Decimal;
+use serde_json::Value;
 use uuid::Uuid;
 
 pub use domain_marketplace::*;
@@ -216,12 +217,14 @@ impl MarketplaceService {
         correlation_id: Option<String>,
     ) -> AppAssetResult<SalesPlanSummary> {
         self.validate_sales_plan_input(
+            req.delivery_mode.clone(),
             &req.currency,
             &req.price_amount,
             req.valid_days,
             req.download_limit,
             req.api_call_limit,
             req.api_rate_limit_per_minute,
+            &req.terms,
         )?;
         self.repo
             .create_sales_plan(
@@ -258,6 +261,38 @@ impl MarketplaceService {
         }
         if let Some(price) = req.price_amount.as_deref() {
             self.parse_non_negative_decimal(price)?;
+        }
+        if let Some(mode) = req.delivery_mode.clone() {
+            let terms = req.terms.as_ref().ok_or_else(|| {
+                AppAssetError::InvalidInput(
+                    "terms must be provided when delivery_mode is changed".to_string(),
+                )
+            })?;
+            self.validate_delivery_requirements(
+                mode,
+                terms,
+                req.download_limit,
+                req.api_call_limit,
+                req.api_rate_limit_per_minute,
+            )?;
+        } else if let Some(terms) = req.terms.as_ref() {
+            if !terms.is_object() || terms.as_object().is_some_and(|m| m.is_empty()) {
+                return Err(AppAssetError::InvalidInput(
+                    "sales plan terms must be a non-empty object".to_string(),
+                ));
+            }
+            let provider_mode = terms
+                .get("api_provider_mode")
+                .or_else(|| terms.get("provider_mode"))
+                .and_then(Value::as_str);
+            if let Some(mode) = provider_mode
+                && mode != "hosted"
+                && mode != "proxy"
+            {
+                return Err(AppAssetError::InvalidInput(
+                    "api provider_mode must be hosted or proxy".to_string(),
+                ));
+            }
         }
         self.repo
             .update_sales_plan(
@@ -352,14 +387,17 @@ impl MarketplaceService {
             .ok_or(AppAssetError::NotFound)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_sales_plan_input(
         &self,
+        delivery_mode: DeliveryMode,
         currency: &str,
         price_amount: &str,
         valid_days: Option<i32>,
         download_limit: Option<i32>,
         api_call_limit: Option<i64>,
         api_rate_limit_per_minute: Option<i32>,
+        terms: &Value,
     ) -> AppAssetResult<()> {
         self.validate_currency(currency)?;
         self.parse_non_negative_decimal(price_amount)?;
@@ -382,6 +420,95 @@ impl MarketplaceService {
             return Err(AppAssetError::InvalidInput(
                 "api_rate_limit_per_minute must be >= 0".to_string(),
             ));
+        }
+        self.validate_delivery_requirements(
+            delivery_mode,
+            terms,
+            download_limit,
+            api_call_limit,
+            api_rate_limit_per_minute,
+        )?;
+        Ok(())
+    }
+
+    fn validate_delivery_requirements(
+        &self,
+        delivery_mode: DeliveryMode,
+        terms: &Value,
+        download_limit: Option<i32>,
+        api_call_limit: Option<i64>,
+        api_rate_limit_per_minute: Option<i32>,
+    ) -> AppAssetResult<()> {
+        if !terms.is_object() || terms.as_object().is_some_and(|m| m.is_empty()) {
+            return Err(AppAssetError::InvalidInput(
+                "sales plan terms must be a non-empty object".to_string(),
+            ));
+        }
+        match delivery_mode {
+            DeliveryMode::Download => {
+                if download_limit.is_none_or(|v| v <= 0) {
+                    return Err(AppAssetError::InvalidInput(
+                        "download mode requires download_limit > 0".to_string(),
+                    ));
+                }
+            }
+            DeliveryMode::Api => {
+                if api_call_limit.is_none_or(|v| v <= 0) {
+                    return Err(AppAssetError::InvalidInput(
+                        "api mode requires api_call_limit > 0".to_string(),
+                    ));
+                }
+                if api_rate_limit_per_minute.is_none_or(|v| v <= 0) {
+                    return Err(AppAssetError::InvalidInput(
+                        "api mode requires api_rate_limit_per_minute > 0".to_string(),
+                    ));
+                }
+                let provider_mode = terms
+                    .get("api_provider_mode")
+                    .or_else(|| terms.get("provider_mode"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AppAssetError::InvalidInput(
+                            "api mode requires terms.api_provider_mode".to_string(),
+                        )
+                    })?;
+                if provider_mode != "hosted" && provider_mode != "proxy" {
+                    return Err(AppAssetError::InvalidInput(
+                        "api provider_mode must be hosted or proxy".to_string(),
+                    ));
+                }
+            }
+            DeliveryMode::DownloadAndApi => {
+                if download_limit.is_none_or(|v| v <= 0) {
+                    return Err(AppAssetError::InvalidInput(
+                        "download_and_api mode requires download_limit > 0".to_string(),
+                    ));
+                }
+                if api_call_limit.is_none_or(|v| v <= 0) {
+                    return Err(AppAssetError::InvalidInput(
+                        "download_and_api mode requires api_call_limit > 0".to_string(),
+                    ));
+                }
+                if api_rate_limit_per_minute.is_none_or(|v| v <= 0) {
+                    return Err(AppAssetError::InvalidInput(
+                        "download_and_api mode requires api_rate_limit_per_minute > 0".to_string(),
+                    ));
+                }
+                let provider_mode = terms
+                    .get("api_provider_mode")
+                    .or_else(|| terms.get("provider_mode"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AppAssetError::InvalidInput(
+                            "download_and_api mode requires terms.api_provider_mode".to_string(),
+                        )
+                    })?;
+                if provider_mode != "hosted" && provider_mode != "proxy" {
+                    return Err(AppAssetError::InvalidInput(
+                        "api provider_mode must be hosted or proxy".to_string(),
+                    ));
+                }
+            }
         }
         Ok(())
     }

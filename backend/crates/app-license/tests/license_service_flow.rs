@@ -112,6 +112,34 @@ async fn seed_order(
         .await
         .expect("update current version");
 
+    if matches!(delivery_mode, "download" | "download_and_api") {
+        sqlx::query(
+            r#"
+            INSERT INTO data_asset_files (
+                id, asset_id, version_id, owner_user_id, original_filename, safe_filename,
+                file_ext, declared_mime, detected_mime, detected_format, file_role,
+                size_bytes, sha256, blake3, minio_bucket, minio_object_key, minio_etag,
+                upload_status, ingestion_status, created_at, uploaded_at, completed_at
+            ) VALUES (
+                $1,$2,$3,$4,'dataset.parquet','dataset.parquet',
+                'parquet','application/octet-stream','application/octet-stream','parquet','source',
+                128,'sha256-demo','blake3-demo','hermes-raw',$5,'etag-demo',
+                'completed','not_started',NOW(),NOW(),NOW()
+            )
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(asset_id)
+        .bind(version_id)
+        .bind(seller_id)
+        .bind(format!(
+            "assets/{asset_id}/versions/{version_id}/dataset.parquet"
+        ))
+        .execute(pool)
+        .await
+        .expect("insert completed file");
+    }
+
     sqlx::query(
         r#"
         INSERT INTO listings (
@@ -191,6 +219,60 @@ async fn seed_order(
     .await
     .expect("insert sales plan version");
 
+    if matches!(delivery_mode, "api" | "download_and_api") {
+        let provider_connection_id = Uuid::now_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO api_provider_connections (
+                id, seller_id, asset_id, name, provider_mode, base_url, auth_type, encrypted_credentials,
+                status, health_status, created_at, updated_at
+            ) VALUES (
+                $1,$2,$3,'test-hosted','hosted',NULL,'none',NULL,
+                'active','healthy',NOW(),NOW()
+            )
+            "#,
+        )
+        .bind(provider_connection_id)
+        .bind(seller_id)
+        .bind(asset_id)
+        .execute(pool)
+        .await
+        .expect("insert api provider connection");
+
+        sqlx::query(
+            r#"
+            INSERT INTO api_endpoint_specs (
+                id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description,
+                provider_mode, public_path, upstream_path, method,
+                request_schema, response_schema, hosted_query_template,
+                hosted_clickhouse_database, hosted_clickhouse_view,
+                allowed_headers, blocked_headers,
+                max_rows_default, max_response_bytes_default, status, created_at, updated_at
+            ) VALUES (
+                $1,$2,$3,$4,'test_hosted','test hosted','test hosted endpoint',
+                'hosted','/test/hosted',NULL,'POST',
+                '{}'::jsonb,'{}'::jsonb,'SELECT 1 FORMAT JSON',
+                NULL,NULL,
+                ARRAY[]::text[],ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
+                1000,1048576,'active',NOW(),NOW()
+            )
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(provider_connection_id)
+        .bind(asset_id)
+        .bind(seller_id)
+        .execute(pool)
+        .await
+        .expect("insert api endpoint spec");
+    }
+
+    let delivery_terms = if matches!(delivery_mode, "api" | "download_and_api") {
+        serde_json::json!({"delivery_mode": delivery_mode, "api_provider_mode": "hosted"})
+    } else {
+        serde_json::json!({"delivery_mode": delivery_mode})
+    };
+
     sqlx::query(
         r#"
         INSERT INTO orders (
@@ -228,7 +310,7 @@ async fn seed_order(
         "api_call_limit": api_call_limit,
         "api_rate_limit_per_minute": 60
     }))
-    .bind(serde_json::json!({"delivery_mode": delivery_mode}))
+    .bind(delivery_terms)
     .execute(pool)
     .await
     .expect("insert order");

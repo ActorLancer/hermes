@@ -10,6 +10,7 @@ set -euo pipefail
 #   ./run_all_tests.sh auth
 #   ./run_all_tests.sh authz
 #   ./run_all_tests.sh async
+#   ./run_all_tests.sh license
 #
 # All tests are non-interactive and use tbox automation.
 
@@ -56,6 +57,10 @@ TEST_CATEGORIES[async]="
 
 TEST_CATEGORIES[config]="
   audit_app_config_consumption.sh:C1:Config consumption audit
+"
+
+TEST_CATEGORIES[license]="
+  license_access_delivery_e2e.sh:L1:Phase7.5 license/access/delivery full-chain e2e
 "
 
 # ── main ──────────────────────────────────────────────────────────────

@@ -14,6 +14,7 @@ impl From<WorkerRoleArg> for WorkerRole {
         match value {
             WorkerRoleArg::Relay => WorkerRole::Relay,
             WorkerRoleArg::Consumer => WorkerRole::Consumer,
+            WorkerRoleArg::Maintenance => WorkerRole::Maintenance,
             WorkerRoleArg::Dlq => WorkerRole::Dlq,
             WorkerRoleArg::All => WorkerRole::All,
         }

@@ -20,6 +20,7 @@ mod m20260518_000017_seed_market_categories;
 mod m20260518_000018_phase6_order_mock_payment;
 mod m20260519_000019_add_orders_correlation_id;
 mod m20260519_000020_phase7_license_access_grant;
+mod m20260519_000021_phase75_delivery_access_foundation;
 
 pub struct Migrator;
 
@@ -47,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260518_000018_phase6_order_mock_payment::Migration),
             Box::new(m20260519_000019_add_orders_correlation_id::Migration),
             Box::new(m20260519_000020_phase7_license_access_grant::Migration),
+            Box::new(m20260519_000021_phase75_delivery_access_foundation::Migration),
         ]
     }
 }

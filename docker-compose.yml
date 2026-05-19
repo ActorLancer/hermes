@@ -336,6 +336,52 @@ services:
         networks:
             - dtp-net
 
+    etcd:
+        image: bitnami/etcd:3.5
+        container_name: dtp-etcd
+        restart: unless-stopped
+        profiles: ["gateway"]
+        environment:
+            ALLOW_NONE_AUTHENTICATION: "yes"
+            ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
+        ports:
+            - "${ETCD_HOST_PORT:-12379}:2379"
+        healthcheck:
+            test: ["CMD-SHELL", "etcdctl endpoint health --endpoints=http://127.0.0.1:2379 || exit 1"]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        networks:
+            - dtp-net
+
+    apisix:
+        image: apache/apisix:3.10.0-debian
+        container_name: dtp-apisix
+        restart: unless-stopped
+        profiles: ["gateway"]
+        depends_on:
+            etcd:
+                condition: service_healthy
+        environment:
+            APISIX_STAND_ALONE: "false"
+        ports:
+            - "${APISIX_HTTP_HOST_PORT:-19080}:9080"
+            - "${APISIX_HTTPS_HOST_PORT:-19443}:9443"
+            - "${APISIX_ADMIN_HOST_PORT:-19180}:9180"
+        volumes:
+            - ./infra/docker/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "wget -qO- --header='X-API-KEY: hermes-apisix-admin-key' http://127.0.0.1:9180/apisix/admin/routes > /dev/null || exit 1",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+        networks:
+            - dtp-net
+
 networks:
     dtp-net:
         name: dtp-net

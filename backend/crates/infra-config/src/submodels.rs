@@ -86,6 +86,22 @@ pub struct WorkerConfig {
     pub health_enabled: bool,
     pub health_addr: String,
     pub auto_start_in_serve: bool,
+    pub maintenance: WorkerMaintenanceConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct WorkerMaintenanceTaskConfig {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub batch_size: u64,
+    pub iteration_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct WorkerMaintenanceConfig {
+    pub enabled: bool,
+    pub order_timeout: WorkerMaintenanceTaskConfig,
+    pub payment_reconcile: WorkerMaintenanceTaskConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

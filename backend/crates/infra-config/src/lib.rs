@@ -400,6 +400,30 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("worker.auto_start_in_serve", false)
             .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.order_timeout.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.order_timeout.interval_ms", 1000)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.order_timeout.batch_size", 100)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.order_timeout.iteration_timeout_ms",
+                5000,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.payment_reconcile.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.payment_reconcile.interval_ms", 1000)
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.payment_reconcile.batch_size", 100)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.payment_reconcile.iteration_timeout_ms",
+                10000,
+            )
+            .map_err(ConfigError::Build)?
             .set_default("dlq_watcher.enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("storage.minio_root_user", "minioadmin")
@@ -1010,6 +1034,51 @@ impl AppConfig {
             "WORKER_AUTO_START_IN_SERVE",
             "worker.auto_start_in_serve",
         )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_MAINTENANCE_ENABLED",
+            "worker.maintenance.enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_ORDER_TIMEOUT_ENABLED",
+            "worker.maintenance.order_timeout.enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_ORDER_TIMEOUT_INTERVAL_MS",
+            "worker.maintenance.order_timeout.interval_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_ORDER_TIMEOUT_BATCH_SIZE",
+            "worker.maintenance.order_timeout.batch_size",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_ORDER_TIMEOUT_ITERATION_TIMEOUT_MS",
+            "worker.maintenance.order_timeout.iteration_timeout_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_PAYMENT_RECONCILE_ENABLED",
+            "worker.maintenance.payment_reconcile.enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_PAYMENT_RECONCILE_INTERVAL_MS",
+            "worker.maintenance.payment_reconcile.interval_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_PAYMENT_RECONCILE_BATCH_SIZE",
+            "worker.maintenance.payment_reconcile.batch_size",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_PAYMENT_RECONCILE_ITERATION_TIMEOUT_MS",
+            "worker.maintenance.payment_reconcile.iteration_timeout_ms",
+        )?;
 
         builder = override_if_set(builder, "DLQ_WATCHER_ENABLED", "dlq_watcher.enabled")?;
 
@@ -1501,6 +1570,33 @@ impl AppConfig {
         require_positive_u64("worker.concurrency", self.worker.concurrency)?;
         require_positive_u64("worker.batch_size", self.worker.batch_size)?;
         require_non_empty("worker.health_addr", &self.worker.health_addr)?;
+        require_positive_u64(
+            "worker.maintenance.order_timeout.interval_ms",
+            self.worker.maintenance.order_timeout.interval_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.order_timeout.batch_size",
+            self.worker.maintenance.order_timeout.batch_size,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.order_timeout.iteration_timeout_ms",
+            self.worker.maintenance.order_timeout.iteration_timeout_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.payment_reconcile.interval_ms",
+            self.worker.maintenance.payment_reconcile.interval_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.payment_reconcile.batch_size",
+            self.worker.maintenance.payment_reconcile.batch_size,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.payment_reconcile.iteration_timeout_ms",
+            self.worker
+                .maintenance
+                .payment_reconcile
+                .iteration_timeout_ms,
+        )?;
 
         require_non_empty("storage.minio_root_user", &self.storage.minio_root_user)?;
         require_non_empty(

@@ -233,6 +233,7 @@ pub struct WorkerArgs {
 pub enum WorkerRoleArg {
     Relay,
     Consumer,
+    Maintenance,
     Dlq,
     All,
 }

@@ -1,0 +1,4 @@
+[access]
+enabled = true
+cache_ttl_seconds = 120
+quota_redis_fallback_to_postgres = true

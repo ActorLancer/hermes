@@ -6,6 +6,7 @@ use worker_main::{WorkerRole, run};
 enum RoleArg {
     Relay,
     Consumer,
+    Maintenance,
     Dlq,
     All,
 }
@@ -15,6 +16,7 @@ impl From<RoleArg> for WorkerRole {
         match value {
             RoleArg::Relay => WorkerRole::Relay,
             RoleArg::Consumer => WorkerRole::Consumer,
+            RoleArg::Maintenance => WorkerRole::Maintenance,
             RoleArg::Dlq => WorkerRole::Dlq,
             RoleArg::All => WorkerRole::All,
         }

@@ -98,6 +98,13 @@ impl RedisState {
         conn.incr(k, 1).await.map_err(InfraRedisError::from)
     }
 
+    // 简单递减键的整数值，返回递减后的值
+    pub async fn decr(&self, key: &str) -> Result<i64, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        conn.decr(k, 1).await.map_err(InfraRedisError::from)
+    }
+
     // 带 TTL 的递增（使用 Lua 脚本）
     //
     // 这个方法使用 Lua 脚本实现原子递增并设置过期时间的功能。它首先执行 INCR 命令，如果返回值为 1（表示键之前不存在），则设置过期时间。

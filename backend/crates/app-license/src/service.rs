@@ -1,5 +1,13 @@
-use std::time::Duration;
+use std::{net::IpAddr, str::FromStr, time::Duration};
 
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
+use aws_sdk_s3::{
+    Client as S3Client,
+    config::{Builder as S3ConfigBuilder, Credentials, Region},
+};
+use aws_smithy_http_client::{
+    Builder as SmithyHttpClientBuilder, Connector as SmithyConnector, proxy::ProxyConfig, tls,
+};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use domain_license::{
     AccessGrantStatus, AccessGrantType, DeliveryMode, LicenseStatus, LicenseTokenType,
@@ -7,17 +15,23 @@ use domain_license::{
     ensure_non_negative_limits,
 };
 use hmac::{Hmac, Mac};
-use infra_config::LicenseConfig;
+use infra_config::{AppConfig, LicenseConfig, S3ProxyMode};
 use infra_redis::RedisState;
+use ipnet::IpNet;
+use jsonschema::JSONSchema;
 use rand_core::{OsRng, RngCore};
+use reqwest::{
+    Method, Url,
+    header::{HeaderMap, HeaderName, HeaderValue},
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use tracing::warn;
+use tracing::{error, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -149,6 +163,123 @@ pub struct TokenIntrospectionResult {
     pub license_id: Option<Uuid>,
     pub access_grant_id: Option<Uuid>,
     pub exp: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DownloadEntitlementSummary {
+    pub id: Uuid,
+    pub grant_id: Uuid,
+    pub status: String,
+    pub max_downloads: Option<i64>,
+    pub used_downloads: i64,
+    pub presign_ttl_seconds: i32,
+    pub token_ttl_seconds: i32,
+    pub allow_range: bool,
+    pub force_broker_streaming: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DownloadTokenIssueResponse {
+    pub download_token: String,
+    pub expires_at: OffsetDateTime,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApiAccessKeySummary {
+    pub id: Uuid,
+    pub grant_id: Uuid,
+    pub buyer_id: Uuid,
+    pub key_prefix: String,
+    pub name: String,
+    pub status: String,
+    pub expires_at: Option<OffsetDateTime>,
+    pub last_used_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateApiAccessKeyResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub key: String,
+    pub prefix: String,
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AccessCheckInput {
+    pub grant_id: Uuid,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Option<Uuid>,
+    pub endpoint_id: Option<Uuid>,
+    pub requested_units: Option<i64>,
+    pub request_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AccessCheckResult {
+    pub allowed: bool,
+    pub reason: String,
+    pub remaining: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DownloadDeliveryResult {
+    pub request_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GatewayCallResult {
+    pub request_id: String,
+    pub status_code: u16,
+    pub body: Value,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GatewayInvokeInput {
+    pub endpoint_key: String,
+    pub method: String,
+    pub query: Value,
+    pub body: Value,
+    pub request_ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GatewayEntry {
+    entitlement_id: Uuid,
+    endpoint_id: Uuid,
+    endpoint_key: String,
+    provider_mode: String,
+    charge_policy: String,
+    seller_id: Uuid,
+    asset_id: Uuid,
+    public_path: String,
+    method: String,
+    request_schema: Value,
+    response_schema: Value,
+    hosted_query_template: Option<String>,
+    hosted_clickhouse_database: Option<String>,
+    base_url: Option<String>,
+    upstream_path: Option<String>,
+    auth_type: String,
+    encrypted_credentials: Option<Value>,
+    timeout_ms: i32,
+    max_calls: Option<i64>,
+    used_calls: i64,
+    rate_limit_per_minute: Option<i32>,
+    rate_limit_per_hour: Option<i32>,
+    max_rows_per_call: Option<i32>,
+    max_response_bytes: Option<i64>,
+    allowed_ip_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -377,6 +508,36 @@ impl LicenseService {
                 .unwrap_or("download")
                 .to_string();
             let delivery_mode = parse_delivery_mode(&delivery_mode_raw)?;
+            let api_provider_mode = delivery_terms_snapshot
+                .get("api_provider_mode")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    delivery_terms_snapshot
+                        .get("provider_mode")
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| {
+                    sales_plan_snapshot
+                        .get("terms")
+                        .and_then(|v| v.get("api_provider_mode"))
+                        .and_then(|v| v.as_str())
+                })
+                .or_else(|| {
+                    sales_plan_snapshot
+                        .get("terms")
+                        .and_then(|v| v.get("provider_mode"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(
+                delivery_mode,
+                DeliveryMode::Api | DeliveryMode::DownloadAndApi
+            ) && api_provider_mode.is_none()
+            {
+                return Err(AppLicenseError::Unprocessable(
+                    "api delivery requires api_provider_mode(hosted/proxy)".to_string(),
+                ));
+            }
 
             let license_id = Uuid::now_v7();
             let license_no = generate_license_no();
@@ -396,6 +557,7 @@ impl LicenseService {
                     status, license_scope, delivery_mode, valid_from, valid_until,
                     max_downloads, max_api_calls, api_rate_limit_per_minute,
                     terms, price_snapshot, license_terms_snapshot, delivery_terms_snapshot, order_snapshot,
+                    sales_plan_snapshot, asset_snapshot,
                     source_event_id, idempotency_key, issued_at, created_at, updated_at
                 ) VALUES (
                     $1,$2,$3,$4,$5,$6,
@@ -403,7 +565,8 @@ impl LicenseService {
                     'active',$12,$13,$14,$15,
                     $16,$17,$18,
                     $19,$20,$21,$22,$23,
-                    $24,$25,NOW(),NOW(),NOW()
+                    $24,$25,
+                    $26,$27,NOW(),NOW(),NOW()
                 )"#,
             )
             .bind(license_id)
@@ -429,6 +592,8 @@ impl LicenseService {
             .bind(license_terms_snapshot.clone())
             .bind(delivery_terms_snapshot.clone())
             .bind(order_snapshot.clone())
+            .bind(sales_plan_snapshot.clone())
+            .bind(listing_snapshot.clone())
             .bind(evt.source_event_id)
             .bind(&idempotency_key)
             .execute(&mut *tx)
@@ -529,13 +694,17 @@ impl LicenseService {
                         asset_id, asset_version_id, grant_type, status,
                         valid_from, valid_until, max_downloads, used_downloads,
                         max_api_calls, used_api_calls, api_rate_limit_per_minute,
-                        policy, issued_at, created_at, updated_at
+                        policy, issued_at, created_at, updated_at,
+                        listing_id, sales_plan_id, delivery_mode,
+                        policy_snapshot, scope_snapshot, quota_snapshot, created_from_event_id, idempotency_key
                     ) VALUES (
                         $1,$2,$3,$4,$5,$6,$7,
                         $8,$9,$10::access_grant_type,'active',
                         $11,$12,$13,0,
                         $14,0,$15,
-                        $16,NOW(),NOW(),NOW()
+                        $16,NOW(),NOW(),NOW(),
+                        $17,$18,$19,
+                        $20,$21,$22,$23,$24
                     )"#,
                 )
                 .bind(grant_id)
@@ -554,9 +723,50 @@ impl LicenseService {
                 .bind(grant_max_api_calls)
                 .bind(api_rate_limit_per_minute)
                 .bind(delivery_terms_snapshot.clone())
+                .bind(listing_id)
+                .bind(sales_plan_id)
+                .bind(match grant_type {
+                    AccessGrantType::Download => "file_download",
+                    AccessGrantType::Api => {
+                        if api_provider_mode.as_deref() == Some("proxy") {
+                            "api_proxy"
+                        } else {
+                            "api_hosted"
+                        }
+                    }
+                })
+                .bind(delivery_terms_snapshot.clone())
+                .bind(json!({
+                    "license_scope": license_scope,
+                    "asset_id": asset_id,
+                    "asset_version_id": asset_version_id
+                }))
+                .bind(json!({
+                    "max_downloads": grant_max_downloads,
+                    "max_api_calls": grant_max_api_calls,
+                    "api_rate_limit_per_minute": api_rate_limit_per_minute
+                }))
+                .bind(evt.source_event_id)
+                .bind(format!("grant:{}:{}", license_id, grant_type.as_str()))
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?;
+
+                self.create_entitlements_for_grant_in_tx(
+                    &mut tx,
+                    grant_id,
+                    buyer_id,
+                    seller_id,
+                    asset_id,
+                    asset_version_id,
+                    grant_type,
+                    grant_max_downloads.map(i64::from),
+                    grant_max_api_calls,
+                    api_rate_limit_per_minute,
+                    valid_until,
+                    api_provider_mode.as_deref(),
+                )
+                .await?;
 
                 self.insert_license_event_in_tx(
                     &mut tx,
@@ -793,6 +1003,84 @@ impl LicenseService {
             result.push(row_to_grant_summary(&row)?);
         }
         Ok(result)
+    }
+
+    pub async fn list_access_grants_for_buyer_all(
+        &self,
+        buyer_id: Uuid,
+        status: Option<String>,
+        page: i64,
+        page_size: i64,
+    ) -> AppLicenseResult<Vec<AccessGrantSummary>> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1) * page_size;
+        let rows = if let Some(status) = status {
+            sqlx::query(
+                r#"SELECT id, grant_no, license_id, order_id, order_item_id, buyer_id, seller_id, asset_id,
+                      asset_version_id, grant_type::text AS grant_type, status::text AS status,
+                      valid_from, valid_until, max_downloads, used_downloads,
+                      max_api_calls, used_api_calls, api_rate_limit_per_minute,
+                      created_at, updated_at
+               FROM access_grants
+               WHERE buyer_id=$1 AND status=$2::access_grant_status
+               ORDER BY created_at DESC LIMIT $3 OFFSET $4"#,
+            )
+            .bind(buyer_id)
+            .bind(status)
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+        } else {
+            sqlx::query(
+                r#"SELECT id, grant_no, license_id, order_id, order_item_id, buyer_id, seller_id, asset_id,
+                      asset_version_id, grant_type::text AS grant_type, status::text AS status,
+                      valid_from, valid_until, max_downloads, used_downloads,
+                      max_api_calls, used_api_calls, api_rate_limit_per_minute,
+                      created_at, updated_at
+               FROM access_grants
+               WHERE buyer_id=$1
+               ORDER BY created_at DESC LIMIT $2 OFFSET $3"#,
+            )
+            .bind(buyer_id)
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+        };
+
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            result.push(row_to_grant_summary(&row)?);
+        }
+        Ok(result)
+    }
+
+    pub async fn get_access_grant_for_buyer(
+        &self,
+        buyer_id: Uuid,
+        grant_id: Uuid,
+    ) -> AppLicenseResult<AccessGrantSummary> {
+        let row = sqlx::query(
+            r#"SELECT id, grant_no, license_id, order_id, order_item_id, buyer_id, seller_id, asset_id,
+                      asset_version_id, grant_type::text AS grant_type, status::text AS status,
+                      valid_from, valid_until, max_downloads, used_downloads,
+                      max_api_calls, used_api_calls, api_rate_limit_per_minute,
+                      created_at, updated_at
+               FROM access_grants
+               WHERE id=$1 AND buyer_id=$2
+               LIMIT 1"#,
+        )
+        .bind(grant_id)
+        .bind(buyer_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+        row_to_grant_summary(&row)
     }
 
     pub async fn list_licenses_for_seller(
@@ -2521,10 +2809,11 @@ impl LicenseService {
     fn hash_token(&self, raw_token: &str) -> AppLicenseResult<String> {
         let pepper = self.config.token.pepper.expose_secret();
         if pepper.trim().is_empty() {
+            error!("license token pepper is empty");
             return Err(AppLicenseError::Internal);
         }
-        let mut mac =
-            HmacSha256::new_from_slice(pepper.as_bytes()).map_err(|_| AppLicenseError::Internal)?;
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(pepper.as_bytes())
+            .map_err(|_| AppLicenseError::Internal)?;
         mac.update(raw_token.as_bytes());
         let bytes = mac.finalize().into_bytes();
         Ok(hex::encode(bytes))
@@ -2573,7 +2862,10 @@ impl LicenseService {
         .bind(payload)
         .execute(&mut **tx)
         .await
-        .map_err(|_| AppLicenseError::Internal)?;
+        .map_err(|e| {
+            error!(error = ?e, event_type = %event_type, aggregate_type = %aggregate_type, "insert outbox event failed");
+            AppLicenseError::Internal
+        })?;
 
         Ok(())
     }
@@ -2614,7 +2906,10 @@ impl LicenseService {
         .bind(event_hash)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| AppLicenseError::Internal)?;
+        .map_err(|e| {
+            error!(error = ?e, action = %action, resource_type = %resource_type, "insert audit log failed");
+            AppLicenseError::Internal
+        })?;
         Ok(())
     }
 
@@ -2690,6 +2985,1766 @@ impl LicenseService {
 
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_entitlements_for_grant_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        grant_id: Uuid,
+        buyer_id: Uuid,
+        seller_id: Uuid,
+        asset_id: Uuid,
+        asset_version_id: Uuid,
+        grant_type: AccessGrantType,
+        max_downloads: Option<i64>,
+        max_api_calls: Option<i64>,
+        api_rate_limit_per_minute: Option<i32>,
+        valid_until: Option<OffsetDateTime>,
+        api_provider_mode: Option<&str>,
+    ) -> AppLicenseResult<()> {
+        sqlx::query(
+            r#"INSERT INTO access_grant_scopes (
+                 id, grant_id, scope_type, resource_id, resource_ref, allowed_actions, constraints, created_at
+               ) VALUES (
+                 $1,$2,'asset_version',$3,NULL,$4::text[],$5,NOW()
+               )"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(grant_id)
+        .bind(asset_version_id)
+        .bind(match grant_type {
+            AccessGrantType::Download => vec!["download".to_string()],
+            AccessGrantType::Api => vec!["api.call".to_string()],
+        })
+        .bind(json!({
+            "asset_id": asset_id
+        }))
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        match grant_type {
+            AccessGrantType::Download => {
+                let file = sqlx::query(
+                    r#"SELECT id, minio_bucket, minio_object_key, sha256, size_bytes
+                       FROM data_asset_files
+                       WHERE version_id=$1 AND upload_status='completed'
+                       ORDER BY created_at ASC
+                       LIMIT 1"#,
+                )
+                .bind(asset_version_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?
+                .ok_or_else(|| {
+                    AppLicenseError::Unprocessable(
+                        "download entitlement requires completed uploaded file".to_string(),
+                    )
+                })?;
+
+                let file_id: Uuid = file.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+                let bucket: String = file
+                    .try_get("minio_bucket")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                let key: String = file
+                    .try_get("minio_object_key")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                let sha256: Option<String> = file
+                    .try_get("sha256")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                let size_bytes: Option<i64> = file
+                    .try_get("size_bytes")
+                    .map_err(|_| AppLicenseError::Internal)?;
+
+                sqlx::query(
+                    r#"INSERT INTO access_grant_quotas (
+                         id, grant_id, quota_key, quota_unit, limit_value, used_value, reserved_value,
+                         reset_policy, created_at, updated_at
+                       ) VALUES (
+                         $1,$2,'download_count','download_count',$3,0,0,'none',NOW(),NOW()
+                       )
+                       ON CONFLICT (grant_id, quota_key) DO NOTHING"#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(grant_id)
+                .bind(max_downloads)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+
+                let entitlement_id = Uuid::now_v7();
+                sqlx::query(
+                    r#"INSERT INTO download_entitlements (
+                         id, grant_id, asset_file_id, storage_bucket, storage_object_key, object_hash, object_size_bytes,
+                         max_downloads, used_downloads, presign_ttl_seconds, token_ttl_seconds, allow_range,
+                         force_broker_streaming, allowed_ip_cidrs, status, created_at, updated_at
+                       ) VALUES (
+                         $1,$2,$3,$4,$5,$6,$7,
+                         $8,0,300,600,true,
+                         true,NULL,'active',NOW(),NOW()
+                       )"#,
+                )
+                .bind(entitlement_id)
+                .bind(grant_id)
+                .bind(file_id)
+                .bind(&bucket)
+                .bind(&key)
+                .bind(sha256)
+                .bind(size_bytes)
+                .bind(max_downloads)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+
+                sqlx::query(
+                    r#"INSERT INTO access_grant_scopes (
+                         id, grant_id, scope_type, resource_id, resource_ref, allowed_actions, constraints, created_at
+                       ) VALUES (
+                         $1,$2,'file_object',$3,$4,$5::text[],$6,NOW()
+                       )"#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(grant_id)
+                .bind(file_id)
+                .bind(format!("s3://{bucket}/{key}"))
+                .bind(vec!["download".to_string()])
+                .bind(json!({
+                    "max_downloads": max_downloads
+                }))
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+
+                self.insert_outbox_in_tx(
+                    tx,
+                    "delivery_entitlement.create_requested.v1",
+                    "access_grant",
+                    Some(grant_id),
+                    Some(buyer_id),
+                    None,
+                    None,
+                    json!({
+                      "grant_id": grant_id,
+                      "entitlement_id": entitlement_id,
+                      "entitlement_type": "download"
+                    }),
+                )
+                .await?;
+            }
+            AccessGrantType::Api => {
+                sqlx::query(
+                    r#"INSERT INTO access_grant_quotas (
+                         id, grant_id, quota_key, quota_unit, limit_value, used_value, reserved_value,
+                         reset_policy, created_at, updated_at
+                       ) VALUES (
+                         $1,$2,'api_call','api_call',$3,0,0,'none',NOW(),NOW()
+                       )
+                       ON CONFLICT (grant_id, quota_key) DO NOTHING"#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(grant_id)
+                .bind(max_api_calls)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+
+                let provider_mode = if api_provider_mode == Some("proxy") {
+                    "proxy"
+                } else {
+                    "hosted"
+                };
+                let endpoint_rows = sqlx::query(
+                    r#"SELECT s.id
+                       FROM api_endpoint_specs s
+                       JOIN api_provider_connections c ON c.id = s.provider_connection_id
+                       WHERE s.asset_id=$1
+                         AND s.seller_id=$2
+                         AND s.status='active'
+                         AND c.status='active'
+                         AND c.provider_mode=$3
+                       ORDER BY s.created_at ASC"#,
+                )
+                .bind(asset_id)
+                .bind(seller_id)
+                .bind(provider_mode)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+                if endpoint_rows.is_empty() {
+                    return Err(AppLicenseError::Unprocessable(
+                        "api delivery requires active endpoint specs".to_string(),
+                    ));
+                }
+                for endpoint in endpoint_rows {
+                    let endpoint_id: Uuid = endpoint
+                        .try_get("id")
+                        .map_err(|_| AppLicenseError::Internal)?;
+                    let entitlement_id = Uuid::now_v7();
+                    sqlx::query(
+                        r#"INSERT INTO api_entitlements (
+                             id, grant_id, provider_mode, endpoint_id, max_calls, used_calls,
+                             rate_limit_per_minute, rate_limit_per_hour, max_rows_per_call, max_response_bytes,
+                             timeout_ms, charge_policy, allowed_ip_cidrs, status, created_at, updated_at
+                           ) VALUES (
+                             $1,$2,$3,$4,$5,0,
+                             $6,NULL,1000,10485760,
+                             10000,'on_success',NULL,'active',NOW(),NOW()
+                           )"#,
+                    )
+                    .bind(entitlement_id)
+                    .bind(grant_id)
+                    .bind(provider_mode)
+                    .bind(endpoint_id)
+                    .bind(max_api_calls)
+                    .bind(api_rate_limit_per_minute)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+
+                    sqlx::query(
+                        r#"INSERT INTO access_grant_scopes (
+                             id, grant_id, scope_type, resource_id, resource_ref, allowed_actions, constraints, created_at
+                           ) VALUES (
+                             $1,$2,'api_endpoint',$3,NULL,$4::text[],$5,NOW()
+                           )"#,
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(grant_id)
+                    .bind(endpoint_id)
+                    .bind(vec!["api.call".to_string()])
+                    .bind(json!({
+                      "provider_mode": provider_mode
+                    }))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+
+                    self.insert_outbox_in_tx(
+                        tx,
+                        "delivery_entitlement.create_requested.v1",
+                        "access_grant",
+                        Some(grant_id),
+                        Some(buyer_id),
+                        None,
+                        None,
+                        json!({
+                          "grant_id": grant_id,
+                          "entitlement_id": entitlement_id,
+                          "entitlement_type": "api",
+                          "endpoint_id": endpoint_id
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        if let Some(until) = valid_until {
+            self.insert_outbox_in_tx(
+                tx,
+                "gateway.route_sync_requested.v1",
+                "access_grant",
+                Some(grant_id),
+                Some(buyer_id),
+                None,
+                None,
+                json!({
+                  "grant_id": grant_id,
+                  "valid_until": until
+                }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_download_entitlements_for_grant(
+        &self,
+        buyer_id: Uuid,
+        grant_id: Uuid,
+    ) -> AppLicenseResult<Vec<DownloadEntitlementSummary>> {
+        let rows = sqlx::query(
+            r#"SELECT e.id, e.grant_id, e.status, e.max_downloads, e.used_downloads,
+                      e.presign_ttl_seconds, e.token_ttl_seconds, e.allow_range, e.force_broker_streaming
+               FROM download_entitlements e
+               JOIN access_grants g ON g.id = e.grant_id
+               WHERE e.grant_id = $1 AND g.buyer_id = $2
+               ORDER BY e.created_at ASC"#,
+        )
+        .bind(grant_id)
+        .bind(buyer_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(DownloadEntitlementSummary {
+                id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
+                grant_id: row
+                    .try_get("grant_id")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                status: row
+                    .try_get("status")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                max_downloads: row
+                    .try_get("max_downloads")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                used_downloads: row
+                    .try_get("used_downloads")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                presign_ttl_seconds: row
+                    .try_get("presign_ttl_seconds")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                token_ttl_seconds: row
+                    .try_get("token_ttl_seconds")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                allow_range: row
+                    .try_get("allow_range")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                force_broker_streaming: row
+                    .try_get("force_broker_streaming")
+                    .map_err(|_| AppLicenseError::Internal)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn issue_download_token(
+        &self,
+        buyer_id: Uuid,
+        grant_id: Uuid,
+        entitlement_id: Uuid,
+        request_ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> AppLicenseResult<DownloadTokenIssueResponse> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        let row = sqlx::query(
+            r#"SELECT
+                  g.id AS grant_id,
+                  g.buyer_id,
+                  g.status::text AS grant_status,
+                  g.valid_from AS grant_valid_from,
+                  g.valid_until AS grant_valid_until,
+                  l.id AS license_id,
+                  l.status::text AS license_status,
+                  l.valid_from AS license_valid_from,
+                  l.valid_until AS license_valid_until,
+                  e.id AS entitlement_id,
+                  e.status AS entitlement_status,
+                  e.token_ttl_seconds,
+                  e.allowed_ip_cidrs
+               FROM access_grants g
+               JOIN licenses l ON l.id = g.license_id
+               JOIN download_entitlements e ON e.grant_id = g.id
+               WHERE g.id = $1 AND e.id = $2
+               FOR UPDATE"#,
+        )
+        .bind(grant_id)
+        .bind(entitlement_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+
+        let grant_owner: Uuid = row
+            .try_get("buyer_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if grant_owner != buyer_id {
+            return Err(AppLicenseError::Forbidden);
+        }
+        let grant_status: String = row
+            .try_get("grant_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_status: String = row
+            .try_get("license_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let entitlement_status: String = row
+            .try_get("entitlement_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if grant_status != "active" || license_status != "active" || entitlement_status != "active"
+        {
+            return Err(AppLicenseError::Unprocessable(
+                "grant/license/entitlement not active".to_string(),
+            ));
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let grant_valid_from: OffsetDateTime = row
+            .try_get("grant_valid_from")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let grant_valid_until: Option<OffsetDateTime> = row
+            .try_get("grant_valid_until")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_valid_from: OffsetDateTime = row
+            .try_get("license_valid_from")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_valid_until: Option<OffsetDateTime> = row
+            .try_get("license_valid_until")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if now < grant_valid_from || now < license_valid_from {
+            return Err(AppLicenseError::Unprocessable(
+                "grant not started".to_string(),
+            ));
+        }
+        if grant_valid_until.is_some_and(|v| now >= v)
+            || license_valid_until.is_some_and(|v| now >= v)
+        {
+            return Err(AppLicenseError::Unprocessable("grant expired".to_string()));
+        }
+
+        let allowed_ip_cidrs: Option<Vec<String>> = row
+            .try_get("allowed_ip_cidrs")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if let Some(c) = &allowed_ip_cidrs
+            && !c.is_empty()
+            && !ip_allowed(request_ip.as_deref(), c)
+        {
+            return Err(AppLicenseError::Forbidden);
+        }
+
+        let token_ttl_seconds: i32 = row
+            .try_get("token_ttl_seconds")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let raw = self.generate_download_token();
+        let token_hash = self.hash_token(&raw).map_err(|e| {
+            error!(error = ?e, "hash download token failed");
+            e
+        })?;
+        let expires_at = now + time::Duration::seconds(i64::from(token_ttl_seconds.max(60)));
+        let token_id = Uuid::now_v7();
+
+        sqlx::query(
+            r#"INSERT INTO download_tokens (
+                  id, entitlement_id, grant_id, token_hash, buyer_id, request_ip, user_agent,
+                  expires_at, status, created_at
+               ) VALUES ($1,$2,$3,$4,$5,$6::inet,$7,$8,'issued',NOW())"#,
+        )
+        .bind(token_id)
+        .bind(entitlement_id)
+        .bind(grant_id)
+        .bind(&token_hash)
+        .bind(buyer_id)
+        .bind(request_ip.as_deref())
+        .bind(user_agent.as_deref())
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            error!(error = ?e, "insert download token failed");
+            map_sqlx_error(e)
+        })?;
+
+        self.insert_audit_log_in_tx(
+            &mut tx,
+            Some(buyer_id),
+            Some("buyer"),
+            "download.token.issued",
+            "download_token",
+            Some(token_id),
+            None,
+            None,
+            json!({
+                "grant_id": grant_id,
+                "entitlement_id": entitlement_id
+            }),
+            hash_event("download.token.issued", &[token_id.to_string()]),
+        )
+        .await?;
+        self.insert_outbox_in_tx(
+            &mut tx,
+            "download.token.issued.v1",
+            "download_token",
+            Some(token_id),
+            Some(buyer_id),
+            None,
+            None,
+            json!({
+                "download_token_id": token_id,
+                "grant_id": grant_id,
+                "entitlement_id": entitlement_id,
+                "buyer_id": buyer_id,
+                "expires_at": expires_at
+            }),
+        )
+        .await?;
+        tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+
+        Ok(DownloadTokenIssueResponse {
+            download_token: raw.clone(),
+            expires_at,
+            download_url: format!("/api/v1/delivery/downloads/{raw}"),
+        })
+    }
+
+    pub async fn consume_download_token(
+        &self,
+        raw_token: &str,
+        request_id: String,
+        request_ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> AppLicenseResult<DownloadDeliveryResult> {
+        let token_hash = self.hash_token(raw_token)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        let row = sqlx::query(
+            r#"SELECT
+                  t.id AS token_id,
+                  t.entitlement_id,
+                  t.grant_id,
+                  t.buyer_id,
+                  t.status AS token_status,
+                  t.expires_at,
+                  e.storage_bucket,
+                  e.storage_object_key,
+                  e.max_downloads,
+                  e.used_downloads,
+                  e.allowed_ip_cidrs,
+                  e.status AS entitlement_status,
+                  g.asset_id,
+                  g.asset_version_id,
+                  g.seller_id,
+                  g.status::text AS grant_status,
+                  l.id AS license_id,
+                  l.status::text AS license_status
+               FROM download_tokens t
+               JOIN download_entitlements e ON e.id = t.entitlement_id
+               JOIN access_grants g ON g.id = t.grant_id
+               JOIN licenses l ON l.id = g.license_id
+               WHERE t.token_hash = $1
+               LIMIT 1
+               FOR UPDATE"#,
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::Unauthorized)?;
+
+        let token_id: Uuid = row
+            .try_get("token_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let grant_id: Uuid = row
+            .try_get("grant_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let entitlement_id: Uuid = row
+            .try_get("entitlement_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let buyer_id: Uuid = row
+            .try_get("buyer_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let expires_at: OffsetDateTime = row
+            .try_get("expires_at")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let token_status: String = row
+            .try_get("token_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let entitlement_status: String = row
+            .try_get("entitlement_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let grant_status: String = row
+            .try_get("grant_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_status: String = row
+            .try_get("license_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if token_status != "issued"
+            || entitlement_status != "active"
+            || grant_status != "active"
+            || license_status != "active"
+        {
+            return Err(AppLicenseError::Unauthorized);
+        }
+        if OffsetDateTime::now_utc() >= expires_at {
+            return Err(AppLicenseError::Unauthorized);
+        }
+        let allowed_ip_cidrs: Option<Vec<String>> = row
+            .try_get("allowed_ip_cidrs")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if let Some(c) = &allowed_ip_cidrs
+            && !c.is_empty()
+            && !ip_allowed(request_ip.as_deref(), c)
+        {
+            return Err(AppLicenseError::Forbidden);
+        }
+
+        let max_downloads: Option<i64> = row
+            .try_get("max_downloads")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let used_downloads: i64 = row
+            .try_get("used_downloads")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let quota_ok = self
+            .consume_download_quota_atomic(grant_id, entitlement_id, max_downloads, used_downloads)
+            .await?;
+        if !quota_ok {
+            return Err(AppLicenseError::Unprocessable(
+                "download quota exhausted".to_string(),
+            ));
+        }
+
+        let updated = sqlx::query(
+            "UPDATE download_tokens SET status='consumed', consumed_at=NOW() WHERE id=$1 AND status='issued' AND consumed_at IS NULL RETURNING id",
+        )
+        .bind(token_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        if updated.is_none() {
+            return Err(AppLicenseError::Unauthorized);
+        }
+
+        let bucket: String = row
+            .try_get("storage_bucket")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let key: String = row
+            .try_get("storage_object_key")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let (content_type, bytes) = fetch_object_bytes(&bucket, &key).await?;
+        let bytes_len = i64::try_from(bytes.len()).map_err(|_| AppLicenseError::Internal)?;
+
+        sqlx::query(
+            "UPDATE download_entitlements SET used_downloads = used_downloads + 1, updated_at=NOW() WHERE id=$1",
+        )
+        .bind(entitlement_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+
+        let asset_id: Uuid = row
+            .try_get("asset_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let asset_version_id: Uuid = row
+            .try_get("asset_version_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        sqlx::query(
+            r#"INSERT INTO download_access_logs (
+                 id, grant_id, entitlement_id, token_id, buyer_id, asset_id, asset_version_id, request_id,
+                 request_ip, user_agent, status, bytes_sent, started_at, completed_at, created_at
+               ) VALUES (
+                 $1,$2,$3,$4,$5,$6,$7,$8,$9::inet,$10,'completed',$11,NOW(),NOW(),NOW()
+               )"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(grant_id)
+        .bind(entitlement_id)
+        .bind(token_id)
+        .bind(buyer_id)
+        .bind(asset_id)
+        .bind(asset_version_id)
+        .bind(&request_id)
+        .bind(request_ip.as_deref())
+        .bind(user_agent.as_deref())
+        .bind(bytes_len)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+
+        self.insert_usage_event_in_tx(
+            &mut tx,
+            "usage.download.completed",
+            "download_entitlement",
+            entitlement_id,
+            Some(buyer_id),
+            Some(
+                row.try_get("seller_id")
+                    .map_err(|_| AppLicenseError::Internal)?,
+            ),
+            Some(asset_id),
+            Some(grant_id),
+            "download_count",
+            1,
+            "delivery.download",
+            Some(request_id.clone()),
+            json!({
+              "bytes_sent": bytes_len
+            }),
+        )
+        .await?;
+
+        self.insert_outbox_in_tx(
+            &mut tx,
+            "download.completed.v1",
+            "download_token",
+            Some(token_id),
+            Some(buyer_id),
+            None,
+            None,
+            json!({
+                "download_token_id": token_id,
+                "grant_id": grant_id,
+                "entitlement_id": entitlement_id,
+                "bytes_sent": bytes_len,
+                "request_id": request_id
+            }),
+        )
+        .await?;
+
+        tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+        Ok(DownloadDeliveryResult {
+            request_id,
+            filename: object_key_filename(&key),
+            content_type,
+            bytes,
+        })
+    }
+
+    pub async fn list_api_access_keys_for_grant(
+        &self,
+        buyer_id: Uuid,
+        grant_id: Uuid,
+    ) -> AppLicenseResult<Vec<ApiAccessKeySummary>> {
+        let rows = sqlx::query(
+            r#"SELECT id, grant_id, buyer_id, key_prefix, name, status, expires_at, last_used_at, created_at, revoked_at
+               FROM api_access_keys
+               WHERE grant_id=$1 AND buyer_id=$2
+               ORDER BY created_at DESC"#,
+        )
+        .bind(grant_id)
+        .bind(buyer_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ApiAccessKeySummary {
+                id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
+                grant_id: row
+                    .try_get("grant_id")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                buyer_id: row
+                    .try_get("buyer_id")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                key_prefix: row
+                    .try_get("key_prefix")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                name: row.try_get("name").map_err(|_| AppLicenseError::Internal)?,
+                status: row
+                    .try_get("status")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                expires_at: row
+                    .try_get("expires_at")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                last_used_at: row
+                    .try_get("last_used_at")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                created_at: row
+                    .try_get("created_at")
+                    .map_err(|_| AppLicenseError::Internal)?,
+                revoked_at: row
+                    .try_get("revoked_at")
+                    .map_err(|_| AppLicenseError::Internal)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_api_access_key(
+        &self,
+        buyer_id: Uuid,
+        grant_id: Uuid,
+        name: String,
+        expires_at: Option<OffsetDateTime>,
+    ) -> AppLicenseResult<CreateApiAccessKeyResponse> {
+        let row = sqlx::query(
+            r#"SELECT g.id, g.buyer_id, g.status::text AS grant_status, l.status::text AS license_status
+               FROM access_grants g
+               JOIN licenses l ON l.id = g.license_id
+               WHERE g.id=$1
+               LIMIT 1"#,
+        )
+        .bind(grant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+        let owner: Uuid = row
+            .try_get("buyer_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if owner != buyer_id {
+            return Err(AppLicenseError::Forbidden);
+        }
+        let grant_status: String = row
+            .try_get("grant_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_status: String = row
+            .try_get("license_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if grant_status != "active" || license_status != "active" {
+            return Err(AppLicenseError::Unprocessable(
+                "grant/license not active".to_string(),
+            ));
+        }
+
+        let raw = self.generate_api_key();
+        let key_hash = self.hash_token(&raw)?;
+        let prefix = raw.split('.').next().unwrap_or_default().to_string();
+        let key_id = Uuid::now_v7();
+        sqlx::query(
+            r#"INSERT INTO api_access_keys (
+                 id, grant_id, buyer_id, key_prefix, key_hash, name, status, expires_at, created_at
+               ) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,NOW())"#,
+        )
+        .bind(key_id)
+        .bind(grant_id)
+        .bind(buyer_id)
+        .bind(&prefix)
+        .bind(&key_hash)
+        .bind(&name)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        Ok(CreateApiAccessKeyResponse {
+            id: key_id,
+            name,
+            key: raw,
+            prefix,
+            expires_at,
+        })
+    }
+
+    pub async fn revoke_api_access_key(
+        &self,
+        buyer_id: Uuid,
+        grant_id: Uuid,
+        key_id: Uuid,
+    ) -> AppLicenseResult<()> {
+        let updated = sqlx::query(
+            "UPDATE api_access_keys SET status='revoked', revoked_at=NOW() WHERE id=$1 AND grant_id=$2 AND buyer_id=$3 AND status='active'",
+        )
+        .bind(key_id)
+        .bind(grant_id)
+        .bind(buyer_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        if updated.rows_affected() == 0 {
+            return Err(AppLicenseError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn check_access(
+        &self,
+        buyer_id: Uuid,
+        input: AccessCheckInput,
+    ) -> AppLicenseResult<AccessCheckResult> {
+        let decision = self
+            .get_access_grant_for_buyer(buyer_id, input.grant_id)
+            .await
+            .map(|g| g.status)
+            .unwrap_or_else(|_| "not_found".to_string());
+        if decision == "not_found" {
+            return Ok(AccessCheckResult {
+                allowed: false,
+                reason: "GRANT_NOT_FOUND".to_string(),
+                remaining: json!({}),
+            });
+        }
+        let row = sqlx::query(
+            r#"SELECT g.status::text AS grant_status, l.status::text AS license_status,
+                      g.valid_from AS grant_valid_from, g.valid_until AS grant_valid_until,
+                      l.valid_from AS license_valid_from, l.valid_until AS license_valid_until
+               FROM access_grants g
+               JOIN licenses l ON l.id = g.license_id
+               WHERE g.id=$1 AND g.buyer_id=$2
+               LIMIT 1"#,
+        )
+        .bind(input.grant_id)
+        .bind(buyer_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+
+        let grant_status: String = row
+            .try_get("grant_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_status: String = row
+            .try_get("license_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if license_status != "active" {
+            return Ok(AccessCheckResult {
+                allowed: false,
+                reason: "LICENSE_NOT_ACTIVE".to_string(),
+                remaining: json!({}),
+            });
+        }
+        if grant_status == "revoked" {
+            return Ok(AccessCheckResult {
+                allowed: false,
+                reason: "GRANT_REVOKED".to_string(),
+                remaining: json!({}),
+            });
+        }
+        if grant_status != "active" {
+            return Ok(AccessCheckResult {
+                allowed: false,
+                reason: "GRANT_NOT_ACTIVE".to_string(),
+                remaining: json!({}),
+            });
+        }
+        let now = OffsetDateTime::now_utc();
+        let grant_valid_from: OffsetDateTime = row
+            .try_get("grant_valid_from")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let grant_valid_until: Option<OffsetDateTime> = row
+            .try_get("grant_valid_until")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_valid_from: OffsetDateTime = row
+            .try_get("license_valid_from")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_valid_until: Option<OffsetDateTime> = row
+            .try_get("license_valid_until")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if now < grant_valid_from || now < license_valid_from {
+            return Ok(AccessCheckResult {
+                allowed: false,
+                reason: "GRANT_NOT_STARTED".to_string(),
+                remaining: json!({}),
+            });
+        }
+        if grant_valid_until.is_some_and(|v| now >= v)
+            || license_valid_until.is_some_and(|v| now >= v)
+        {
+            return Ok(AccessCheckResult {
+                allowed: false,
+                reason: "GRANT_EXPIRED".to_string(),
+                remaining: json!({}),
+            });
+        }
+        Ok(AccessCheckResult {
+            allowed: true,
+            reason: "OK".to_string(),
+            remaining: json!({}),
+        })
+    }
+
+    pub async fn invoke_gateway(
+        &self,
+        raw_api_key: &str,
+        input: GatewayInvokeInput,
+    ) -> AppLicenseResult<GatewayCallResult> {
+        let request_id = input
+            .request_id
+            .clone()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        let (key_id, buyer_id, grant_id) = self.lookup_api_key(raw_api_key).await?;
+        let entry = self
+            .load_gateway_entry(grant_id, &input.endpoint_key, &input.method)
+            .await?;
+        self.enforce_gateway_prechecks(&entry, input.request_ip.as_deref())
+            .await?;
+
+        let call_started_at = std::time::Instant::now();
+        let mut charged = false;
+        let mut failure_code: Option<String> = None;
+
+        let usage_units = 1i64;
+        let quota_reserved = self
+            .consume_api_quota_atomic(
+                grant_id,
+                entry.entitlement_id,
+                entry.max_calls,
+                entry.used_calls,
+            )
+            .await?;
+        if !quota_reserved {
+            return Err(AppLicenseError::Unprocessable(
+                "api quota exhausted".to_string(),
+            ));
+        }
+
+        let invoke_result = if entry.provider_mode == "hosted" {
+            self.invoke_hosted_query(&entry, &input).await
+        } else {
+            self.invoke_proxy_provider(&entry, &input).await
+        };
+
+        let (status_code, response_body, response_content_type) = match invoke_result {
+            Ok((code, body, content_type, provider_responded)) => {
+                charged = match entry.charge_policy.as_str() {
+                    "on_request_accepted" => true,
+                    "on_provider_response" => provider_responded,
+                    _ => (200..300).contains(&code),
+                };
+                if !charged {
+                    self.release_api_quota_atomic(grant_id, entry.entitlement_id)
+                        .await?;
+                }
+                (code, body, content_type)
+            }
+            Err(err) => {
+                failure_code = Some(err.to_string());
+                self.release_api_quota_atomic(grant_id, entry.entitlement_id)
+                    .await?;
+                (
+                    502,
+                    json!({"error": err.to_string()}),
+                    "application/json".to_string(),
+                )
+            }
+        };
+
+        let rows_returned = response_body
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|a| i64::try_from(a.len()).unwrap_or(0));
+        let bytes_returned =
+            i64::try_from(serde_json::to_vec(&response_body).unwrap_or_default().len())
+                .unwrap_or(0);
+
+        sqlx::query(
+            r#"INSERT INTO api_call_logs (
+                 id, request_id, grant_id, entitlement_id, endpoint_id, buyer_id, seller_id, asset_id,
+                 provider_mode, method, path, request_ip, user_agent, status, http_status,
+                 charged, charge_units, rows_returned, bytes_returned, latency_ms, failure_code,
+                 failure_message, created_at, completed_at
+               ) VALUES (
+                 $1,$2,$3,$4,$5,$6,$7,$8,
+                 $9,$10,$11,$12::inet,$13,$14,$15,
+                 $16,$17,$18,$19,$20,$21,$22,NOW(),NOW()
+               )"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(&request_id)
+        .bind(grant_id)
+        .bind(entry.entitlement_id)
+        .bind(entry.endpoint_id)
+        .bind(buyer_id)
+        .bind(entry.seller_id)
+        .bind(entry.asset_id)
+        .bind(&entry.provider_mode)
+        .bind(&input.method)
+        .bind(&entry.public_path)
+        .bind(input.request_ip.as_deref())
+        .bind(input.user_agent.as_deref())
+        .bind(if charged { "completed" } else { "failed" })
+        .bind(i32::from(status_code))
+        .bind(charged)
+        .bind(if charged { usage_units } else { 0 })
+        .bind(rows_returned)
+        .bind(Some(bytes_returned))
+        .bind(i64::try_from(call_started_at.elapsed().as_millis()).unwrap_or(0))
+        .bind(failure_code.as_deref())
+        .bind(failure_code.as_deref())
+        .execute(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+
+        if charged {
+            sqlx::query("UPDATE api_access_keys SET last_used_at=NOW() WHERE id=$1")
+                .bind(key_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_usage_event(
+                "usage.api.call",
+                "api_entitlement",
+                entry.entitlement_id,
+                Some(buyer_id),
+                Some(entry.seller_id),
+                Some(entry.asset_id),
+                Some(grant_id),
+                "api_call",
+                1,
+                "gateway.api",
+                Some(request_id.clone()),
+                json!({
+                  "endpoint_id": entry.endpoint_id,
+                  "endpoint_key": entry.endpoint_key
+                }),
+            )
+            .await?;
+        }
+
+        Ok(GatewayCallResult {
+            request_id,
+            status_code,
+            body: response_body,
+            content_type: response_content_type,
+        })
+    }
+
+    async fn lookup_api_key(&self, raw_api_key: &str) -> AppLicenseResult<(Uuid, Uuid, Uuid)> {
+        let key_hash = self.hash_token(raw_api_key)?;
+        let prefix = raw_api_key
+            .split('.')
+            .next()
+            .ok_or(AppLicenseError::Unauthorized)?
+            .to_string();
+        let rows = sqlx::query(
+            r#"SELECT id, grant_id, buyer_id, key_hash, status, expires_at
+               FROM api_access_keys
+               WHERE key_prefix = $1
+               ORDER BY created_at DESC"#,
+        )
+        .bind(prefix)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        let now = OffsetDateTime::now_utc();
+        for row in rows {
+            let stored_hash: String = row
+                .try_get("key_hash")
+                .map_err(|_| AppLicenseError::Internal)?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|_| AppLicenseError::Internal)?;
+            let expires_at: Option<OffsetDateTime> = row
+                .try_get("expires_at")
+                .map_err(|_| AppLicenseError::Internal)?;
+            if status != "active" {
+                continue;
+            }
+            if expires_at.is_some_and(|v| now >= v) {
+                continue;
+            }
+            if stored_hash
+                .as_bytes()
+                .ct_eq(key_hash.as_bytes())
+                .unwrap_u8()
+                == 1
+            {
+                let id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+                let grant_id: Uuid = row
+                    .try_get("grant_id")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                let buyer_id: Uuid = row
+                    .try_get("buyer_id")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                return Ok((id, buyer_id, grant_id));
+            }
+        }
+        Err(AppLicenseError::Unauthorized)
+    }
+
+    async fn load_gateway_entry(
+        &self,
+        grant_id: Uuid,
+        endpoint_key: &str,
+        method: &str,
+    ) -> AppLicenseResult<GatewayEntry> {
+        let row = sqlx::query(
+            r#"SELECT
+                  e.id AS entitlement_id,
+                  e.endpoint_id,
+                  e.provider_mode,
+                  e.max_calls,
+                  e.used_calls,
+                  e.rate_limit_per_minute,
+                  e.rate_limit_per_hour,
+                  e.max_rows_per_call,
+                  e.max_response_bytes,
+                  e.timeout_ms,
+                  e.charge_policy,
+                  e.allowed_ip_cidrs,
+                  e.status AS entitlement_status,
+                  s.id AS endpoint_id2,
+                  s.endpoint_key,
+                  s.public_path,
+                  s.upstream_path,
+                  s.method,
+                  s.request_schema,
+                  s.response_schema,
+                  s.hosted_query_template,
+                  s.hosted_clickhouse_database,
+                  s.provider_mode AS endpoint_provider_mode,
+                  s.status AS endpoint_status,
+                  c.base_url,
+                  c.auth_type,
+                  c.encrypted_credentials,
+                  c.status AS connection_status,
+                  g.seller_id,
+                  g.asset_id,
+                  g.status::text AS grant_status,
+                  l.status::text AS license_status
+               FROM api_entitlements e
+               JOIN api_endpoint_specs s ON s.id = e.endpoint_id
+               JOIN api_provider_connections c ON c.id = s.provider_connection_id
+               JOIN access_grants g ON g.id = e.grant_id
+               JOIN licenses l ON l.id = g.license_id
+               WHERE e.grant_id = $1
+                 AND s.endpoint_key = $2
+                 AND s.method = $3
+               LIMIT 1"#,
+        )
+        .bind(grant_id)
+        .bind(endpoint_key)
+        .bind(method.to_ascii_uppercase())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+
+        let entitlement_status: String = row
+            .try_get("entitlement_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let endpoint_status: String = row
+            .try_get("endpoint_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let connection_status: String = row
+            .try_get("connection_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let grant_status: String = row
+            .try_get("grant_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let license_status: String = row
+            .try_get("license_status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if entitlement_status != "active"
+            || endpoint_status != "active"
+            || connection_status != "active"
+            || grant_status != "active"
+            || license_status != "active"
+        {
+            return Err(AppLicenseError::Forbidden);
+        }
+
+        Ok(GatewayEntry {
+            entitlement_id: row
+                .try_get("entitlement_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            endpoint_id: row
+                .try_get("endpoint_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            endpoint_key: row
+                .try_get("endpoint_key")
+                .map_err(|_| AppLicenseError::Internal)?,
+            provider_mode: row
+                .try_get("provider_mode")
+                .map_err(|_| AppLicenseError::Internal)?,
+            charge_policy: row
+                .try_get("charge_policy")
+                .map_err(|_| AppLicenseError::Internal)?,
+            seller_id: row
+                .try_get("seller_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            asset_id: row
+                .try_get("asset_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            public_path: row
+                .try_get("public_path")
+                .map_err(|_| AppLicenseError::Internal)?,
+            method: row
+                .try_get("method")
+                .map_err(|_| AppLicenseError::Internal)?,
+            request_schema: row
+                .try_get("request_schema")
+                .map_err(|_| AppLicenseError::Internal)?,
+            response_schema: row
+                .try_get("response_schema")
+                .map_err(|_| AppLicenseError::Internal)?,
+            hosted_query_template: row
+                .try_get("hosted_query_template")
+                .map_err(|_| AppLicenseError::Internal)?,
+            hosted_clickhouse_database: row
+                .try_get("hosted_clickhouse_database")
+                .map_err(|_| AppLicenseError::Internal)?,
+            base_url: row
+                .try_get("base_url")
+                .map_err(|_| AppLicenseError::Internal)?,
+            upstream_path: row
+                .try_get("upstream_path")
+                .map_err(|_| AppLicenseError::Internal)?,
+            auth_type: row
+                .try_get("auth_type")
+                .map_err(|_| AppLicenseError::Internal)?,
+            encrypted_credentials: row
+                .try_get("encrypted_credentials")
+                .map_err(|_| AppLicenseError::Internal)?,
+            timeout_ms: row
+                .try_get("timeout_ms")
+                .map_err(|_| AppLicenseError::Internal)?,
+            max_calls: row
+                .try_get("max_calls")
+                .map_err(|_| AppLicenseError::Internal)?,
+            used_calls: row
+                .try_get("used_calls")
+                .map_err(|_| AppLicenseError::Internal)?,
+            rate_limit_per_minute: row
+                .try_get("rate_limit_per_minute")
+                .map_err(|_| AppLicenseError::Internal)?,
+            rate_limit_per_hour: row
+                .try_get("rate_limit_per_hour")
+                .map_err(|_| AppLicenseError::Internal)?,
+            max_rows_per_call: row
+                .try_get("max_rows_per_call")
+                .map_err(|_| AppLicenseError::Internal)?,
+            max_response_bytes: row
+                .try_get("max_response_bytes")
+                .map_err(|_| AppLicenseError::Internal)?,
+            allowed_ip_cidrs: row
+                .try_get("allowed_ip_cidrs")
+                .map_err(|_| AppLicenseError::Internal)?,
+        })
+    }
+
+    async fn enforce_gateway_prechecks(
+        &self,
+        entry: &GatewayEntry,
+        request_ip: Option<&str>,
+    ) -> AppLicenseResult<()> {
+        if let Some(c) = &entry.allowed_ip_cidrs
+            && !c.is_empty()
+            && !ip_allowed(request_ip, c)
+        {
+            return Err(AppLicenseError::Forbidden);
+        }
+        if let Some(limit) = entry.rate_limit_per_minute
+            && limit > 0
+        {
+            let key = format!(
+                "hermes:{}:rl:api:{}:{}:{}",
+                self.env,
+                entry.entitlement_id,
+                entry.endpoint_id,
+                current_window_string("%Y%m%d%H%M")
+            );
+            let current = self
+                .redis_incr_with_ttl(&key, Duration::from_secs(60))
+                .await?;
+            if current > i64::from(limit) {
+                return Err(AppLicenseError::Conflict(
+                    "rate limited by minute".to_string(),
+                ));
+            }
+        }
+        if let Some(limit) = entry.rate_limit_per_hour
+            && limit > 0
+        {
+            let key = format!(
+                "hermes:{}:rl:api:{}:{}:{}",
+                self.env,
+                entry.entitlement_id,
+                entry.endpoint_id,
+                current_window_string("%Y%m%d%H")
+            );
+            let current = self
+                .redis_incr_with_ttl(&key, Duration::from_secs(3600))
+                .await?;
+            if current > i64::from(limit) {
+                return Err(AppLicenseError::Conflict(
+                    "rate limited by hour".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn consume_api_quota_atomic(
+        &self,
+        grant_id: Uuid,
+        entitlement_id: Uuid,
+        max_calls: Option<i64>,
+        used_calls: i64,
+    ) -> AppLicenseResult<bool> {
+        if max_calls.is_none() {
+            return Ok(true);
+        }
+        let max_calls = max_calls.unwrap_or(0);
+        let key = format!(
+            "hermes:{}:quota:api_call:{}:{}",
+            self.env, grant_id, entitlement_id
+        );
+        let ttl = Duration::from_secs(24 * 60 * 60);
+
+        if let Some(redis) = &self.redis {
+            let current = redis
+                .incr_with_ttl(&key, ttl)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            let effective_used = used_calls + current - 1;
+            if effective_used >= max_calls {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+
+        let updated = sqlx::query(
+            "UPDATE api_entitlements SET used_calls = used_calls + 1, updated_at=NOW() WHERE id=$1 AND (max_calls IS NULL OR used_calls < max_calls) RETURNING id",
+        )
+        .bind(entitlement_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        Ok(updated.is_some())
+    }
+
+    async fn release_api_quota_atomic(
+        &self,
+        grant_id: Uuid,
+        entitlement_id: Uuid,
+    ) -> AppLicenseResult<()> {
+        if let Some(redis) = &self.redis {
+            let key = format!(
+                "hermes:{}:quota:api_call:{}:{}",
+                self.env, grant_id, entitlement_id
+            );
+            let current = redis
+                .decr(&key)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            if current < 0 {
+                let _ = redis.set_string(&key, "0").await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn consume_download_quota_atomic(
+        &self,
+        grant_id: Uuid,
+        entitlement_id: Uuid,
+        max_downloads: Option<i64>,
+        used_downloads: i64,
+    ) -> AppLicenseResult<bool> {
+        if max_downloads.is_none() {
+            return Ok(true);
+        }
+        let max_downloads = max_downloads.unwrap_or(0);
+        let key = format!(
+            "hermes:{}:quota:download:{}:{}",
+            self.env, grant_id, entitlement_id
+        );
+        let ttl = Duration::from_secs(24 * 60 * 60);
+        if let Some(redis) = &self.redis {
+            let current = redis
+                .incr_with_ttl(&key, ttl)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            let effective_used = used_downloads + current - 1;
+            if effective_used >= max_downloads {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let updated = sqlx::query(
+            "UPDATE download_entitlements SET used_downloads = used_downloads + 1, updated_at=NOW() WHERE id=$1 AND (max_downloads IS NULL OR used_downloads < max_downloads) RETURNING id",
+        )
+        .bind(entitlement_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        Ok(updated.is_some())
+    }
+
+    async fn invoke_hosted_query(
+        &self,
+        entry: &GatewayEntry,
+        input: &GatewayInvokeInput,
+    ) -> AppLicenseResult<(u16, Value, String, bool)> {
+        let params = if input.method.eq_ignore_ascii_case("GET") {
+            input.query.clone()
+        } else {
+            input.body.clone()
+        };
+        validate_json_schema(&entry.request_schema, &params)?;
+
+        let mut sql = entry.hosted_query_template.clone().ok_or_else(|| {
+            AppLicenseError::Unprocessable("hosted query template missing".to_string())
+        })?;
+        sql = render_sql_template(&sql, &params)?;
+        if let Some(max_rows) = entry.max_rows_per_call.or(Some(1000))
+            && max_rows > 0
+        {
+            let lowered = sql.to_ascii_lowercase();
+            if !lowered.contains(" limit ") && !lowered.contains(" format ") {
+                sql = format!("{sql} LIMIT {max_rows}");
+            }
+        }
+        let timeout_ms = entry.timeout_ms.max(1000);
+        let cfg = AppConfig::load().map_err(|_| AppLicenseError::Internal)?;
+        let endpoint = cfg.lakehouse.clickhouse_url.trim_end_matches('/');
+        let mut url = format!("{endpoint}/?query={}", urlencoding::encode(&sql));
+        if let Some(database) = entry
+            .hosted_clickhouse_database
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            url.push_str("&database=");
+            url.push_str(&urlencoding::encode(database));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|_| AppLicenseError::Internal)?;
+        let mut req = client
+            .get(url)
+            .timeout(Duration::from_millis(timeout_ms as u64))
+            .header(
+                "X-ClickHouse-Query-Id",
+                input.request_id.clone().unwrap_or_default(),
+            );
+        let ch_user = cfg.lakehouse.clickhouse_user.trim();
+        let ch_password_raw = cfg.lakehouse.clickhouse_password.expose_secret().trim();
+        let ch_password_is_placeholder =
+            ch_password_raw.starts_with("${") && ch_password_raw.ends_with('}');
+        let ch_password = if ch_password_is_placeholder {
+            std::env::var("CLICKHOUSE_PASSWORD")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| Some("clickhouse".to_string()))
+        } else if ch_password_raw.is_empty() {
+            None
+        } else {
+            Some(ch_password_raw.to_string())
+        };
+        if !ch_user.is_empty() {
+            req = req.basic_auth(ch_user.to_string(), ch_password);
+        }
+        let resp = req.send().await.map_err(|_| AppLicenseError::Internal)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(|_| AppLicenseError::Internal)?;
+        let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({"raw": text}));
+        validate_json_schema(&entry.response_schema, &body)?;
+        Ok((status, body, "application/json".to_string(), true))
+    }
+
+    async fn invoke_proxy_provider(
+        &self,
+        entry: &GatewayEntry,
+        input: &GatewayInvokeInput,
+    ) -> AppLicenseResult<(u16, Value, String, bool)> {
+        let body_or_query = if input.method.eq_ignore_ascii_case("GET") {
+            input.query.clone()
+        } else {
+            input.body.clone()
+        };
+        validate_json_schema(&entry.request_schema, &body_or_query)?;
+        let base = entry
+            .base_url
+            .clone()
+            .ok_or_else(|| AppLicenseError::Unprocessable("proxy base_url missing".to_string()))?;
+        let upstream_path = entry.upstream_path.clone().ok_or_else(|| {
+            AppLicenseError::Unprocessable("proxy upstream_path missing".to_string())
+        })?;
+        let url = format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            upstream_path.trim_start_matches('/')
+        );
+        let method = Method::from_str(&entry.method).map_err(|_| AppLicenseError::Internal)?;
+        let mut req = reqwest::Client::new()
+            .request(method, url)
+            .timeout(Duration::from_millis(entry.timeout_ms.max(1000) as u64));
+        if input.method.eq_ignore_ascii_case("GET") {
+            if let Some(map) = body_or_query.as_object() {
+                let mut query_pairs: Vec<(String, String)> = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    query_pairs.push((k.to_string(), json_value_to_string(v)));
+                }
+                req = req.query(&query_pairs);
+            }
+        } else {
+            req = req.json(&body_or_query);
+        }
+
+        if let Some(creds) = &entry.encrypted_credentials {
+            let decrypted = decrypt_provider_credentials(&self.config.token.pepper, creds)?;
+            if entry.auth_type == "bearer" {
+                if let Some(token) = decrypted.get("token").and_then(|v| v.as_str()) {
+                    req = req.bearer_auth(token);
+                }
+            } else if entry.auth_type == "basic" {
+                let username = decrypted
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let password = decrypted
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                req = req.basic_auth(username, Some(password));
+            } else if entry.auth_type == "api_key_header" {
+                let header_name = decrypted
+                    .get("header")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("X-API-Key");
+                let header_value = decrypted
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(header_name.as_bytes()),
+                    HeaderValue::from_str(header_value),
+                ) {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(name, value);
+                    req = req.headers(headers);
+                }
+            }
+        }
+
+        let resp = req.send().await.map_err(|_| AppLicenseError::Internal)?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let bytes = resp.bytes().await.map_err(|_| AppLicenseError::Internal)?;
+        if let Some(max_bytes) = entry.max_response_bytes
+            && i64::try_from(bytes.len()).unwrap_or(i64::MAX) > max_bytes
+        {
+            return Err(AppLicenseError::Unprocessable(
+                "proxy response too large".to_string(),
+            ));
+        }
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+            json!({
+                "raw": String::from_utf8_lossy(&bytes).to_string()
+            })
+        });
+        validate_json_schema(&entry.response_schema, &body)?;
+        Ok((status, body, content_type, true))
+    }
+
+    async fn redis_incr_with_ttl(&self, key: &str, ttl: Duration) -> AppLicenseResult<i64> {
+        if let Some(redis) = &self.redis {
+            let value = redis
+                .incr_with_ttl(key, ttl)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            return Ok(value);
+        }
+        Ok(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_usage_event(
+        &self,
+        event_type: &str,
+        subject_type: &str,
+        subject_id: Uuid,
+        buyer_id: Option<Uuid>,
+        seller_id: Option<Uuid>,
+        asset_id: Option<Uuid>,
+        grant_id: Option<Uuid>,
+        usage_unit: &str,
+        usage_value: i64,
+        source: &str,
+        request_id: Option<String>,
+        payload: Value,
+    ) -> AppLicenseResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        self.insert_usage_event_in_tx(
+            &mut tx,
+            event_type,
+            subject_type,
+            subject_id,
+            buyer_id,
+            seller_id,
+            asset_id,
+            grant_id,
+            usage_unit,
+            usage_value,
+            source,
+            request_id,
+            payload,
+        )
+        .await?;
+        tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_usage_event_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event_type: &str,
+        subject_type: &str,
+        subject_id: Uuid,
+        buyer_id: Option<Uuid>,
+        seller_id: Option<Uuid>,
+        asset_id: Option<Uuid>,
+        grant_id: Option<Uuid>,
+        usage_unit: &str,
+        usage_value: i64,
+        source: &str,
+        request_id: Option<String>,
+        payload: Value,
+    ) -> AppLicenseResult<()> {
+        let event_id = format!(
+            "{}:{}:{}:{}",
+            event_type,
+            subject_type,
+            subject_id,
+            Uuid::now_v7()
+        );
+        sqlx::query(
+            r#"INSERT INTO usage_events (
+                 id, event_id, event_type, subject_type, subject_id, buyer_id, seller_id, asset_id, grant_id,
+                 usage_unit, usage_value, source, request_id, occurred_at, payload, created_at
+               ) VALUES (
+                 $1,$2,$3,$4,$5,$6,$7,$8,$9,
+                 $10,$11,$12,$13,NOW(),$14,NOW()
+               )"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(event_id)
+        .bind(event_type)
+        .bind(subject_type)
+        .bind(subject_id)
+        .bind(buyer_id)
+        .bind(seller_id)
+        .bind(asset_id)
+        .bind(grant_id)
+        .bind(usage_unit)
+        .bind(usage_value)
+        .bind(source)
+        .bind(request_id)
+        .bind(payload)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+        Ok(())
+    }
+
+    fn generate_api_key(&self) -> String {
+        let env_prefix = if self.env.contains("prod") {
+            "hm_live"
+        } else {
+            "hm_test"
+        };
+        let mut prefix_bytes = [0u8; 6];
+        OsRng.fill_bytes(&mut prefix_bytes);
+        let prefix = Base64UrlUnpadded::encode_string(&prefix_bytes);
+        let mut secret_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut secret_bytes);
+        let secret = Base64UrlUnpadded::encode_string(&secret_bytes);
+        format!("{env_prefix}_{prefix}.{secret}")
+    }
+
+    fn generate_download_token(&self) -> String {
+        let env_prefix = if self.env.contains("prod") {
+            "dl_live"
+        } else {
+            "dl_test"
+        };
+        let mut bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut bytes);
+        let body = Base64UrlUnpadded::encode_string(&bytes);
+        format!("{env_prefix}_{body}")
+    }
 }
 
 trait RedisJsonExt {
@@ -2719,6 +4774,9 @@ fn map_sqlx_error(err: sqlx::Error) -> AppLicenseError {
         if msg.contains("uq_licenses_order_item")
             || msg.contains("uq_access_grants_license_type")
             || msg.contains("uq_license_tokens_hash")
+            || msg.contains("uq_access_grants_idempotency")
+            || msg.contains("download_tokens_token_hash_key")
+            || msg.contains("api_access_keys_key_hash_key")
         {
             return AppLicenseError::Conflict(msg.to_string());
         }
@@ -2755,6 +4813,248 @@ fn parse_uuid_opt(value: &str) -> Option<Uuid> {
     Uuid::parse_str(value).ok()
 }
 
+fn current_window_string(fmt: &str) -> String {
+    let now = OffsetDateTime::now_utc();
+    now.format(
+        &time::format_description::parse(fmt)
+            .unwrap_or_else(|_| time::format_description::parse("%Y%m%d%H%M").expect("fmt")),
+    )
+    .unwrap_or_else(|_| "0".to_string())
+}
+
+fn object_key_filename(key: &str) -> String {
+    key.rsplit('/').next().unwrap_or("download.bin").to_string()
+}
+
+fn ip_allowed(request_ip: Option<&str>, cidrs: &[String]) -> bool {
+    let Some(raw_ip) = request_ip else {
+        return false;
+    };
+    let Ok(ip) = IpAddr::from_str(raw_ip) else {
+        return false;
+    };
+    cidrs.iter().any(|c| {
+        IpNet::from_str(c)
+            .map(|net| net.contains(&ip))
+            .unwrap_or(false)
+    })
+}
+
+fn validate_json_schema(schema: &Value, instance: &Value) -> AppLicenseResult<()> {
+    if schema == &json!({}) {
+        return Ok(());
+    }
+    let compiled = JSONSchema::compile(schema)
+        .map_err(|e| AppLicenseError::InvalidInput(format!("invalid endpoint schema: {e}")))?;
+    if let Err(errors) = compiled.validate(instance) {
+        let mut reasons: Vec<String> = Vec::new();
+        for err in errors.take(3) {
+            reasons.push(err.to_string());
+        }
+        return Err(AppLicenseError::InvalidInput(format!(
+            "schema validation failed: {}",
+            reasons.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn render_sql_template(template: &str, params: &Value) -> AppLicenseResult<String> {
+    let mut sql = template.to_string();
+    let map = params.as_object().ok_or_else(|| {
+        AppLicenseError::InvalidInput("query/body must be JSON object".to_string())
+    })?;
+    for (k, v) in map {
+        let literal = sql_literal(v);
+        sql = sql.replace(&format!("{{{k}}}"), &literal);
+        sql = sql.replace(&format!("{{{{{k}}}}}"), &literal);
+    }
+    if sql.contains('{') || sql.contains("{{") {
+        return Err(AppLicenseError::InvalidInput(
+            "missing required query template params".to_string(),
+        ));
+    }
+    Ok(sql)
+}
+
+fn sql_literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Array(_) | Value::Object(_) => {
+            let raw = serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string());
+            format!("'{}'", raw.replace('\'', "''"))
+        }
+    }
+}
+
+fn json_value_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn decrypt_provider_credentials(
+    pepper: &SecretString,
+    encrypted: &Value,
+) -> AppLicenseResult<Value> {
+    let nonce_b64 = encrypted
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .ok_or(AppLicenseError::Internal)?;
+    let data_b64 = encrypted
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or(AppLicenseError::Internal)?;
+    let key_bytes = Sha256::digest(pepper.expose_secret().as_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|_| AppLicenseError::Internal)?;
+    let nonce_bytes =
+        Base64UrlUnpadded::decode_vec(nonce_b64).map_err(|_| AppLicenseError::Internal)?;
+    let data_bytes =
+        Base64UrlUnpadded::decode_vec(data_b64).map_err(|_| AppLicenseError::Internal)?;
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| AppLicenseError::Internal)?;
+    let nonce = Nonce::from(nonce_arr);
+    let plain = cipher
+        .decrypt(&nonce, data_bytes.as_ref())
+        .map_err(|_| AppLicenseError::Internal)?;
+    serde_json::from_slice(&plain).map_err(|_| AppLicenseError::Internal)
+}
+
+async fn fetch_object_bytes(bucket: &str, key: &str) -> AppLicenseResult<(String, Vec<u8>)> {
+    let cfg = AppConfig::load().map_err(|_| AppLicenseError::Internal)?;
+    let creds = Credentials::new(
+        cfg.storage.s3.access_key.clone(),
+        cfg.storage.s3.secret_key.expose_secret().to_string(),
+        None,
+        None,
+        "hermes-access",
+    );
+    let proxy_config = resolve_s3_proxy_config(&cfg);
+    let http_client =
+        SmithyHttpClientBuilder::new().build_with_connector_fn(move |_settings, _runtime| {
+            SmithyConnector::builder()
+                .proxy_config(proxy_config.clone())
+                .tls_provider(tls::Provider::Rustls(
+                    tls::rustls_provider::CryptoMode::AwsLc,
+                ))
+                .build()
+        });
+    let mut builder = S3ConfigBuilder::new()
+        .region(Region::new(cfg.storage.s3.region.clone()))
+        .credentials_provider(creds)
+        .force_path_style(cfg.storage.s3.force_path_style)
+        .http_client(http_client)
+        .behavior_version_latest();
+    if cfg.storage.s3.endpoint.starts_with("http") {
+        builder = builder.endpoint_url(cfg.storage.s3.endpoint.clone());
+    }
+    let client = S3Client::from_conf(builder.build());
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .map_err(|err| {
+            error!(
+                bucket,
+                key,
+                endpoint = %cfg.storage.s3.endpoint,
+                error = %err,
+                "download get_object failed"
+            );
+            AppLicenseError::Internal
+        })?;
+    let content_type = resp
+        .content_type
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let bytes = resp
+        .body
+        .collect()
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .into_bytes()
+        .to_vec();
+    Ok((content_type, bytes))
+}
+
+fn is_localish_host(host: &str) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    trimmed == "localhost"
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+        || trimmed.starts_with("127.")
+        || trimmed == "dtp-minio"
+        || trimmed == "minio"
+}
+
+fn endpoint_host(endpoint: &str) -> Option<String> {
+    Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(|s| s.to_string()))
+}
+
+fn resolve_s3_proxy_config(cfg: &AppConfig) -> ProxyConfig {
+    let mode = &cfg.storage.s3.network.proxy_mode;
+    let endpoint = &cfg.storage.s3.endpoint;
+    let no_proxy = cfg.storage.s3.network.no_proxy.join(",");
+
+    match mode {
+        S3ProxyMode::Direct => ProxyConfig::disabled(),
+        S3ProxyMode::Inherit => ProxyConfig::from_env(),
+        S3ProxyMode::Auto => {
+            if endpoint_host(endpoint)
+                .as_deref()
+                .is_some_and(is_localish_host)
+            {
+                ProxyConfig::disabled()
+            } else {
+                ProxyConfig::from_env()
+            }
+        }
+        S3ProxyMode::Custom => {
+            let raw_proxy = cfg
+                .storage
+                .s3
+                .network
+                .proxy_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            let maybe_proxy = if endpoint.starts_with("https://") {
+                ProxyConfig::https(raw_proxy)
+            } else {
+                ProxyConfig::http(raw_proxy)
+            };
+            match maybe_proxy {
+                Ok(proxy) => {
+                    if no_proxy.trim().is_empty() {
+                        proxy
+                    } else {
+                        proxy.no_proxy(no_proxy)
+                    }
+                }
+                Err(_) => ProxyConfig::disabled(),
+            }
+        }
+    }
+}
+
 fn parse_delivery_mode(raw: &str) -> AppLicenseResult<DeliveryMode> {
     match raw {
         "download" => Ok(DeliveryMode::Download),
@@ -2768,12 +5068,14 @@ fn parse_delivery_mode(raw: &str) -> AppLicenseResult<DeliveryMode> {
 
 fn parse_license_status(raw: &str) -> AppLicenseResult<LicenseStatus> {
     match raw {
+        "pending" => Ok(LicenseStatus::Pending),
         "pending_issue" => Ok(LicenseStatus::PendingIssue),
         "active" => Ok(LicenseStatus::Active),
         "suspended" => Ok(LicenseStatus::Suspended),
         "revoked" => Ok(LicenseStatus::Revoked),
         "expired" => Ok(LicenseStatus::Expired),
         "cancelled" => Ok(LicenseStatus::Cancelled),
+        "exhausted" => Ok(LicenseStatus::Exhausted),
         _ => Err(AppLicenseError::Internal),
     }
 }
@@ -2784,6 +5086,7 @@ fn parse_grant_status(raw: &str) -> AppLicenseResult<AccessGrantStatus> {
         "suspended" => Ok(AccessGrantStatus::Suspended),
         "revoked" => Ok(AccessGrantStatus::Revoked),
         "expired" => Ok(AccessGrantStatus::Expired),
+        "exhausted" => Ok(AccessGrantStatus::Exhausted),
         _ => Err(AppLicenseError::Internal),
     }
 }
@@ -3022,5 +5325,57 @@ fn make_token_hint(token: &str) -> Option<String> {
         None
     } else {
         Some(format!("****{tail}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ip_allowed, render_sql_template, validate_json_schema};
+
+    #[test]
+    fn ip_cidr_match_works() {
+        let cidrs = vec!["10.0.0.0/24".to_string(), "192.168.1.0/24".to_string()];
+        assert!(ip_allowed(Some("10.0.0.7"), &cidrs));
+        assert!(ip_allowed(Some("192.168.1.99"), &cidrs));
+        assert!(!ip_allowed(Some("172.16.0.1"), &cidrs));
+        assert!(!ip_allowed(None, &cidrs));
+        assert!(!ip_allowed(Some("bad-ip"), &cidrs));
+    }
+
+    #[test]
+    fn json_schema_validation_works() {
+        let schema = json!({
+          "type":"object",
+          "required":["id","name"],
+          "properties":{
+            "id":{"type":"integer"},
+            "name":{"type":"string"}
+          }
+        });
+        assert!(validate_json_schema(&schema, &json!({"id":1,"name":"ok"})).is_ok());
+        assert!(validate_json_schema(&schema, &json!({"id":"1","name":"ok"})).is_err());
+        assert!(validate_json_schema(&schema, &json!({"id":1})).is_err());
+    }
+
+    #[test]
+    fn sql_template_render_and_escape_works() {
+        let sql = render_sql_template(
+            "SELECT * FROM t WHERE user_id = {user_id} AND name = {name}",
+            &json!({
+              "user_id": 42,
+              "name": "o'hara"
+            }),
+        )
+        .expect("template should render");
+        assert!(sql.contains("user_id = 42"));
+        assert!(sql.contains("name = 'o''hara'"));
+    }
+
+    #[test]
+    fn sql_template_missing_param_rejected() {
+        let out = render_sql_template("SELECT {a}, {b}", &json!({"a":1}));
+        assert!(out.is_err());
     }
 }

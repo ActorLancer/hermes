@@ -1,0 +1,4 @@
+[delivery]
+broker_streaming_default = true
+default_download_token_ttl_seconds = 600
+default_presign_ttl_seconds = 120

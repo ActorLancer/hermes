@@ -7,4 +7,5 @@ edition.workspace = true
 app-assets = { path = "../app-assets" }
 domain-marketplace = { path = "../domain-marketplace" }
 rust_decimal.workspace = true
+serde_json.workspace = true
 uuid.workspace = true

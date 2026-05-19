@@ -19,5 +19,20 @@ health_enabled = true
 health_addr = "0.0.0.0:18081"
 auto_start_in_serve = false
 
+[worker.maintenance]
+enabled = true
+
+[worker.maintenance.order_timeout]
+enabled = true
+interval_ms = 1000
+batch_size = 100
+iteration_timeout_ms = 5000
+
+[worker.maintenance.payment_reconcile]
+enabled = true
+interval_ms = 1000
+batch_size = 100
+iteration_timeout_ms = 10000
+
 [dlq_watcher]
 enabled = true

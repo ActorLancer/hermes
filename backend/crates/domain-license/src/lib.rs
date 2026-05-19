@@ -6,26 +6,32 @@ use utoipa::ToSchema;
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "license_status", rename_all = "snake_case")]
 pub enum LicenseStatus {
+    Pending,
     PendingIssue,
     Active,
     Suspended,
     Revoked,
     Expired,
     Cancelled,
+    Exhausted,
 }
 
 impl LicenseStatus {
     pub fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::PendingIssue, Self::Active)
+            (Self::Pending, Self::PendingIssue)
+                | (Self::Pending, Self::Active)
+                | (Self::PendingIssue, Self::Active)
                 | (Self::PendingIssue, Self::Cancelled)
                 | (Self::Active, Self::Suspended)
                 | (Self::Active, Self::Revoked)
                 | (Self::Active, Self::Expired)
+                | (Self::Active, Self::Exhausted)
                 | (Self::Suspended, Self::Active)
                 | (Self::Suspended, Self::Revoked)
                 | (Self::Suspended, Self::Expired)
+                | (Self::Suspended, Self::Exhausted)
         )
     }
 }
@@ -38,6 +44,7 @@ pub enum AccessGrantStatus {
     Suspended,
     Revoked,
     Expired,
+    Exhausted,
 }
 
 impl AccessGrantStatus {
@@ -47,9 +54,11 @@ impl AccessGrantStatus {
             (Self::Active, Self::Suspended)
                 | (Self::Active, Self::Revoked)
                 | (Self::Active, Self::Expired)
+                | (Self::Active, Self::Exhausted)
                 | (Self::Suspended, Self::Active)
                 | (Self::Suspended, Self::Revoked)
                 | (Self::Suspended, Self::Expired)
+                | (Self::Suspended, Self::Exhausted)
         )
     }
 }

@@ -199,10 +199,25 @@ impl PaymentService {
             "api_call_limit": sales_plan_row.try_get::<Option<i64>,_>("api_call_limit").unwrap_or(None),
             "api_rate_limit_per_minute": sales_plan_row.try_get::<Option<i32>,_>("api_rate_limit_per_minute").unwrap_or(None),
         });
-        let delivery_terms_snapshot = serde_json::json!({
+        let plan_terms = sales_plan_row
+            .try_get::<serde_json::Value, _>("terms")
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let mut delivery_terms_snapshot = serde_json::json!({
             "delivery_mode": sales_plan_row.try_get::<String,_>("delivery_mode").unwrap_or_default(),
             "delivery_after_payment": true,
         });
+        if let Some(provider_mode) = plan_terms
+            .get("api_provider_mode")
+            .or_else(|| plan_terms.get("provider_mode"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+            && let Some(obj) = delivery_terms_snapshot.as_object_mut()
+        {
+            obj.insert(
+                "api_provider_mode".to_string(),
+                serde_json::Value::String(provider_mode),
+            );
+        }
 
         let order_id = Uuid::now_v7();
         let order_no = generate_order_no();

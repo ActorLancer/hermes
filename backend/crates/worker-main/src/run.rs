@@ -65,7 +65,7 @@ use app_worker::{
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
 use infra_authz_redis::RedisAuthzCache;
-use infra_config::AppConfig;
+use infra_config::{AppConfig, WorkerMaintenanceTaskConfig};
 use infra_db::connect_database;
 use infra_lakehouse::{
     ClickHouseQueryEngine, IcebergRegistrar, LakekeeperIcebergRegistrar, NoopIcebergRegistrar,
@@ -87,6 +87,7 @@ use tracing::{error, info, warn};
 pub enum WorkerRole {
     Relay,
     Consumer,
+    Maintenance,
     Dlq,
     All,
 }
@@ -97,6 +98,9 @@ impl WorkerRole {
     }
     pub fn includes_consumer(self) -> bool {
         matches!(self, Self::Consumer | Self::All)
+    }
+    pub fn includes_maintenance(self) -> bool {
+        matches!(self, Self::Maintenance | Self::All)
     }
     pub fn includes_dlq(self) -> bool {
         matches!(self, Self::Dlq | Self::All)
@@ -251,15 +255,19 @@ pub async fn run_embedded(
             .map_err(anyhow::Error::msg)?;
     }
 
-    let consumer_names: Vec<String> = if let Some(name) = consumer_name {
-        vec![name]
-    } else if role == WorkerRole::All {
-        default_consumers(&env, &events_stream_name)
-            .into_iter()
-            .map(|c| c.durable_name)
-            .collect()
+    let consumer_names: Vec<String> = if role.includes_consumer() {
+        if let Some(name) = consumer_name {
+            vec![name]
+        } else if role == WorkerRole::All {
+            default_consumers(&env, &events_stream_name)
+                .into_iter()
+                .map(|c| c.durable_name)
+                .collect()
+        } else {
+            vec![config.worker.consumer.clone()]
+        }
     } else {
-        vec![config.worker.consumer.clone()]
+        Vec::new()
     };
 
     let health_state = HealthState {
@@ -354,6 +362,23 @@ pub async fn run_embedded(
         env: env.clone(),
         config: config.payment.clone(),
     };
+    let mut maintenance_handles = Vec::new();
+    if role.includes_maintenance() && config.worker.enabled && config.worker.maintenance.enabled {
+        if config.worker.maintenance.order_timeout.enabled {
+            maintenance_handles.push(tokio::spawn(run_order_timeout_scheduler(
+                payment_service.clone(),
+                config.worker.maintenance.order_timeout.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
+        if config.worker.maintenance.payment_reconcile.enabled {
+            maintenance_handles.push(tokio::spawn(run_payment_reconcile_scheduler(
+                payment_service.clone(),
+                config.worker.maintenance.payment_reconcile.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
+    }
     loop {
         if *shutdown_rx_loop.borrow() {
             info!("worker loop stopping due to shutdown request");
@@ -397,19 +422,13 @@ pub async fn run_embedded(
             error!(error=?e, "email outbox poller failed");
         }
 
-        if role.includes_consumer() && config.worker.enabled {
-            if let Err(e) = payment_service.process_order_timeout_once(100).await {
-                error!(error=?e, "order timeout worker iteration failed");
-            }
-            if let Err(e) = payment_service.process_payment_reconcile_once(100).await {
-                error!(error=?e, "payment reconcile worker iteration failed");
-            }
-            if config.license.enabled
-                && let Some(license_service) = &license_service
-                && let Err(e) = license_service.process_expired_licenses_once(100).await
-            {
-                error!(error=?e, "license expiry worker iteration failed");
-            }
+        if role.includes_consumer()
+            && config.worker.enabled
+            && config.license.enabled
+            && let Some(license_service) = &license_service
+            && let Err(e) = license_service.process_expired_licenses_once(100).await
+        {
+            error!(error=?e, "license expiry worker iteration failed");
         }
 
         if role.includes_dlq() && config.dlq_watcher.enabled {
@@ -442,6 +461,12 @@ pub async fn run_embedded(
         error!(error=%e, "worker nats drain failed during shutdown");
     } else {
         info!("worker nats drained");
+    }
+
+    for handle in maintenance_handles {
+        if let Err(e) = handle.await {
+            error!(error=?e, "maintenance scheduler join failed");
+        }
     }
 
     if let Some(handle) = health_server_handle
@@ -482,6 +507,78 @@ async fn shutdown_signal() -> &'static str {
     {
         let _ = tokio::signal::ctrl_c().await;
         "ctrl_c"
+    }
+}
+
+async fn run_order_timeout_scheduler(
+    payment_service: PaymentService,
+    cfg: WorkerMaintenanceTaskConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(cfg.interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let fut = payment_service.process_order_timeout_once(cfg.batch_size.max(1) as i64);
+                match time::timeout(Duration::from_millis(cfg.iteration_timeout_ms.max(1)), fut).await {
+                    Ok(Ok(processed)) => {
+                        if processed > 0 {
+                            info!(processed, "order-timeout scheduler processed expired orders");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        error!(error=?e, "order-timeout scheduler iteration failed");
+                    }
+                    Err(_) => {
+                        error!("order-timeout scheduler iteration timed out");
+                    }
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("order-timeout scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_payment_reconcile_scheduler(
+    payment_service: PaymentService,
+    cfg: WorkerMaintenanceTaskConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(cfg.interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let fut = payment_service.process_payment_reconcile_once(cfg.batch_size.max(1) as i64);
+                match time::timeout(Duration::from_millis(cfg.iteration_timeout_ms.max(1)), fut).await {
+                    Ok(Ok(processed)) => {
+                        if processed > 0 {
+                            info!(processed, "payment-reconcile scheduler processed payments");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        error!(error=?e, "payment-reconcile scheduler iteration failed");
+                    }
+                    Err(_) => {
+                        error!("payment-reconcile scheduler iteration timed out");
+                    }
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("payment-reconcile scheduler stopping");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -736,18 +833,27 @@ mod tests {
     fn worker_role_inclusion_matrix_is_correct() {
         assert!(WorkerRole::Relay.includes_relay());
         assert!(!WorkerRole::Relay.includes_consumer());
+        assert!(!WorkerRole::Relay.includes_maintenance());
         assert!(!WorkerRole::Relay.includes_dlq());
 
         assert!(!WorkerRole::Consumer.includes_relay());
         assert!(WorkerRole::Consumer.includes_consumer());
+        assert!(!WorkerRole::Consumer.includes_maintenance());
         assert!(!WorkerRole::Consumer.includes_dlq());
+
+        assert!(!WorkerRole::Maintenance.includes_relay());
+        assert!(!WorkerRole::Maintenance.includes_consumer());
+        assert!(WorkerRole::Maintenance.includes_maintenance());
+        assert!(!WorkerRole::Maintenance.includes_dlq());
 
         assert!(!WorkerRole::Dlq.includes_relay());
         assert!(!WorkerRole::Dlq.includes_consumer());
+        assert!(!WorkerRole::Dlq.includes_maintenance());
         assert!(WorkerRole::Dlq.includes_dlq());
 
         assert!(WorkerRole::All.includes_relay());
         assert!(WorkerRole::All.includes_consumer());
+        assert!(WorkerRole::All.includes_maintenance());
         assert!(WorkerRole::All.includes_dlq());
     }
 

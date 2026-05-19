@@ -214,7 +214,7 @@ cargo run -- dlq ignore <id> --reason "legacy payload, no longer supported"
 cargo run -- worker [OPTIONS]
 
 OPTIONS:
-      --role <ROLE>         [default: all] [possible: relay, consumer, dlq, all]
+      --role <ROLE>         [default: all] [possible: relay, consumer, maintenance, dlq, all]
       --consumer <NAME>     指定 consumer 名称（role=consumer 时有效）
 ```
 
@@ -224,8 +224,9 @@ OPTIONS:
 | ---------- | --------------------------------------------------------------------- |
 | `relay`    | 从 outbox_events 读取 pending 事件 → 发布到 NATS JetStream            |
 | `consumer` | 从 JetStream pull consumer 拉取消息 → 分发给 handler 执行             |
+| `maintenance` | 运行订单超时过期与支付对账定时任务（独立 scheduler）               |
 | `dlq`      | 监听 NATS max_deliver advisory → 写入 dead_letter_events + 发布到 DLQ |
-| `all`      | 同时运行以上三个循环                                                  |
+| `all`      | 同时运行以上所有循环                                                  |
 
 **示例:**
 ```bash
@@ -233,6 +234,7 @@ cargo run -- worker                          # 运行所有 worker 角色
 cargo run -- worker --role relay             # 仅 relay
 cargo run -- worker --role consumer          # 默认 consumer
 cargo run -- worker --role consumer --consumer email-worker
+cargo run -- worker --role maintenance       # 仅维护型定时任务
 cargo run -- worker --role dlq               # 仅 DLQ watcher
 ```
 
