@@ -1,9 +1,7 @@
 # Agent 开发任务：Phase 8 License / Access Grant + Delivery Access Foundation
 
-你正在开发数据交易平台 ActorLancer/hermes（必须完整阅读 docs/design/delivery-access-foundation.md 文档，此文档是本阶段实现目标的技术设计和实施方案。）：
+你正在开发数据交易平台 ActorLancer/hermes（必须完整阅读 docs/design/delivery-access-foundation_p7.5.md 文档，此文档是本阶段实现目标的技术设计和实施方案。）：
 
-- GitHub：`https://github.com/ActorLancer/hermes`
-- 分支：`dev`
 - 技术栈：Rust workspace + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + Iceberg + ClickHouse + SeaORM/SQLx + outbox_events + worker
 - 当前已完成：基础设施、认证、安全加固、日志、异步 outbox/worker/NATS/DLQ、轻量 AuthZ、数据资产湖仓底座、文件上传存储、数据摄取标准化、Iceberg 注册、ClickHouse 查询分析、数据质量画像、Review/Notification、Listing/Sales Plan、Order/Alipay Sandbox Payment
 - 当前目标：实现 Phase 7：License / Access Grant，并完成 Delivery / Access 的基础底座，为后续下载交付与 API 调用交付打基础
