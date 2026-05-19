@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub captcha: CaptchaConfig,
     pub authz: AuthzConfig,
     pub payment: PaymentConfig,
+    pub license: LicenseConfig,
     pub pii: PiiConfig,
     pub lakehouse: LakehouseConfig,
     pub nats: NatsConfig,
@@ -277,6 +278,24 @@ impl AppConfig {
             .set_default("payment.mock.platform_fee_rate", "0.0000")
             .map_err(ConfigError::Build)?
             .set_default("payment.mock.create_wallet_on_register", true)
+            .map_err(ConfigError::Build)?
+            .set_default("license.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("license.issue_on_order_paid", true)
+            .map_err(ConfigError::Build)?
+            .set_default("license.token_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("license.expiring_notice_days", 7)
+            .map_err(ConfigError::Build)?
+            .set_default("license.chain.enabled", false)
+            .map_err(ConfigError::Build)?
+            .set_default("license.token.prefix", "lct")
+            .map_err(ConfigError::Build)?
+            .set_default("license.token.pepper", "${LICENSE_TOKEN_PEPPER}")
+            .map_err(ConfigError::Build)?
+            .set_default("license.token.hash_algorithm", "HMAC-SHA256")
+            .map_err(ConfigError::Build)?
+            .set_default("license.token.default_ttl_days", 30)
             .map_err(ConfigError::Build)?
             .set_default("pii.enabled", true)
             .map_err(ConfigError::Build)?
@@ -867,6 +886,31 @@ impl AppConfig {
             "MOCK_CREATE_WALLET_ON_REGISTER",
             "payment.mock.create_wallet_on_register",
         )?;
+        builder = override_if_set(builder, "LICENSE_ENABLED", "license.enabled")?;
+        builder = override_if_set(
+            builder,
+            "LICENSE_ISSUE_ON_ORDER_PAID",
+            "license.issue_on_order_paid",
+        )?;
+        builder = override_if_set(builder, "LICENSE_TOKEN_ENABLED", "license.token_enabled")?;
+        builder = override_if_set(
+            builder,
+            "LICENSE_EXPIRING_NOTICE_DAYS",
+            "license.expiring_notice_days",
+        )?;
+        builder = override_if_set(builder, "LICENSE_CHAIN_ENABLED", "license.chain.enabled")?;
+        builder = override_if_set(builder, "LICENSE_TOKEN_PREFIX", "license.token.prefix")?;
+        builder = override_if_set(builder, "LICENSE_TOKEN_PEPPER", "license.token.pepper")?;
+        builder = override_if_set(
+            builder,
+            "LICENSE_TOKEN_HASH_ALGORITHM",
+            "license.token.hash_algorithm",
+        )?;
+        builder = override_if_set(
+            builder,
+            "LICENSE_TOKEN_DEFAULT_TTL_DAYS",
+            "license.token.default_ttl_days",
+        )?;
         builder = override_if_set(builder, "LAKEHOUSE_ENABLED", "lakehouse.enabled")?;
         builder = override_if_set(
             builder,
@@ -1155,6 +1199,10 @@ impl AppConfig {
         self.mail.username = expand(&self.mail.username)?;
         self.mail.password = SecretString::from(expand(self.mail.password.expose_secret())?);
         self.mail.from_email = expand(&self.mail.from_email)?;
+        self.license.token.prefix = expand(&self.license.token.prefix)?;
+        self.license.token.pepper =
+            SecretString::from(expand(self.license.token.pepper.expose_secret())?);
+        self.license.token.hash_algorithm = expand(&self.license.token.hash_algorithm)?;
 
         Ok(())
     }
@@ -1373,6 +1421,27 @@ impl AppConfig {
             "payment.mock.platform_fee_rate",
             &self.payment.mock.platform_fee_rate,
         )?;
+        require_non_empty("license.token.prefix", &self.license.token.prefix)?;
+        require_non_empty(
+            "license.token.pepper",
+            self.license.token.pepper.expose_secret(),
+        )?;
+        require_non_empty(
+            "license.token.hash_algorithm",
+            &self.license.token.hash_algorithm,
+        )?;
+        if self.license.token.default_ttl_days < 0 {
+            return Err(ConfigError::Validation {
+                field: "license.token.default_ttl_days",
+                reason: "must be >= 0".to_string(),
+            });
+        }
+        if self.license.expiring_notice_days < 0 {
+            return Err(ConfigError::Validation {
+                field: "license.expiring_notice_days",
+                reason: "must be >= 0".to_string(),
+            });
+        }
 
         require_non_empty(
             "lakehouse.lakekeeper_catalog_url",
@@ -1600,6 +1669,8 @@ bootstrap_admin_password = "test-password"
 username = "test-mail-user"
 password = "test-mail-pass"
 from_email = "noreply@test.internal"
+[license.token]
+pepper = "test-license-token-pepper"
 "#;
 
     #[test]

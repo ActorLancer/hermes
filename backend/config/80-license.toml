@@ -1,0 +1,14 @@
+[license]
+enabled = true
+issue_on_order_paid = true
+token_enabled = true
+expiring_notice_days = 7
+
+[license.chain]
+enabled = false
+
+[license.token]
+prefix = "lct"
+pepper = "change-me-random-64-bytes"
+hash_algorithm = "HMAC-SHA256"
+default_ttl_days = 30

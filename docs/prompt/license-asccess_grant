@@ -27,7 +27,7 @@ Phase 7：License / Access Grant
 - 前端完整接入
 
 你必须先扫描当前代码，不要凭空假设：
-0. 完整阅读 docs/design/license-asccess_grant.md 文档，此文档是本阶段实现目标的技术设计和实施方案。
+0. 完整阅读 docs/design/license-asccess_grant_p7.md文档，此文档是本阶段实现目标的技术设计和实施方案。
 1. 阅读 backend/Cargo.toml
 2. 阅读 backend/crates/*
 3. 阅读 backend/crates/migration

@@ -18,6 +18,9 @@ pub enum ResourceKind {
     QualityProfile,
     ReviewTask,
     Notification,
+    License,
+    AccessGrant,
+    LicenseToken,
     Authz,
     Audit,
 }
@@ -38,6 +41,9 @@ impl ResourceKind {
             Self::QualityProfile => "quality_profile",
             Self::ReviewTask => "review_task",
             Self::Notification => "notification",
+            Self::License => "license",
+            Self::AccessGrant => "access_grant",
+            Self::LicenseToken => "license_token",
             Self::Authz => "authz",
             Self::Audit => "audit",
         }

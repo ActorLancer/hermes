@@ -1,0 +1,61 @@
+use utoipa::OpenApi;
+
+use super::ApiDocProvider;
+use crate::routes::licenses;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        licenses::list_buyer_licenses,
+        licenses::get_buyer_license,
+        licenses::list_buyer_access_grants,
+        licenses::create_buyer_token,
+        licenses::list_buyer_tokens,
+        licenses::revoke_buyer_token,
+        licenses::rotate_buyer_token,
+        licenses::list_seller_licenses,
+        licenses::get_seller_license,
+        licenses::list_admin_licenses,
+        licenses::get_admin_license,
+        licenses::list_admin_license_events,
+        licenses::suspend_admin_license,
+        licenses::resume_admin_license,
+        licenses::revoke_admin_license,
+        licenses::list_admin_access_grants,
+        licenses::get_admin_access_grant,
+        licenses::suspend_admin_access_grant,
+        licenses::resume_admin_access_grant,
+        licenses::revoke_admin_access_grant,
+    ),
+    components(schemas(
+        app_license::LicenseSummary,
+        app_license::AccessGrantSummary,
+        app_license::LicenseEventSummary,
+        app_license::LicenseTokenSummary,
+        app_license::CreateTokenResponse,
+        licenses::LicenseListQuery,
+        licenses::TokenListQuery,
+        licenses::AccessGrantListQuery,
+        licenses::CreateLicenseTokenRequest,
+        licenses::StatusReasonRequest,
+    )),
+    tags(
+        (name = "licenses", description = "Buyer license APIs"),
+        (name = "access-grants", description = "Buyer access grant APIs"),
+        (name = "license-tokens", description = "Buyer license token APIs"),
+        (name = "seller-licenses", description = "Seller related license APIs"),
+        (name = "admin-licenses", description = "Admin license APIs"),
+        (name = "admin-access-grants", description = "Admin access grant APIs"),
+    )
+)]
+pub struct LicensesApiDoc;
+
+impl ApiDocProvider for LicensesApiDoc {
+    fn as_openapi(&self) -> utoipa::openapi::OpenApi {
+        Self::openapi()
+    }
+
+    fn get_name(&self) -> &'static str {
+        "LicensesApiDoc"
+    }
+}

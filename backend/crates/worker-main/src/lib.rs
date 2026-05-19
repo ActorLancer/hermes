@@ -1,5 +1,6 @@
 mod assets_handler;
 mod authz_handler;
+mod license_handler;
 mod review_notification_handler;
 mod run;
 

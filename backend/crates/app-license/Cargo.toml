@@ -1,0 +1,32 @@
+[package]
+name = "app-license"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain-license = { path = "../domain-license" }
+infra-config = { path = "../infra-config" }
+infra-redis = { path = "../infra-redis" }
+anyhow.workspace = true
+base64ct.workspace = true
+hmac.workspace = true
+rand_core.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle = "2"
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+serial_test = "3.2.0"

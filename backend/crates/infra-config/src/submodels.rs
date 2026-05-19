@@ -284,6 +284,29 @@ pub struct MockPaymentConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct LicenseTokenConfig {
+    pub prefix: String,
+    pub pepper: SecretString,
+    pub hash_algorithm: String,
+    pub default_ttl_days: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct LicenseChainConfig {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LicenseConfig {
+    pub enabled: bool,
+    pub issue_on_order_paid: bool,
+    pub token_enabled: bool,
+    pub expiring_notice_days: i64,
+    pub chain: LicenseChainConfig,
+    pub token: LicenseTokenConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct LakehouseConfig {
     pub enabled: bool,
     pub lakekeeper_catalog_url: String,

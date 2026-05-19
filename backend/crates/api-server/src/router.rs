@@ -17,6 +17,7 @@ use crate::{
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
         health::{live, ready},
+        licenses::{admin_license_router, buyer_license_router, seller_license_router},
         listings::{
             admin_listings_router, buyer_listings_router, public_listings_router,
             seller_listings_router,
@@ -83,9 +84,12 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/auth", auth_router(state.clone()))
         .nest("/api/v1/seller", seller_assets_router(state.clone()))
         .nest("/api/v1/seller", seller_listings_router(state.clone()))
+        .nest("/api/v1/seller", seller_license_router(state.clone()))
         .nest("/api/v1/admin", admin_assets_router(state.clone()))
         .nest("/api/v1/admin", admin_listings_router(state.clone()))
+        .nest("/api/v1/admin", admin_license_router(state.clone()))
         .nest("/api/v1/buyer", buyer_listings_router(state.clone()))
+        .nest("/api/v1", buyer_license_router(state.clone()))
         .nest("/api/v1", review_assets_router(state.clone()))
         .nest("/api/v1", public_listings_router(state.clone()))
         .nest("/api/v1/public", public_assets_router(state.clone()))

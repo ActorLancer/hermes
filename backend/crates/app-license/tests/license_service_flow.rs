@@ -1,0 +1,473 @@
+use app_license::{AppLicenseError, LicenseService, OrderPaidEvent};
+use infra_config::AppConfig;
+use infra_db::{connect_database, run_migrations};
+use serial_test::serial;
+use sqlx::PgPool;
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+static TEST_DB_MIGRATIONS: OnceCell<()> = OnceCell::const_new();
+
+async fn setup() -> (PgPool, LicenseService, AppConfig) {
+    let cfg = AppConfig::load().expect("config load");
+    let db = connect_database(&cfg.database).await.expect("db connect");
+    TEST_DB_MIGRATIONS
+        .get_or_init(|| async {
+            run_migrations(&db.orm).await.expect("run migrations");
+        })
+        .await;
+
+    let pool = db.sqlx.expect("sqlx pool");
+    let service = LicenseService::new(
+        pool.clone(),
+        None,
+        cfg.nats.environment.clone(),
+        cfg.license.clone(),
+    );
+    (pool, service, cfg)
+}
+
+async fn create_user(pool: &PgPool, role: &str, label: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    let username = format!("{label}_{}", id.as_simple());
+    let email = format!("{username}@example.com");
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+            id, username, email, email_normalized, display_name,
+            role, status, email_verified_at, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,'active',NOW(),NOW(),NOW())
+        "#,
+    )
+    .bind(id)
+    .bind(&username)
+    .bind(&email)
+    .bind(&email)
+    .bind(label)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("insert user");
+    id
+}
+
+struct SeededOrder {
+    order_id: Uuid,
+    order_item_id: Uuid,
+    buyer_id: Uuid,
+    seller_id: Uuid,
+}
+
+async fn seed_order(
+    pool: &PgPool,
+    status: &str,
+    delivery_mode: &str,
+    valid_days: Option<i32>,
+    download_limit: Option<i32>,
+    api_call_limit: Option<i64>,
+) -> SeededOrder {
+    let buyer_id = create_user(pool, "buyer", "license_buyer").await;
+    let seller_id = create_user(pool, "seller", "license_seller").await;
+
+    let asset_id = Uuid::now_v7();
+    let version_id = Uuid::now_v7();
+    let listing_id = Uuid::now_v7();
+    let sales_plan_id = Uuid::now_v7();
+    let sales_plan_version_id = Uuid::now_v7();
+    let order_id = Uuid::now_v7();
+    let order_item_id = Uuid::now_v7();
+
+    sqlx::query(
+        r#"
+        INSERT INTO data_assets (
+            id, owner_user_id, title, slug, visibility, status, created_at, updated_at
+        ) VALUES ($1,$2,'asset',$3,'public','approved',NOW(),NOW())
+        "#,
+    )
+    .bind(asset_id)
+    .bind(seller_id)
+    .bind(format!("asset-{}", Uuid::now_v7().as_simple()))
+    .execute(pool)
+    .await
+    .expect("insert asset");
+
+    sqlx::query(
+        r#"
+        INSERT INTO data_asset_versions (
+            id, asset_id, version_no, status, created_by, created_at, updated_at
+        ) VALUES ($1,$2,1,'approved',$3,NOW(),NOW())
+        "#,
+    )
+    .bind(version_id)
+    .bind(asset_id)
+    .bind(seller_id)
+    .execute(pool)
+    .await
+    .expect("insert version");
+
+    sqlx::query("UPDATE data_assets SET current_version_id=$2 WHERE id=$1")
+        .bind(asset_id)
+        .bind(version_id)
+        .execute(pool)
+        .await
+        .expect("update current version");
+
+    sqlx::query(
+        r#"
+        INSERT INTO listings (
+            id, seller_id, asset_id, asset_version_id, title, slug, summary,
+            visibility, status, content_hash, created_by, created_at, updated_at
+        ) VALUES (
+            $1,$2,$3,$4,'listing',$5,'summary',
+            'public'::listing_visibility,'active'::listing_status,$6,$2,NOW(),NOW()
+        )
+        "#,
+    )
+    .bind(listing_id)
+    .bind(seller_id)
+    .bind(asset_id)
+    .bind(version_id)
+    .bind(format!("listing-{}", Uuid::now_v7().as_simple()))
+    .bind(format!("content-{}", Uuid::now_v7().as_simple()))
+    .execute(pool)
+    .await
+    .expect("insert listing");
+
+    sqlx::query(
+        r#"
+        INSERT INTO sales_plans (
+            id, listing_id, seller_id, asset_id, asset_version_id,
+            name, status, billing_model, license_scope, delivery_mode,
+            currency, price_amount, valid_days, download_limit, api_call_limit,
+            api_rate_limit_per_minute, min_purchase_quantity, created_by, created_at, updated_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,
+            'plan','active'::sales_plan_status,'one_time'::billing_model,'download_once'::license_scope,$6::delivery_mode,
+            'CNY',100.000000,$7,$8,$9,
+            60,1,$3,NOW(),NOW()
+        )
+        "#,
+    )
+    .bind(sales_plan_id)
+    .bind(listing_id)
+    .bind(seller_id)
+    .bind(asset_id)
+    .bind(version_id)
+    .bind(delivery_mode)
+    .bind(valid_days)
+    .bind(download_limit)
+    .bind(api_call_limit)
+    .execute(pool)
+    .await
+    .expect("insert sales plan");
+
+    sqlx::query(
+        r#"
+        INSERT INTO sales_plan_versions (
+            id, sales_plan_id, version_no, listing_id, asset_id, asset_version_id,
+            name, billing_model, license_scope, delivery_mode,
+            currency, price_amount, valid_days, download_limit, api_call_limit,
+            api_rate_limit_per_minute, terms, snapshot_hash, created_by, created_at
+        ) VALUES (
+            $1,$2,1,$3,$4,$5,
+            'plan-v1','one_time'::billing_model,'download_once'::license_scope,$6::delivery_mode,
+            'CNY',100.000000,$7,$8,$9,
+            60,'{}'::jsonb,$10,$11,NOW()
+        )
+        "#,
+    )
+    .bind(sales_plan_version_id)
+    .bind(sales_plan_id)
+    .bind(listing_id)
+    .bind(asset_id)
+    .bind(version_id)
+    .bind(delivery_mode)
+    .bind(valid_days)
+    .bind(download_limit)
+    .bind(api_call_limit)
+    .bind(format!("snapshot-{}", Uuid::now_v7().as_simple()))
+    .bind(seller_id)
+    .execute(pool)
+    .await
+    .expect("insert sales plan version");
+
+    sqlx::query(
+        r#"
+        INSERT INTO orders (
+            id, order_no, buyer_id, seller_id, listing_id, sales_plan_id, sales_plan_version_id,
+            asset_id, asset_version_id, status, currency, total_amount, payable_amount,
+            listing_snapshot, sales_plan_snapshot, price_snapshot, license_terms_snapshot,
+            delivery_terms_snapshot, expires_at, paid_at, created_at, updated_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,
+            $8,$9,$10::order_status,'CNY',100.000000,100.000000,
+            $11,$12,$13,$14,
+            $15,NOW() + INTERVAL '1 day',
+            CASE WHEN $10 = 'paid' THEN NOW() ELSE NULL END,
+            NOW(),NOW()
+        )
+        "#,
+    )
+    .bind(order_id)
+    .bind(format!("ord-{}", Uuid::now_v7().as_simple()))
+    .bind(buyer_id)
+    .bind(seller_id)
+    .bind(listing_id)
+    .bind(sales_plan_id)
+    .bind(sales_plan_version_id)
+    .bind(asset_id)
+    .bind(version_id)
+    .bind(status)
+    .bind(serde_json::json!({"listing_id": listing_id, "status": "active"}))
+    .bind(serde_json::json!({"sales_plan_id": sales_plan_id, "delivery_mode": delivery_mode}))
+    .bind(serde_json::json!({"unit_price": "100.000000", "currency": "CNY"}))
+    .bind(serde_json::json!({
+        "license_scope": "download_once",
+        "valid_days": valid_days,
+        "download_limit": download_limit,
+        "api_call_limit": api_call_limit,
+        "api_rate_limit_per_minute": 60
+    }))
+    .bind(serde_json::json!({"delivery_mode": delivery_mode}))
+    .execute(pool)
+    .await
+    .expect("insert order");
+
+    sqlx::query(
+        r#"
+        INSERT INTO order_items (
+            id, order_id, listing_id, sales_plan_id, sales_plan_version_id,
+            asset_id, asset_version_id, seller_id, quantity, currency,
+            unit_price, subtotal_amount, item_snapshot, created_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,
+            $6,$7,$8,1,'CNY',
+            100.000000,100.000000,$9,NOW()
+        )
+        "#,
+    )
+    .bind(order_item_id)
+    .bind(order_id)
+    .bind(listing_id)
+    .bind(sales_plan_id)
+    .bind(sales_plan_version_id)
+    .bind(asset_id)
+    .bind(version_id)
+    .bind(seller_id)
+    .bind(serde_json::json!({"quantity": 1, "asset_version_id": version_id}))
+    .execute(pool)
+    .await
+    .expect("insert order item");
+
+    SeededOrder {
+        order_id,
+        order_item_id,
+        buyer_id,
+        seller_id,
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn order_paid_issues_license_once_idempotent() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(
+        &pool,
+        "paid",
+        "download_and_api",
+        Some(30),
+        Some(2),
+        Some(1000),
+    )
+    .await;
+
+    let source_event_id = Uuid::now_v7();
+    let issued = service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id,
+            event_id: source_event_id,
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue success");
+    assert_eq!(issued, 1);
+
+    let issued_again = service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id,
+            event_id: source_event_id,
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("idempotent");
+    assert_eq!(issued_again, 0);
+
+    let license_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(1)::bigint FROM licenses WHERE order_item_id = $1")
+            .bind(seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count licenses");
+    assert_eq!(license_count, 1);
+
+    let grant_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(1)::bigint FROM access_grants WHERE order_item_id = $1")
+            .bind(seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count grants");
+    assert_eq!(grant_count, 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn non_paid_order_does_not_issue_license() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(
+        &pool,
+        "pending_payment",
+        "download",
+        Some(30),
+        Some(2),
+        None,
+    )
+    .await;
+
+    let err = service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: None,
+            request_id: None,
+            actor_user_id: None,
+        })
+        .await
+        .expect_err("must fail for non-paid order");
+
+    assert!(matches!(err, AppLicenseError::Unprocessable(_)));
+
+    let license_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(1)::bigint FROM licenses WHERE order_id = $1")
+            .bind(seeded.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count licenses");
+    assert_eq!(license_count, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn suspend_resume_revoke_cascades_to_grants_and_tokens() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "download", Some(30), Some(3), None).await;
+    let admin_id = create_user(&pool, "admin", "license_admin").await;
+
+    let issued = service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(admin_id),
+        })
+        .await
+        .expect("issue success");
+    assert_eq!(issued, 1);
+
+    let license_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM licenses WHERE order_item_id = $1 LIMIT 1")
+            .bind(seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("license id");
+
+    let _token = service
+        .create_license_token(
+            seeded.buyer_id,
+            license_id,
+            None,
+            domain_license::LicenseTokenType::LicenseAccess,
+            vec!["download:read".to_string()],
+        )
+        .await
+        .expect("create token");
+
+    service
+        .suspend_license(
+            admin_id,
+            license_id,
+            Some("risk control".to_string()),
+            Some(Uuid::now_v7().to_string()),
+            Some(Uuid::now_v7().to_string()),
+        )
+        .await
+        .expect("suspend");
+
+    let suspended_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM access_grants WHERE license_id = $1 AND status = 'suspended'",
+    )
+    .bind(license_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count suspended grants");
+    assert!(suspended_grants >= 1);
+
+    service
+        .resume_license(
+            admin_id,
+            license_id,
+            Some("manual resume".to_string()),
+            Some(Uuid::now_v7().to_string()),
+            Some(Uuid::now_v7().to_string()),
+        )
+        .await
+        .expect("resume");
+
+    let active_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM access_grants WHERE license_id = $1 AND status = 'active'",
+    )
+    .bind(license_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count active grants");
+    assert!(active_grants >= 1);
+
+    service
+        .revoke_license(
+            admin_id,
+            license_id,
+            Some("policy breach".to_string()),
+            Some(Uuid::now_v7().to_string()),
+            Some(Uuid::now_v7().to_string()),
+        )
+        .await
+        .expect("revoke");
+
+    let revoked_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM access_grants WHERE license_id = $1 AND status = 'revoked'",
+    )
+    .bind(license_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count revoked grants");
+    assert!(revoked_grants >= 1);
+
+    let revoked_tokens: i64 = sqlx::query_scalar(
+        "SELECT COUNT(1)::bigint FROM license_tokens WHERE license_id = $1 AND status = 'revoked'",
+    )
+    .bind(license_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count revoked tokens");
+    assert!(revoked_tokens >= 1);
+
+    let _ = seeded.seller_id;
+}

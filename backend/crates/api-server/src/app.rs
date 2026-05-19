@@ -5,6 +5,7 @@ use anyhow::Context;
 use app_assets::AssetService;
 use app_auth::Mailer;
 use app_authz::DefaultAuthorizationService;
+use app_license::LicenseService;
 use app_marketplace::MarketplaceService;
 use app_payment::PaymentService;
 use axum::serve;
@@ -228,11 +229,18 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         env: config.nats.environment.clone(),
         config: config.payment.clone(),
     };
+    let license_service = LicenseService::new(
+        sqlx_pool.clone(),
+        Some(redis.clone()),
+        config.nats.environment.clone(),
+        config.license.clone(),
+    );
 
     let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service)
         .with_asset_service(asset_service)
         .with_marketplace_service(marketplace_service)
-        .with_payment_service(payment_service);
+        .with_payment_service(payment_service)
+        .with_license_service(license_service);
 
     let app = build_router(state.clone());
     let addr: SocketAddr = config

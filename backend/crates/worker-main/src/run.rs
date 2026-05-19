@@ -46,6 +46,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use crate::{
     assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
     authz_handler::AuthzCacheInvalidationHandler,
+    license_handler::LicenseIssuerHandler,
     review_notification_handler::{
         EmailOutboxDispatcher, EmailSendRequestedHandler, ReviewNotificationHandler,
     },
@@ -53,6 +54,7 @@ use crate::{
 use anyhow::Context;
 use app_assets::ObjectStorage;
 use app_auth::Mailer;
+use app_license::LicenseService;
 use app_payment::PaymentService;
 use app_worker::{
     AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
@@ -224,6 +226,7 @@ pub async fn run_embedded(
     let mut registry = build_handler_registry_state(
         pool.clone(),
         env.clone(),
+        config.license.clone(),
         storage,
         iceberg,
         query_engine,
@@ -344,6 +347,7 @@ pub async fn run_embedded(
     };
 
     let mut shutdown_rx_loop = shutdown_rx.clone();
+    let license_service = registry.license_service.clone();
     let payment_service = PaymentService {
         pool: pool.clone(),
         redis: registry.redis_state.as_deref().cloned(),
@@ -399,6 +403,12 @@ pub async fn run_embedded(
             }
             if let Err(e) = payment_service.process_payment_reconcile_once(100).await {
                 error!(error=?e, "payment reconcile worker iteration failed");
+            }
+            if config.license.enabled
+                && let Some(license_service) = &license_service
+                && let Err(e) = license_service.process_expired_licenses_once(100).await
+            {
+                error!(error=?e, "license expiry worker iteration failed");
             }
         }
 
@@ -480,6 +490,7 @@ struct HandlerRegistryState {
     registry: HandlerRegistry,
     email_dispatcher: Option<EmailOutboxDispatcher>,
     redis_state: Option<Arc<infra_redis::RedisState>>,
+    license_service: Option<Arc<LicenseService>>,
 }
 
 impl std::ops::Deref for HandlerRegistryState {
@@ -500,6 +511,7 @@ impl std::ops::DerefMut for HandlerRegistryState {
 fn build_handler_registry_state(
     pool: sqlx::PgPool,
     env: String,
+    license_config: infra_config::LicenseConfig,
     storage: Arc<dyn ObjectStorage>,
     iceberg: Arc<dyn IcebergRegistrar>,
     query_engine: Arc<ClickHouseQueryEngine>,
@@ -509,6 +521,15 @@ fn build_handler_registry_state(
     redis_state: Option<Arc<infra_redis::RedisState>>,
 ) -> anyhow::Result<HandlerRegistryState> {
     let mut registry = HandlerRegistry::default();
+    let license_service = Arc::new(LicenseService::new(
+        pool.clone(),
+        redis_state.as_deref().cloned(),
+        env.clone(),
+        license_config,
+    ));
+    registry
+        .register(Arc::new(LicenseIssuerHandler::new(license_service.clone())))
+        .map_err(anyhow::Error::msg)?;
     let email_dispatcher = EmailOutboxDispatcher::new(pool.clone(), mailer, redis_state.clone());
     registry
         .register(Arc::new(EmailSendRequestedHandler::new(
@@ -549,6 +570,7 @@ fn build_handler_registry_state(
         registry,
         email_dispatcher: Some(email_dispatcher),
         redis_state,
+        license_service: Some(license_service),
     })
 }
 
@@ -563,6 +585,9 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.authz.>"),
         format!("hermes.{env}.order.>"),
         format!("hermes.{env}.payment.>"),
+        format!("hermes.{env}.license.>"),
+        format!("hermes.{env}.access_grant.>"),
+        format!("hermes.{env}.license_token.>"),
     ]
 }
 
@@ -616,6 +641,13 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             filter_subject: format!("hermes.{env}.authz.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(30),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "license-worker".to_string(),
+            filter_subject: format!("hermes.{env}.order.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
         },
     ]
 }
@@ -724,11 +756,11 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let subjects = default_event_subjects(env);
-        assert_eq!(subjects.len(), 9);
+        assert_eq!(subjects.len(), 12);
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);
-        assert_eq!(consumers.len(), 7);
+        assert_eq!(consumers.len(), 8);
         assert!(
             consumers
                 .iter()

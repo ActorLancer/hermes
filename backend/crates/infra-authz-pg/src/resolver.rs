@@ -30,6 +30,9 @@ impl ResourceResolver for DatabaseResourceResolver {
             ResourceKind::Revenue => self.resolve_revenue(resource_id).await,
             ResourceKind::AssetFile => self.resolve_asset_file(resource_id).await,
             ResourceKind::QualityProfile => self.resolve_quality_profile(resource_id).await,
+            ResourceKind::License => self.resolve_license(resource_id).await,
+            ResourceKind::AccessGrant => self.resolve_access_grant(resource_id).await,
+            ResourceKind::LicenseToken => self.resolve_license_token(resource_id).await,
             ResourceKind::Admin
             | ResourceKind::ReviewTask
             | ResourceKind::Notification
@@ -327,6 +330,83 @@ impl DatabaseResourceResolver {
             status: Some(status),
             sensitivity,
             metadata: serde_json::json!({"visibility": visibility}),
+        })
+    }
+
+    async fn resolve_license(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT buyer_id, seller_id, status::text AS status
+            FROM licenses
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let buyer_id: Uuid = row.get("buyer_id");
+        let seller_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::License,
+            id: Some(id),
+            owner_user_id: Some(buyer_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({ "buyer_id": buyer_id, "seller_id": seller_id }),
+        })
+    }
+
+    async fn resolve_access_grant(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT buyer_id, seller_id, status::text AS status
+            FROM access_grants
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let buyer_id: Uuid = row.get("buyer_id");
+        let seller_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::AccessGrant,
+            id: Some(id),
+            owner_user_id: Some(buyer_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({ "buyer_id": buyer_id, "seller_id": seller_id }),
+        })
+    }
+
+    async fn resolve_license_token(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT buyer_id, status::text AS status
+            FROM license_tokens
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let buyer_id: Uuid = row.get("buyer_id");
+        let status: String = row.get("status");
+        Ok(ResourceContext {
+            kind: ResourceKind::LicenseToken,
+            id: Some(id),
+            owner_user_id: Some(buyer_id),
+            status: Some(status),
+            sensitivity: ResourceSensitivity::PrivateMetadata,
+            metadata: serde_json::json!({ "buyer_id": buyer_id }),
         })
     }
 

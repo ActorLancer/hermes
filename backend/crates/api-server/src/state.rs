@@ -3,6 +3,7 @@ use std::sync::Arc;
 use app_assets::AssetService;
 use app_auth::AuthService;
 use app_authz::DefaultAuthorizationService;
+use app_license::LicenseService;
 use app_marketplace::MarketplaceService;
 use app_payment::PaymentService;
 use infra_config::AppConfig;
@@ -19,6 +20,7 @@ pub struct AppState {
     pub asset_service: Option<Arc<AssetService>>,
     pub marketplace_service: Option<Arc<MarketplaceService>>,
     pub payment_service: Option<Arc<PaymentService>>,
+    pub license_service: Option<Arc<LicenseService>>,
 }
 
 impl AppState {
@@ -38,6 +40,7 @@ impl AppState {
             asset_service: None,
             marketplace_service: None,
             payment_service: None,
+            license_service: None,
         }
     }
 
@@ -53,6 +56,11 @@ impl AppState {
 
     pub fn with_payment_service(mut self, payment_service: PaymentService) -> Self {
         self.payment_service = Some(Arc::new(payment_service));
+        self
+    }
+
+    pub fn with_license_service(mut self, license_service: LicenseService) -> Self {
+        self.license_service = Some(Arc::new(license_service));
         self
     }
 }

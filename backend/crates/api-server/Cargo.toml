@@ -14,8 +14,10 @@ app-auth = { path = "../app-auth" }
 app-assets = { path = "../app-assets" }
 app-marketplace = { path = "../app-marketplace" }
 app-payment = { path = "../app-payment" }
+app-license = { path = "../app-license" }
 app-authz = { path = "../app-authz" }
 domain-authz = { path = "../domain-authz" }
+domain-license = { path = "../domain-license" }
 infra-auth = { path = "../infra-auth" }
 infra-mail = { path = "../infra-mail" }
 infra-captcha = { path = "../infra-captcha" }

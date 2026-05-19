@@ -46,6 +46,9 @@ impl PgAuthzRepository {
             "quality_profile" => Ok(ResourceKind::QualityProfile),
             "review_task" => Ok(ResourceKind::ReviewTask),
             "notification" => Ok(ResourceKind::Notification),
+            "license" => Ok(ResourceKind::License),
+            "access_grant" => Ok(ResourceKind::AccessGrant),
+            "license_token" => Ok(ResourceKind::LicenseToken),
             "authz" => Ok(ResourceKind::Authz),
             "audit" => Ok(ResourceKind::Audit),
             _ => Err(AuthzError::RepositoryError(format!(
