@@ -282,6 +282,18 @@ struct GatewayEntry {
     allowed_ip_cidrs: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ApiKeyAuthCacheEntry {
+    key_id: Uuid,
+    buyer_id: Uuid,
+    grant_id: Uuid,
+    license_id: Uuid,
+    expires_at: Option<OffsetDateTime>,
+    license_revocation_version: i64,
+    grant_revocation_version: i64,
+    api_key_revocation_version: i64,
+}
+
 #[derive(Clone)]
 pub struct LicenseService {
     pub pool: PgPool,
@@ -2483,7 +2495,7 @@ impl LicenseService {
             }
             "active" => {
                 sqlx::query(
-                    "UPDATE licenses SET status='active', suspended_at=NULL, suspended_by=NULL, suspend_reason=NULL, updated_at=NOW() WHERE id=$1",
+                    "UPDATE licenses SET status='active', issued_at=COALESCE(issued_at, NOW()), suspended_at=NULL, suspended_by=NULL, suspend_reason=NULL, updated_at=NOW() WHERE id=$1",
                 )
                 .bind(license_id)
                 .execute(&mut *tx)
@@ -2559,7 +2571,7 @@ impl LicenseService {
         }
 
         tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
-        if to_status == "suspended" {
+        if to_status == "suspended" || to_status == "active" {
             self.bump_revocation_version_cache(license_id).await;
         }
         self.invalidate_for_license(license_id, buyer_id).await;
@@ -2719,9 +2731,8 @@ impl LicenseService {
         .await?;
 
         tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
-        if to_status == "suspended" || to_status == "revoked" {
-            self.invalidate_for_license(license_id, buyer_id).await;
-        }
+        self.bump_grant_revocation_version_cache(grant_id).await;
+        self.invalidate_for_license(license_id, buyer_id).await;
         self.get_access_grant_admin(grant_id).await
     }
 
@@ -2756,6 +2767,7 @@ impl LicenseService {
                 .cleanup_runtime_keys(&[
                     &format!("buyer:{buyer_id}:licenses:*"),
                     "access:grant_check:*",
+                    "access:api_key:auth:*",
                     "license:token:introspect:*",
                 ])
                 .await;
@@ -2771,6 +2783,75 @@ impl LicenseService {
                 )
                 .await;
         }
+    }
+
+    async fn bump_grant_revocation_version_cache(&self, grant_id: Uuid) {
+        if let Some(redis) = &self.redis {
+            let _ = redis
+                .incr_with_ttl(
+                    &self.grant_revocation_version_key(grant_id),
+                    Duration::from_secs(60 * 60 * 24 * 30),
+                )
+                .await;
+        }
+    }
+
+    async fn bump_api_access_key_revocation_version_cache(&self, key_id: Uuid) {
+        if let Some(redis) = &self.redis {
+            let _ = redis
+                .incr_with_ttl(
+                    &self.api_access_key_revocation_version_key(key_id),
+                    Duration::from_secs(60 * 60 * 24 * 30),
+                )
+                .await;
+        }
+    }
+
+    async fn invalidate_api_key_auth_cache_by_hash(&self, key_hash: &str) {
+        if let Some(redis) = &self.redis {
+            let _ = redis
+                .del(&self.api_key_auth_cache_key_by_hash(key_hash))
+                .await;
+        }
+    }
+
+    async fn read_cache_version(&self, redis: &RedisState, key: &str) -> i64 {
+        if let Ok(Some(raw)) = redis.get_string(key).await
+            && let Ok(version) = raw.parse::<i64>()
+        {
+            return version;
+        }
+        0
+    }
+
+    async fn is_api_key_cache_entry_valid(
+        &self,
+        redis: &RedisState,
+        cache: &ApiKeyAuthCacheEntry,
+    ) -> bool {
+        let now = OffsetDateTime::now_utc();
+        if cache.expires_at.is_some_and(|v| now >= v) {
+            return false;
+        }
+        let license_version = self
+            .read_cache_version(redis, &self.revocation_version_key(cache.license_id))
+            .await;
+        if license_version != cache.license_revocation_version {
+            return false;
+        }
+        let grant_version = self
+            .read_cache_version(redis, &self.grant_revocation_version_key(cache.grant_id))
+            .await;
+        if grant_version != cache.grant_revocation_version {
+            return false;
+        }
+        let api_key_version = self
+            .read_cache_version(
+                redis,
+                &self.api_access_key_revocation_version_key(cache.key_id),
+            )
+            .await;
+        api_key_version == cache.api_key_revocation_version
     }
 
     async fn invalidate_token_introspection_cache(&self, token_id: Uuid) {
@@ -2825,6 +2906,18 @@ impl LicenseService {
 
     fn revocation_version_key(&self, license_id: Uuid) -> String {
         format!("license:{license_id}:revocation_version")
+    }
+
+    fn grant_revocation_version_key(&self, grant_id: Uuid) -> String {
+        format!("access_grant:{grant_id}:revocation_version")
+    }
+
+    fn api_access_key_revocation_version_key(&self, key_id: Uuid) -> String {
+        format!("api_access_key:{key_id}:revocation_version")
+    }
+
+    fn api_key_auth_cache_key_by_hash(&self, key_hash: &str) -> String {
+        format!("access:api_key:auth:{key_hash}")
     }
 
     fn generate_raw_token(&self) -> String {
@@ -3868,17 +3961,25 @@ impl LicenseService {
         key_id: Uuid,
     ) -> AppLicenseResult<()> {
         let updated = sqlx::query(
-            "UPDATE api_access_keys SET status='revoked', revoked_at=NOW() WHERE id=$1 AND grant_id=$2 AND buyer_id=$3 AND status='active'",
+            "UPDATE api_access_keys SET status='revoked', revoked_at=NOW() WHERE id=$1 AND grant_id=$2 AND buyer_id=$3 AND status='active' RETURNING key_hash",
         )
         .bind(key_id)
         .bind(grant_id)
         .bind(buyer_id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
-        if updated.rows_affected() == 0 {
+        let row = if let Some(row) = updated {
+            row
+        } else {
             return Err(AppLicenseError::NotFound);
-        }
+        };
+        let key_hash: String = row
+            .try_get("key_hash")
+            .map_err(|_| AppLicenseError::Internal)?;
+        self.bump_api_access_key_revocation_version_cache(key_id)
+            .await;
+        self.invalidate_api_key_auth_cache_by_hash(&key_hash).await;
         Ok(())
     }
 
@@ -4126,16 +4227,27 @@ impl LicenseService {
 
     async fn lookup_api_key(&self, raw_api_key: &str) -> AppLicenseResult<(Uuid, Uuid, Uuid)> {
         let key_hash = self.hash_token(raw_api_key)?;
+        let cache_key = self.api_key_auth_cache_key_by_hash(&key_hash);
+        if let Some(redis) = &self.redis
+            && let Ok(Some(cached)) = redis.get_json::<ApiKeyAuthCacheEntry>(&cache_key).await
+        {
+            if self.is_api_key_cache_entry_valid(redis, &cached).await {
+                return Ok((cached.key_id, cached.buyer_id, cached.grant_id));
+            }
+            let _ = redis.del(&cache_key).await;
+        }
+
         let prefix = raw_api_key
             .split('.')
             .next()
             .ok_or(AppLicenseError::Unauthorized)?
             .to_string();
         let rows = sqlx::query(
-            r#"SELECT id, grant_id, buyer_id, key_hash, status, expires_at
-               FROM api_access_keys
-               WHERE key_prefix = $1
-               ORDER BY created_at DESC"#,
+            r#"SELECT k.id, k.grant_id, k.buyer_id, k.key_hash, k.status, k.expires_at, g.license_id
+               FROM api_access_keys k
+               JOIN access_grants g ON g.id = k.grant_id
+               WHERE k.key_prefix = $1
+               ORDER BY k.created_at DESC"#,
         )
         .bind(prefix)
         .fetch_all(&self.pool)
@@ -4171,6 +4283,33 @@ impl LicenseService {
                 let buyer_id: Uuid = row
                     .try_get("buyer_id")
                     .map_err(|_| AppLicenseError::Internal)?;
+                let license_id: Uuid = row
+                    .try_get("license_id")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                if let Some(redis) = &self.redis {
+                    let license_revocation_version = self
+                        .read_cache_version(redis, &self.revocation_version_key(license_id))
+                        .await;
+                    let grant_revocation_version = self
+                        .read_cache_version(redis, &self.grant_revocation_version_key(grant_id))
+                        .await;
+                    let api_key_revocation_version = self
+                        .read_cache_version(redis, &self.api_access_key_revocation_version_key(id))
+                        .await;
+                    let cache = ApiKeyAuthCacheEntry {
+                        key_id: id,
+                        buyer_id,
+                        grant_id,
+                        license_id,
+                        expires_at,
+                        license_revocation_version,
+                        grant_revocation_version,
+                        api_key_revocation_version,
+                    };
+                    let _ = redis
+                        .set_json_ex(&cache_key, &cache, Duration::from_secs(30))
+                        .await;
+                }
                 return Ok((id, buyer_id, grant_id));
             }
         }
@@ -4401,6 +4540,9 @@ impl LicenseService {
             return Ok(true);
         }
         let max_calls = max_calls.unwrap_or(0);
+        if max_calls <= 0 {
+            return Ok(false);
+        }
         let key = format!(
             "hermes:{}:quota:api_call:{}:{}",
             self.env, grant_id, entitlement_id
@@ -4408,15 +4550,15 @@ impl LicenseService {
         let ttl = Duration::from_secs(24 * 60 * 60);
 
         if let Some(redis) = &self.redis {
-            let current = redis
-                .incr_with_ttl(&key, ttl)
-                .await
-                .map_err(|_| AppLicenseError::Internal)?;
-            let effective_used = used_calls + current - 1;
-            if effective_used >= max_calls {
+            let remaining_budget = max_calls - used_calls;
+            if remaining_budget <= 0 {
                 return Ok(false);
             }
-            return Ok(true);
+            let (allowed, _remaining) = redis
+                .reserve_quota_with_ttl(&key, ttl, remaining_budget)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            return Ok(allowed);
         }
 
         let updated = sqlx::query(
@@ -4439,13 +4581,10 @@ impl LicenseService {
                 "hermes:{}:quota:api_call:{}:{}",
                 self.env, grant_id, entitlement_id
             );
-            let current = redis
-                .decr(&key)
+            redis
+                .release_quota_floor_zero(&key)
                 .await
                 .map_err(|_| AppLicenseError::Internal)?;
-            if current < 0 {
-                let _ = redis.set_string(&key, "0").await;
-            }
         }
         Ok(())
     }
@@ -4461,21 +4600,24 @@ impl LicenseService {
             return Ok(true);
         }
         let max_downloads = max_downloads.unwrap_or(0);
+        if max_downloads <= 0 {
+            return Ok(false);
+        }
         let key = format!(
             "hermes:{}:quota:download:{}:{}",
             self.env, grant_id, entitlement_id
         );
         let ttl = Duration::from_secs(24 * 60 * 60);
         if let Some(redis) = &self.redis {
-            let current = redis
-                .incr_with_ttl(&key, ttl)
-                .await
-                .map_err(|_| AppLicenseError::Internal)?;
-            let effective_used = used_downloads + current - 1;
-            if effective_used >= max_downloads {
+            let remaining_budget = max_downloads - used_downloads;
+            if remaining_budget <= 0 {
                 return Ok(false);
             }
-            return Ok(true);
+            let (allowed, _remaining) = redis
+                .reserve_quota_with_ttl(&key, ttl, remaining_budget)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            return Ok(allowed);
         }
         let updated = sqlx::query(
             "UPDATE download_entitlements SET used_downloads = used_downloads + 1, updated_at=NOW() WHERE id=$1 AND (max_downloads IS NULL OR used_downloads < max_downloads) RETURNING id",

@@ -1,8 +1,24 @@
 # tbox configuration
 output_format: json
 request_delay_seconds: 10
-qq_accounts:
-    - email: "1507964109@qq.com"
-      auth_code: "rmmijwjqpkmggegg"
-    - email: "2756865549@qq.com"
-      auth_code: "rnegccsvrasudcce"
+
+mail_accounts:
+  - provider: "qq"
+    email: "1507964109@qq.com"
+    auth_code: "replace-with-qq-auth-code"
+
+  - provider: "outlook"
+    email: "your-outlook@outlook.com"
+    auth_code: "replace-with-outlook-app-password-or-token"
+    auto_infer_provider: true
+
+  - provider: "163"
+    email: "your-account@163.com"
+    auth_code: "replace-with-163-auth-code"
+
+  - provider: "zoho"
+    email: "your-account@zoho.eu"
+    auth_code: "replace-with-zoho-auth-code"
+    region: "eu"
+    # Optional: if set, this host has highest priority.
+    # imap_host_override: "imap.zoho.eu"

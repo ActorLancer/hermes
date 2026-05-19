@@ -1,12 +1,19 @@
 use app_license::{AppLicenseError, LicenseService, OrderPaidEvent};
+use hmac::{Hmac, Mac};
 use infra_config::AppConfig;
 use infra_db::{connect_database, run_migrations};
+use infra_redis::{RedisState, connect_redis};
+use secrecy::ExposeSecret;
+use serde::Serialize;
 use serial_test::serial;
+use sha2::Sha256;
 use sqlx::{Error as SqlxError, PgPool};
+use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 static TEST_DB_MIGRATIONS: OnceCell<()> = OnceCell::const_new();
+type HmacSha256 = Hmac<Sha256>;
 
 fn assert_constraint_violation(err: SqlxError, constraint_name: &str) {
     match err {
@@ -43,6 +50,29 @@ async fn setup() -> (PgPool, LicenseService, AppConfig) {
     (pool, service, cfg)
 }
 
+async fn setup_with_redis() -> (PgPool, LicenseService, AppConfig, RedisState) {
+    let cfg = AppConfig::load().expect("config load");
+    let db = connect_database(&cfg.database).await.expect("db connect");
+    TEST_DB_MIGRATIONS
+        .get_or_init(|| async {
+            run_migrations(&db.orm).await.expect("run migrations");
+        })
+        .await;
+
+    let pool = db.sqlx.expect("sqlx pool");
+    let redis = connect_redis(&cfg.redis)
+        .await
+        .expect("connect redis")
+        .expect("redis enabled");
+    let service = LicenseService::new(
+        pool.clone(),
+        Some(redis.clone()),
+        cfg.nats.environment.clone(),
+        cfg.license.clone(),
+    );
+    (pool, service, cfg, redis)
+}
+
 async fn create_user(pool: &PgPool, role: &str, label: &str) -> Uuid {
     let id = Uuid::now_v7();
     let username = format!("{label}_{}", id.as_simple());
@@ -71,6 +101,12 @@ fn issue_advisory_lock_key(order_id: Uuid) -> i64 {
     let mut key_bytes = [0_u8; 8];
     key_bytes.copy_from_slice(&order_id.as_bytes()[..8]);
     i64::from_be_bytes(key_bytes)
+}
+
+fn hash_api_key(pepper: &str, raw_key: &str) -> String {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(pepper.as_bytes()).expect("valid pepper");
+    mac.update(raw_key.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 struct SeededOrder {
@@ -427,6 +463,14 @@ async fn order_paid_issues_license_once_idempotent() {
             .await
             .expect("count grants");
     assert_eq!(grant_count, 2);
+
+    let issued_at: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT issued_at FROM licenses WHERE order_item_id = $1 LIMIT 1")
+            .bind(seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("license issued_at");
+    assert!(issued_at.is_some(), "active license must have issued_at");
 }
 
 #[tokio::test]
@@ -492,6 +536,12 @@ async fn suspend_resume_revoke_cascades_to_grants_and_tokens() {
             .fetch_one(&pool)
             .await
             .expect("license id");
+    let issued_at_before_suspend: OffsetDateTime =
+        sqlx::query_scalar("SELECT issued_at FROM licenses WHERE id = $1")
+            .bind(license_id)
+            .fetch_one(&pool)
+            .await
+            .expect("issued_at before suspend");
 
     let _token = service
         .create_license_token(
@@ -543,6 +593,17 @@ async fn suspend_resume_revoke_cascades_to_grants_and_tokens() {
     .await
     .expect("count active grants");
     assert!(active_grants >= 1);
+
+    let issued_at_after_resume: OffsetDateTime =
+        sqlx::query_scalar("SELECT issued_at FROM licenses WHERE id = $1")
+            .bind(license_id)
+            .fetch_one(&pool)
+            .await
+            .expect("issued_at after resume");
+    assert_eq!(
+        issued_at_after_resume, issued_at_before_suspend,
+        "resume should not overwrite original issued_at"
+    );
 
     service
         .revoke_license(
@@ -915,4 +976,103 @@ async fn issue_from_order_paid_uses_postgres_advisory_lock_when_redis_missing() 
     assert_eq!(issued, 0);
 
     blocker_tx.rollback().await.expect("rollback lock tx");
+}
+
+#[derive(Debug, Serialize)]
+struct ApiKeyAuthCacheEntryFixture {
+    key_id: Uuid,
+    buyer_id: Uuid,
+    grant_id: Uuid,
+    license_id: Uuid,
+    expires_at: Option<OffsetDateTime>,
+    license_revocation_version: i64,
+    grant_revocation_version: i64,
+    api_key_revocation_version: i64,
+}
+
+#[tokio::test]
+#[serial]
+async fn revoked_api_key_cannot_bypass_auth_with_stale_cache_entry() {
+    let (pool, service, cfg, redis) = setup_with_redis().await;
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(100)).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let (grant_id, license_id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT id, license_id FROM access_grants WHERE order_item_id = $1 AND grant_type = 'api'::access_grant_type LIMIT 1",
+    )
+    .bind(seeded.order_item_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch api grant");
+
+    let created = service
+        .create_api_access_key(seeded.buyer_id, grant_id, "k1".to_string(), None)
+        .await
+        .expect("create api key");
+    let key_hash = hash_api_key(cfg.license.token.pepper.expose_secret(), &created.key);
+
+    service
+        .revoke_api_access_key(seeded.buyer_id, grant_id, created.id)
+        .await
+        .expect("revoke api key");
+
+    let key_rev_key = format!("api_access_key:{}:revocation_version", created.id);
+    let key_rev = redis
+        .get_string(&key_rev_key)
+        .await
+        .expect("read key version")
+        .expect("key version exists")
+        .parse::<i64>()
+        .expect("key version integer");
+    assert!(key_rev >= 1);
+
+    let cache_key = format!("access:api_key:auth:{key_hash}");
+    let stale = ApiKeyAuthCacheEntryFixture {
+        key_id: created.id,
+        buyer_id: seeded.buyer_id,
+        grant_id,
+        license_id,
+        expires_at: None,
+        license_revocation_version: 0,
+        grant_revocation_version: 0,
+        api_key_revocation_version: 0,
+    };
+    redis
+        .set_json(&cache_key, &stale)
+        .await
+        .expect("seed stale auth cache");
+
+    let err = service
+        .invoke_gateway(
+            &created.key,
+            app_license::GatewayInvokeInput {
+                endpoint_key: "test_hosted".to_string(),
+                method: "POST".to_string(),
+                query: serde_json::json!({}),
+                body: serde_json::json!({}),
+                request_ip: None,
+                user_agent: None,
+                request_id: Some(Uuid::now_v7().to_string()),
+            },
+        )
+        .await
+        .expect_err("revoked key must be rejected");
+    assert!(matches!(err, AppLicenseError::Unauthorized));
+
+    let cached = redis
+        .get_string(&cache_key)
+        .await
+        .expect("read cache after auth");
+    assert!(cached.is_none(), "stale cache should be evicted");
 }

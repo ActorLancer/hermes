@@ -14,13 +14,10 @@ import (
 	gomail "github.com/emersion/go-message/mail"
 
 	"hermes/services-go/tbox/internal/config"
+	"hermes/services-go/tbox/internal/mail"
 )
 
-const (
-	qqIMAPAddr = "imap.qq.com:993"
-)
-
-// Client wraps QQ IMAP operations.
+// Client wraps IMAP operations across multiple providers.
 type Client struct {
 	cfg    *config.Config
 	dialer func(addr string, tlsConfig *tls.Config) (imapConn, error)
@@ -54,28 +51,43 @@ func New(cfg *config.Config) *Client {
 	}
 }
 
-// GetLatestEmail returns the most recent email in the QQ inbox.
-func (c *Client) GetLatestEmail(qqEmail string) (*EmailInfo, error) {
+// GetLatestEmail returns the most recent email in the configured inbox.
+func (c *Client) GetLatestEmail(email string) (*EmailInfo, error) {
 	if c.cfg == nil {
 		return nil, fmt.Errorf("config is not initialized")
 	}
 
-	account, err := c.cfg.FindQQAccount(qqEmail)
+	account, err := c.cfg.FindMailAccount(email)
 	if err != nil {
 		return nil, err
+	}
+	settings, err := mail.ResolveConnectionSettings(mail.AccountConfig{
+		Provider:          account.Provider,
+		Email:             account.Email,
+		Region:            account.Region,
+		IMAPHostOverride:  account.IMAPHostOverride,
+		AutoInferProvider: account.AutoInferProvider,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("resolve provider settings for %s: %w", account.Email, err)
 	}
 
 	if c.sleep != nil {
 		c.sleep(time.Duration(c.cfg.RequestDelaySeconds) * time.Second)
 	}
 
-	conn, err := c.dialer(qqIMAPAddr, &tls.Config{ServerName: "imap.qq.com"})
+	conn, err := c.dialer(settings.IMAPAddress(), &tls.Config{ServerName: settings.TLSServerName})
 	if err != nil {
-		return nil, fmt.Errorf("connect qq imap: %w", err)
+		return nil, fmt.Errorf("connect %s imap (%s): %w", settings.Provider, settings.IMAPAddress(), err)
 	}
 	defer conn.Logout()
 
-	if err := conn.Login(account.Email, account.AuthCode); err != nil {
+	credentials, err := mail.StrategyForMode(settings.AuthMode).Build(account.Email, account.AuthCode)
+	if err != nil {
+		return nil, fmt.Errorf("prepare auth for provider %s: %w", settings.Provider, err)
+	}
+
+	if err := conn.Login(credentials.Username, credentials.Secret); err != nil {
 		return nil, fmt.Errorf("imap login failed for %s: %w", account.Email, err)
 	}
 
@@ -84,7 +96,7 @@ func (c *Client) GetLatestEmail(qqEmail string) (*EmailInfo, error) {
 		return nil, fmt.Errorf("select inbox: %w", err)
 	}
 	if mbox.Messages == 0 {
-		return nil, fmt.Errorf("no emails found in qq inbox %s", account.Email)
+		return nil, fmt.Errorf("no emails found in inbox %s", account.Email)
 	}
 
 	seqset := new(imap.SeqSet)

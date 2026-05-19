@@ -44,7 +44,9 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use crate::{
+    access_events_handler::AccessEventsHandler,
     assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
+    audit_handler::AuditAppendHandler,
     authz_handler::AuthzCacheInvalidationHandler,
     license_handler::LicenseIssuerHandler,
     review_notification_handler::{
@@ -57,10 +59,9 @@ use app_auth::Mailer;
 use app_license::LicenseService;
 use app_payment::PaymentService;
 use app_worker::{
-    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, ConsumerRuntimeConfig,
-    FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig,
-    QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once, run_dlq_watcher_once,
-    run_relay_loop_once,
+    ChainAnchorRequestedHandler, ConsumerRuntimeConfig, FileScanRequestedHandler, HandlerRegistry,
+    JS_ADVISORY_SUBJECT, OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics,
+    run_consumer_loop_once, run_dlq_watcher_once, run_relay_loop_once,
 };
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
@@ -641,7 +642,7 @@ fn build_handler_registry_state(
         )))
         .map_err(anyhow::Error::msg)?;
     registry
-        .register(Arc::new(AuditAppendRequestedHandler::default()))
+        .register(Arc::new(AuditAppendHandler::new(pool.clone())))
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(ChainAnchorRequestedHandler::default()))
@@ -651,6 +652,13 @@ fn build_handler_registry_state(
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(FileScanRequestedHandler::default()))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(AccessEventsHandler::new(
+            pool.clone(),
+            redis_state.clone(),
+            env.clone(),
+        )))
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(DataAssetFileUploadedHandler::new(
@@ -685,6 +693,7 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.license.>"),
         format!("hermes.{env}.access_grant.>"),
         format!("hermes.{env}.license_token.>"),
+        format!("hermes.{env}.gateway.>"),
     ]
 }
 
@@ -743,6 +752,34 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             stream: stream.to_string(),
             durable_name: "license-worker".to_string(),
             filter_subject: format!("hermes.{env}.order.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "license-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.license.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "access-grant-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.access_grant.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "license-token-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.license_token.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "gateway-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.gateway.>"),
             max_deliver: 10,
             ack_wait: Duration::from_secs(120),
         },
@@ -862,25 +899,32 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let subjects = default_event_subjects(env);
-        assert_eq!(subjects.len(), 12);
+        assert_eq!(subjects.len(), 13);
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);
-        assert_eq!(consumers.len(), 8);
+        assert_eq!(consumers.len(), 12);
         assert!(
             consumers
                 .iter()
                 .all(|c| c.stream == stream && c.filter_subject.starts_with("hermes.itest."))
         );
+        let names: std::collections::HashSet<&str> =
+            consumers.iter().map(|c| c.durable_name.as_str()).collect();
+        assert!(names.contains("license-events-worker"));
+        assert!(names.contains("access-grant-events-worker"));
+        assert!(names.contains("license-token-events-worker"));
+        assert!(names.contains("gateway-events-worker"));
     }
 
-    #[test]
-    fn default_registry_contract_subjects_match() {
+    #[tokio::test]
+    async fn default_registry_contract_subjects_match() {
         let mut registry = HandlerRegistry::default();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/worker_main_registry_test")
+            .expect("lazy pool");
         registry
-            .register(std::sync::Arc::new(
-                super::AuditAppendRequestedHandler::default(),
-            ))
+            .register(std::sync::Arc::new(super::AuditAppendHandler::new(pool)))
             .expect("register audit");
         registry
             .register(std::sync::Arc::new(

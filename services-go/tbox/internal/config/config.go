@@ -6,18 +6,24 @@ import (
 	"path/filepath"
 	"strings"
 
+	"hermes/services-go/tbox/internal/mail"
+
 	"github.com/spf13/viper"
 )
 
-type QQAccount struct {
-	Email    string `mapstructure:"email"`
-	AuthCode string `mapstructure:"auth_code"`
+type MailAccount struct {
+	Provider          string `mapstructure:"provider"`
+	Email             string `mapstructure:"email"`
+	AuthCode          string `mapstructure:"auth_code"`
+	Region            string `mapstructure:"region"`
+	IMAPHostOverride  string `mapstructure:"imap_host_override"`
+	AutoInferProvider bool   `mapstructure:"auto_infer_provider"`
 }
 
 type Config struct {
-	OutputFormat        string      `mapstructure:"output_format"`
-	RequestDelaySeconds int         `mapstructure:"request_delay_seconds"`
-	QQAccounts          []QQAccount `mapstructure:"qq_accounts"`
+	OutputFormat        string        `mapstructure:"output_format"`
+	RequestDelaySeconds int           `mapstructure:"request_delay_seconds"`
+	MailAccounts        []MailAccount `mapstructure:"mail_accounts"`
 }
 
 func Load(cfgFile string) (*Config, error) {
@@ -90,29 +96,81 @@ func Load(cfgFile string) (*Config, error) {
 		cfg.RequestDelaySeconds = 10
 	}
 
-	for i := range cfg.QQAccounts {
-		cfg.QQAccounts[i].Email = strings.ToLower(strings.TrimSpace(cfg.QQAccounts[i].Email))
-		cfg.QQAccounts[i].AuthCode = strings.TrimSpace(cfg.QQAccounts[i].AuthCode)
+	for i := range cfg.MailAccounts {
+		cfg.MailAccounts[i].Provider = strings.ToLower(strings.TrimSpace(cfg.MailAccounts[i].Provider))
+		cfg.MailAccounts[i].Email = strings.ToLower(strings.TrimSpace(cfg.MailAccounts[i].Email))
+		cfg.MailAccounts[i].AuthCode = strings.TrimSpace(cfg.MailAccounts[i].AuthCode)
+		cfg.MailAccounts[i].Region = strings.ToLower(strings.TrimSpace(cfg.MailAccounts[i].Region))
+		cfg.MailAccounts[i].IMAPHostOverride = strings.ToLower(strings.TrimSpace(cfg.MailAccounts[i].IMAPHostOverride))
+		if cfg.MailAccounts[i].Provider == "" && cfg.MailAccounts[i].AutoInferProvider {
+			if inferred, ok := mail.InferProviderByEmail(cfg.MailAccounts[i].Email); ok {
+				cfg.MailAccounts[i].Provider = string(inferred)
+			}
+		}
+	}
+	seen := make(map[string]struct{}, len(cfg.MailAccounts))
+	for _, account := range cfg.MailAccounts {
+		if err := validateAccount(account); err != nil {
+			return nil, err
+		}
+		if _, exists := seen[account.Email]; exists {
+			return nil, fmt.Errorf("duplicate mail account %s in config", account.Email)
+		}
+		seen[account.Email] = struct{}{}
 	}
 
 	return &cfg, nil
 }
 
-func (c *Config) FindQQAccount(email string) (*QQAccount, error) {
+func (c *Config) FindMailAccount(email string) (*MailAccount, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
-		return nil, fmt.Errorf("qq email address is required")
+		return nil, fmt.Errorf("email address is required")
 	}
 
-	for i := range c.QQAccounts {
-		account := &c.QQAccounts[i]
+	for i := range c.MailAccounts {
+		account := &c.MailAccounts[i]
 		if account.Email == email {
-			if account.AuthCode == "" {
-				return nil, fmt.Errorf("qq account %s has empty auth_code", email)
+			if err := validateAccount(*account); err != nil {
+				return nil, err
 			}
 			return account, nil
 		}
 	}
 
-	return nil, fmt.Errorf("qq account %s not found in config", email)
+	return nil, fmt.Errorf("mail account %s not found in config", email)
+}
+
+func validateAccount(account MailAccount) error {
+	if account.Email == "" {
+		return fmt.Errorf("mail account email is required")
+	}
+	if account.AuthCode == "" {
+		return fmt.Errorf("mail account %s has empty auth_code", account.Email)
+	}
+
+	provider, err := mail.ParseProvider(account.Provider)
+	if err != nil {
+		return fmt.Errorf("mail account %s: %w", account.Email, err)
+	}
+
+	if account.AutoInferProvider {
+		inferred, ok := mail.InferProviderByEmail(account.Email)
+		if !ok {
+			return fmt.Errorf("mail account %s: cannot infer provider from email domain", account.Email)
+		}
+		if inferred != provider {
+			return fmt.Errorf("mail account %s: provider %q mismatches inferred provider %q", account.Email, provider, inferred)
+		}
+	}
+
+	if account.IMAPHostOverride != "" {
+		return nil
+	}
+
+	if !mail.ProviderMatchesEmailDomain(provider, account.Email) {
+		return fmt.Errorf("mail account %s: provider %q does not match email domain", account.Email, provider)
+	}
+
+	return nil
 }

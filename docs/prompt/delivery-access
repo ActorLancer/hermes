@@ -2,15 +2,13 @@
 
 你正在开发数据交易平台 ActorLancer/hermes：
 
-- GitHub：`https://github.com/ActorLancer/hermes`
-- 分支：`dev`
 - 技术栈：Rust workspace + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + Iceberg + ClickHouse + SeaORM/SQLx + outbox_events + worker
 - 当前已完成：基础设施、认证、安全加固、日志、异步 outbox/worker/NATS/DLQ、轻量 AuthZ、数据资产湖仓底座、文件上传存储、数据摄取标准化、Iceberg 注册、ClickHouse 查询分析、数据质量画像、Review/Notification、Listing/Sales Plan、Order/Alipay Sandbox Payment、License / Access Grant
 - 当前目标：实现 Phase 8：Delivery / Access
 
 ## 一、阶段目标
 
-实现真实数据交付和调用闭环（必须完整阅读 docs/design/delivery-access.md 文档，这是此阶段执行的设计方案和实施计划文档）：
+实现真实数据交付和调用闭环（必须完整阅读 docs/design/delivery-access_p8.md 文档，这是此阶段执行的设计方案和实施计划文档）：
 
 1. 文件下载交付
    - Download Token

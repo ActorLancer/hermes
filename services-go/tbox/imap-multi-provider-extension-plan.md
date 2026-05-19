@@ -18,6 +18,7 @@
 - 可访问目标邮箱并已在对应服务端开启 IMAP
 - 具备每个 Provider 的测试账号（至少各 1 个）
 - 计划执行期间需持续核对官方文档（见文末来源）
+- 本目录中的二进制文件 `tb` 为受保护资产，实施过程中禁止删除、覆盖或修改
 
 ## Sprint 1: 统一配置模型与 Provider 抽象
 **Goal**: 去掉 QQ 特化配置，建立多 Provider 可扩展骨架。  
@@ -29,7 +30,7 @@
 ### Task 1.1: 配置结构重构（QQ -> 通用）
 - **Location**: `internal/config/config.go`, `internal/config/config_test.go`, `config/config.yaml`
 - **Description**:
-  - 新增 `MailAccount` 结构：`provider`, `email`, `auth_code`
+  - 新增 `MailAccount` 结构：`provider`, `email`, `auth_code`, `region(可选)`, `imap_host_override(可选)`, `auto_infer_provider(可选)`
   - `Config` 改为 `MailAccounts []MailAccount`
   - 删除 `FindQQAccount`，改为 `FindMailAccount(email)`
   - 增加 `provider` 规范化与合法值校验
@@ -85,7 +86,9 @@
 - **Location**: `internal/mail/provider_match.go`（新建）
 - **Description**:
   - 实现“二者结合”策略：
-    - 先校验配置 `provider` 是否与邮箱域名匹配（允许可配置别名域）
+    - 默认先校验配置 `provider` 是否与邮箱域名匹配（允许可配置别名域）
+    - 当 `auto_infer_provider=true` 时，允许按域名自动推断 provider，并与显式 provider 做一致性检查
+    - 当配置了 `imap_host_override` 时，跳过内置 host 推导但保留 provider 合法性检查
     - 不匹配时报错并提示预期域
   - 预留可扩展 `DomainAliases` 机制（后续新增 provider 无需改核心）
 - **Dependencies**: Task 1.2
@@ -194,7 +197,7 @@
   - `go build ./...`
 
 ## Potential Risks & Gotchas
-- Outlook.com 官方文档强调 IMAP 使用 OAuth2/Modern Auth；单纯“账号+授权码”可能受限。
+- Outlook.com 官方文档强调 IMAP 使用 OAuth2/Modern Auth；本期先提供账号+授权码路径，若命中强制 OAuth2 场景则返回明确错误并提示后续 OAuth2 里程碑。
 - Zoho 存在数据中心差异（US/IN/EU/CN/JP/AU），服务器主机名可能不同，不能硬编码单一 `imap.zoho.com`。
 - 163 官方公开文档在自动抓取环境下可见性较低，需在实际登录后的设置页再次核对当前策略与服务器参数。
 - 仅按邮箱域名自动识别 provider 时，历史别名域/迁移域可能造成误判，需保留显式 provider 配置优先。
@@ -217,4 +220,3 @@
   https://www.zoho.com/mail/help/adminconsole/autodiscovery-settings.html
 - QQ 邮箱帮助中心（包含 POP/IMAP/Exchange 设置条目入口）  
   https://service.mail.qq.com/
-

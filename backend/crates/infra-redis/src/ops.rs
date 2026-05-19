@@ -133,6 +133,80 @@ impl RedisState {
             .map_err(InfraRedisError::from)
     }
 
+    // 原子配额预占：检查当前计数是否已达到上限，未达到则递增并设置 TTL（首次）
+    // 返回 (是否成功预占, 预占后剩余额度)
+    pub async fn reserve_quota_with_ttl(
+        &self,
+        key: &str,
+        ttl: Duration,
+        limit: i64,
+    ) -> Result<(bool, i64), InfraRedisError> {
+        if limit <= 0 {
+            return Ok((false, 0));
+        }
+
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        let script = redis::Script::new(
+            r#"
+            local limit = tonumber(ARGV[1])
+            local ttl = tonumber(ARGV[2])
+            local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+            if current >= limit then
+              local remaining = limit - current
+              if remaining < 0 then remaining = 0 end
+              return {0, remaining}
+            end
+
+            current = redis.call('INCR', KEYS[1])
+            if current == 1 then
+              redis.call('EXPIRE', KEYS[1], ttl)
+            end
+
+            local remaining = limit - current
+            if remaining < 0 then remaining = 0 end
+            return {1, remaining}
+            "#,
+        );
+
+        let (allowed, remaining): (i64, i64) = script
+            .key(k)
+            .arg(limit)
+            .arg(ttl.as_secs() as i64)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(InfraRedisError::from)?;
+
+        Ok((allowed == 1, remaining))
+    }
+
+    // 原子释放一个已预占配额，保证计数不为负数
+    pub async fn release_quota_floor_zero(&self, key: &str) -> Result<i64, InfraRedisError> {
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        let script = redis::Script::new(
+            r#"
+            local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+            if current <= 0 then
+              return 0
+            end
+
+            local next = redis.call('DECR', KEYS[1])
+            if next < 0 then
+              redis.call('INCR', KEYS[1])
+              return 0
+            end
+            return next
+            "#,
+        );
+
+        script
+            .key(k)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(InfraRedisError::from)
+    }
+
     // 仅在 key 不存在时设置，并附带过期时间（SET NX EX）
     pub async fn set_nx_ex(
         &self,
@@ -304,6 +378,90 @@ mod tests {
         // If TTL is reset to 120, ttl_after would jump up close to 120.
         assert!(ttl_after <= ttl_before);
         assert!(ttl_after > 0);
+    }
+
+    #[tokio::test]
+    async fn reserve_quota_with_ttl_enforces_limit_atomically() {
+        let redis = redis_state().await;
+        let key = "test:reserve_quota";
+        let full_key = redis.prefixed_key(key);
+        let _ = redis.del(key).await;
+
+        let (ok1, rem1) = redis
+            .reserve_quota_with_ttl(key, Duration::from_secs(30), 2)
+            .await
+            .expect("first reserve should work");
+        assert!(ok1);
+        assert_eq!(rem1, 1);
+
+        let (ok2, rem2) = redis
+            .reserve_quota_with_ttl(key, Duration::from_secs(30), 2)
+            .await
+            .expect("second reserve should work");
+        assert!(ok2);
+        assert_eq!(rem2, 0);
+
+        let (ok3, rem3) = redis
+            .reserve_quota_with_ttl(key, Duration::from_secs(30), 2)
+            .await
+            .expect("third reserve should work");
+        assert!(!ok3);
+        assert_eq!(rem3, 0);
+
+        let actual = redis
+            .get_string(key)
+            .await
+            .expect("get should work")
+            .expect("counter should exist")
+            .parse::<i64>()
+            .expect("counter should be integer");
+        assert_eq!(actual, 2);
+
+        let mut conn = redis.pool.get().await.expect("pool get should succeed");
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(full_key)
+            .query_async(&mut conn)
+            .await
+            .expect("ttl should be queryable");
+        assert!(ttl > 0);
+    }
+
+    #[tokio::test]
+    async fn release_quota_floor_zero_never_goes_negative() {
+        let redis = redis_state().await;
+        let key = "test:release_quota_floor_zero";
+        let _ = redis.del(key).await;
+
+        let first = redis
+            .release_quota_floor_zero(key)
+            .await
+            .expect("release on empty key should work");
+        assert_eq!(first, 0);
+
+        redis
+            .set_string(key, "1")
+            .await
+            .expect("seed counter should work");
+        let second = redis
+            .release_quota_floor_zero(key)
+            .await
+            .expect("release from one should work");
+        assert_eq!(second, 0);
+
+        let third = redis
+            .release_quota_floor_zero(key)
+            .await
+            .expect("release from zero should work");
+        assert_eq!(third, 0);
+
+        let actual = redis
+            .get_string(key)
+            .await
+            .expect("get should work")
+            .expect("counter should exist")
+            .parse::<i64>()
+            .expect("counter should be integer");
+        assert_eq!(actual, 0);
     }
 
     #[tokio::test]

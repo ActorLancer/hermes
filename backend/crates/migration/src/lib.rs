@@ -25,6 +25,7 @@ mod m20260519_000022_add_licenses_check_constraints;
 mod m20260519_000023_add_access_grants_check_constraints;
 mod m20260519_000024_fix_license_chain_status_enum;
 mod m20260519_000025_add_chain_license_event_types;
+mod m20260519_000026_enforce_license_issued_at_active;
 
 pub struct Migrator;
 
@@ -57,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260519_000023_add_access_grants_check_constraints::Migration),
             Box::new(m20260519_000024_fix_license_chain_status_enum::Migration),
             Box::new(m20260519_000025_add_chain_license_event_types::Migration),
+            Box::new(m20260519_000026_enforce_license_issued_at_active::Migration),
         ]
     }
 }

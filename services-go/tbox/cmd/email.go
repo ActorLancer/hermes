@@ -12,17 +12,17 @@ var customPattern string
 var emailCmd = &cobra.Command{
 	Use:   "email",
 	Short: "Read emails and extract verification codes",
-	Long:  "Retrieve emails from a QQ inbox and extract verification codes.",
+	Long:  "Retrieve emails from a configured inbox and extract verification codes.",
 }
 
 var emailLatestCmd = &cobra.Command{
-	Use:   "latest <qq-email-address>",
-	Short: "Get the latest email from a QQ inbox",
-	Long:  "Retrieve the most recent email from the specified QQ inbox, including subject, body, sender, and recipient.",
+	Use:   "latest <email-address>",
+	Short: "Get the latest email from an inbox",
+	Long:  "Retrieve the most recent email from the specified inbox, including subject, body, sender, and recipient.",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		qqEmail := args[0]
-		email, err := mailClient.GetLatestEmail(qqEmail)
+		emailAddress := args[0]
+		email, err := mailClient.GetLatestEmail(emailAddress)
 		if err != nil {
 			res := result.Error(err.Error())
 			return res.Format(outputFmt)
@@ -41,13 +41,13 @@ var emailLatestCmd = &cobra.Command{
 }
 
 var emailExtractCmd = &cobra.Command{
-	Use:   "extract <qq-email-address>",
+	Use:   "extract <email-address>",
 	Short: "Extract verification code from the latest email",
 	Long:  "Retrieve the latest email and extract a verification code using built-in regex rules or a custom regex pattern.",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		qqEmail := args[0]
-		email, err := mailClient.GetLatestEmail(qqEmail)
+		emailAddress := args[0]
+		email, err := mailClient.GetLatestEmail(emailAddress)
 		if err != nil {
 			res := result.Error(err.Error())
 			return res.Format(outputFmt)
