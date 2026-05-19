@@ -1865,4 +1865,44 @@ pepper = "test-license-token-pepper"
         assert_eq!(cfg.payment.mock.method, "mock_gateway");
         assert_eq!(cfg.payment.mock.buyer_default_balance, "999.99");
     }
+
+    #[test]
+    fn applies_worker_maintenance_legacy_env_overrides() {
+        let _env_guard = EnvVarGuard::set(&[
+            ("WORKER_MAINTENANCE_ENABLED", "false"),
+            ("WORKER_ORDER_TIMEOUT_ENABLED", "true"),
+            ("WORKER_ORDER_TIMEOUT_INTERVAL_MS", "2500"),
+            ("WORKER_ORDER_TIMEOUT_BATCH_SIZE", "42"),
+            ("WORKER_ORDER_TIMEOUT_ITERATION_TIMEOUT_MS", "3333"),
+            ("WORKER_PAYMENT_RECONCILE_ENABLED", "true"),
+            ("WORKER_PAYMENT_RECONCILE_INTERVAL_MS", "4500"),
+            ("WORKER_PAYMENT_RECONCILE_BATCH_SIZE", "77"),
+            ("WORKER_PAYMENT_RECONCILE_ITERATION_TIMEOUT_MS", "8888"),
+        ]);
+
+        let mut builder = AppConfig::base_builder().expect("base builder");
+        builder = AppConfig::apply_legacy_env_overrides(builder).expect("env overrides apply");
+        builder = builder.add_source(File::from_str(TEST_SECRETS_TOML, FileFormat::Toml));
+        let settings = builder.build().expect("settings should build");
+        let cfg = AppConfig::from_settings(settings).expect("config should deserialize");
+
+        assert!(!cfg.worker.maintenance.enabled);
+        assert!(cfg.worker.maintenance.order_timeout.enabled);
+        assert_eq!(cfg.worker.maintenance.order_timeout.interval_ms, 2500);
+        assert_eq!(cfg.worker.maintenance.order_timeout.batch_size, 42);
+        assert_eq!(
+            cfg.worker.maintenance.order_timeout.iteration_timeout_ms,
+            3333
+        );
+        assert!(cfg.worker.maintenance.payment_reconcile.enabled);
+        assert_eq!(cfg.worker.maintenance.payment_reconcile.interval_ms, 4500);
+        assert_eq!(cfg.worker.maintenance.payment_reconcile.batch_size, 77);
+        assert_eq!(
+            cfg.worker
+                .maintenance
+                .payment_reconcile
+                .iteration_timeout_ms,
+            8888
+        );
+    }
 }
