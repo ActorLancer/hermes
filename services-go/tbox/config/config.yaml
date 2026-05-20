@@ -1,6 +1,6 @@
 # tbox configuration
 output_format: json
-request_delay_seconds: 10
+request_delay_seconds: 5
 
 mail_accounts:
     - provider: "qq"

@@ -95,7 +95,7 @@ login_token() {
     [[ "$(status_of "$verify")" == "200" ]] || { sleep 1; continue; }
     token="$(body_of "$verify" | jq -r '.access_token // empty')"
     [[ -n "$token" && "$token" != "null" ]] || { sleep 1; continue; }
-    pass "$label login"
+    pass "$label login" >&2
     echo "$token"
     return 0
   done
@@ -253,11 +253,16 @@ ADMIN_TOKEN="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_EMAIL" "a
 seller_id="$(psql_q "select id from users where username='${SELLER_USERNAME}' limit 1;")"
 buyer_id="$(psql_q "select id from users where username='${BUYER_USERNAME}' limit 1;")"
 [[ -n "$seller_id" && -n "$buyer_id" ]] || fail "seller/buyer id missing"
-grant_seller="$(request POST "/api/v1/admin/users/${seller_id}/roles" '{"role_code":"seller","reason":"proxy e2e promote"}' "$ADMIN_TOKEN")"
-grant_seller_status="$(status_of "$grant_seller")"
-if [[ "$grant_seller_status" != "200" && "$grant_seller_status" != "409" ]]; then
-  fail "grant seller role failed: $(body_of "$grant_seller")"
+seller_role_before="$(psql_q "select role from users where id='${seller_id}' limit 1;")"
+if [[ "$seller_role_before" != "seller" ]]; then
+  grant_seller="$(request POST "/api/v1/admin/users/${seller_id}/roles" '{"role_code":"seller","reason":"proxy e2e promote"}' "$ADMIN_TOKEN")"
+  grant_seller_status="$(status_of "$grant_seller")"
+  if [[ "$grant_seller_status" != "200" && "$grant_seller_status" != "409" && "$grant_seller_status" != "422" ]]; then
+    fail "grant seller role failed status=${grant_seller_status}: $(body_of "$grant_seller")"
+  fi
 fi
+seller_role_after="$(psql_q "select role from users where id='${seller_id}' limit 1;")"
+[[ "$seller_role_after" == "seller" ]] || fail "seller role not applied, current=${seller_role_after}"
 pass "seller role ready"
 
 step "2) login seller/buyer"
@@ -343,7 +348,7 @@ WITH pc AS (
     id, seller_id, asset_id, provider_mode, name, base_url, auth_type, encrypted_credentials,
     status, health_status, created_at, updated_at
   ) VALUES (
-    gen_random_uuid(), '${seller_id}', '${asset_id}', 'proxy', 'p75-proxy-provider',
+    gen_random_uuid(), '${seller_id}'::uuid, '${asset_id}'::uuid, 'proxy', 'p75-proxy-provider',
     'http://127.0.0.1:18081', 'none', NULL, 'active', 'healthy', NOW(), NOW()
   ) RETURNING id
 )
@@ -353,39 +358,39 @@ INSERT INTO api_endpoint_specs (
   hosted_query_template, hosted_clickhouse_database, hosted_clickhouse_view,
   allowed_headers, blocked_headers, max_rows_default, max_response_bytes_default, status, created_at, updated_at
 )
-SELECT gen_random_uuid(), pc.id, '${asset_id}', '${seller_id}', '${ek_get}', 'proxy get', 'proxy get', 'proxy',
+SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_get}', 'proxy get', 'proxy get', 'proxy',
        '/proxy/get', '/up/get', 'GET',
        '{"type":"object","properties":{"q":{"type":"string"}}}'::jsonb, '{}'::jsonb,
        NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL, 1048576, 'active', NOW(), NOW()
+       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
 FROM pc
 UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}', '${seller_id}', '${ek_post}', 'proxy post', 'proxy post', 'proxy',
+SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_post}', 'proxy post', 'proxy post', 'proxy',
        '/proxy/post', '/up/post', 'POST',
        '{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}'::jsonb, '{}'::jsonb,
        NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL, 1048576, 'active', NOW(), NOW()
+       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
 FROM pc
 UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}', '${seller_id}', '${ek_err}', 'proxy err', 'proxy err', 'proxy',
+SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_err}', 'proxy err', 'proxy err', 'proxy',
        '/proxy/error', '/up/error', 'GET',
        '{"type":"object","properties":{}}'::jsonb, '{}'::jsonb,
        NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL, 1048576, 'active', NOW(), NOW()
+       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
 FROM pc
 UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}', '${seller_id}', '${ek_slow}', 'proxy slow', 'proxy slow', 'proxy',
+SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_slow}', 'proxy slow', 'proxy slow', 'proxy',
        '/proxy/slow', '/up/slow', 'POST',
        '{"type":"object","properties":{"n":{"type":"integer"}}}'::jsonb, '{}'::jsonb,
        NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL, 1048576, 'active', NOW(), NOW()
+       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
 FROM pc
 UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}', '${seller_id}', '${ek_big}', 'proxy big', 'proxy big', 'proxy',
+SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_big}', 'proxy big', 'proxy big', 'proxy',
        '/proxy/big', '/up/big', 'GET',
        '{"type":"object","properties":{}}'::jsonb, '{}'::jsonb,
        NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL, 200, 'active', NOW(), NOW()
+       NULL::integer, 200::bigint, 'active', NOW(), NOW()
 FROM pc;
 SQL
 pass "proxy provider + endpoint specs seeded"
@@ -415,6 +420,25 @@ assert_status "$(status_of "$key_resp")" 200 "create proxy api key"
 api_key="$(body_of "$key_resp" | jq -r '.key')"
 [[ -n "$api_key" && "$api_key" != "null" ]] || fail "proxy api key missing"
 
+# Tighten slow/big endpoint runtime guards at entitlement layer to make assertions deterministic.
+psql "$PG_URL" -v ON_ERROR_STOP=1 >/dev/null <<SQL
+UPDATE api_entitlements e
+SET timeout_ms = 1000,
+    updated_at = NOW()
+FROM api_endpoint_specs s
+WHERE e.grant_id='${proxy_grant_id}'::uuid
+  AND e.endpoint_id = s.id
+  AND s.endpoint_key='${ek_slow}';
+
+UPDATE api_entitlements e
+SET max_response_bytes = 200,
+    updated_at = NOW()
+FROM api_endpoint_specs s
+WHERE e.grant_id='${proxy_grant_id}'::uuid
+  AND e.endpoint_id = s.id
+  AND s.endpoint_key='${ek_big}';
+SQL
+
 call_get="$(request GET "/api/v1/gateway/apis/${ek_get}?q=hello_proxy" "" "" "x-api-key: ${api_key}")"
 assert_status "$(status_of "$call_get")" 200 "proxy GET success" "$(body_of "$call_get")"
 echo "$(body_of "$call_get")" | jq -e '.ok == true and .query.q == "hello_proxy"' >/dev/null || fail "proxy GET body mismatch"
@@ -443,7 +467,13 @@ pass "dangerous authorization header filtered"
 
 step "8) db assertions"
 usage_cnt="$(psql_q "select count(1) from usage_events where grant_id='${proxy_grant_id}' and usage_unit='api_call';")"
-api_log_cnt="$(psql_q "select count(1) from api_call_logs where grant_id='${proxy_grant_id}';")"
+api_log_table="$(psql_q "SELECT CASE
+  WHEN to_regclass('public.api_call_access_logs') IS NOT NULL THEN 'api_call_access_logs'
+  WHEN to_regclass('public.api_call_logs') IS NOT NULL THEN 'api_call_logs'
+  ELSE ''
+END;")"
+[[ -n "$api_log_table" ]] || fail "api call log table not found (api_call_access_logs/api_call_logs)"
+api_log_cnt="$(psql_q "select count(1) from ${api_log_table} where grant_id='${proxy_grant_id}';")"
 route_binding_cnt="$(psql_q "select count(1) from gateway_route_bindings b join api_entitlements e on e.endpoint_id=b.endpoint_id where e.grant_id='${proxy_grant_id}';")"
 [[ "${usage_cnt:-0}" -ge 3 ]] || fail "proxy usage_events missing"
 [[ "${api_log_cnt:-0}" -ge 6 ]] || fail "proxy api_call_logs missing"

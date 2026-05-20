@@ -370,7 +370,9 @@ wait_outbox_event_count() {
 wait_quality_profile() {
   local seller_token="$1" asset_id="$2" version_id="$3"
   local i resp status
-  for i in $(seq 1 45); do
+  local max_tries="${QUALITY_WAIT_MAX_TRIES:-8}"
+  local sleep_seconds="${QUALITY_WAIT_SLEEP_SECONDS:-2}"
+  for i in $(seq 1 "$max_tries"); do
     resp="$(request GET "/api/v1/seller/assets/${asset_id}/versions/${version_id}/quality-profile" "" "$seller_token")"
     status="$(status_of "$resp")"
     if [[ "$status" == "200" ]]; then
@@ -379,7 +381,7 @@ wait_quality_profile() {
     if [[ "$status" == "401" ]]; then
       return 2
     fi
-    sleep 2
+    sleep "$sleep_seconds"
   done
   return 1
 }

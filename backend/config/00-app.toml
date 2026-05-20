@@ -24,7 +24,8 @@ password_pepper = "LunaTrade2026_SecureKey_A1x9"
 [logging]
 rust_log = "info,tower_http=info,hyper=warn,h2=warn"
 log_level = "info"
-log_format = "pretty"
+# log_format = "pretty"
+log_format = "json"
 log_output = "both"
 
 [logging.file]

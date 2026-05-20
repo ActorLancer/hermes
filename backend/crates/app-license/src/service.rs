@@ -3898,14 +3898,10 @@ impl LicenseService {
             }
         }
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| {
-                error!(error = ?e, "begin consume_download_token transaction failed");
-                AppLicenseError::Internal
-            })?;
+        let mut tx = self.pool.begin().await.map_err(|e| {
+            error!(error = ?e, "begin consume_download_token transaction failed");
+            AppLicenseError::Internal
+        })?;
 
         let row = sqlx::query(
             r#"SELECT
@@ -3945,24 +3941,18 @@ impl LicenseService {
         })?
         .ok_or(AppLicenseError::Unauthorized)?;
 
-        let token_id: Uuid = row
-            .try_get("token_id")
-            .map_err(|e| {
-                error!(error = ?e, "decode token_id failed");
-                AppLicenseError::Internal
-            })?;
-        let grant_id: Uuid = row
-            .try_get("grant_id")
-            .map_err(|e| {
-                error!(error = ?e, "decode grant_id failed");
-                AppLicenseError::Internal
-            })?;
-        let entitlement_id: Uuid = row
-            .try_get("entitlement_id")
-            .map_err(|e| {
-                error!(error = ?e, "decode entitlement_id failed");
-                AppLicenseError::Internal
-            })?;
+        let token_id: Uuid = row.try_get("token_id").map_err(|e| {
+            error!(error = ?e, "decode token_id failed");
+            AppLicenseError::Internal
+        })?;
+        let grant_id: Uuid = row.try_get("grant_id").map_err(|e| {
+            error!(error = ?e, "decode grant_id failed");
+            AppLicenseError::Internal
+        })?;
+        let entitlement_id: Uuid = row.try_get("entitlement_id").map_err(|e| {
+            error!(error = ?e, "decode entitlement_id failed");
+            AppLicenseError::Internal
+        })?;
         if let Some(redis) = &self.redis {
             let lease_key = format!(
                 "hermes:{}:delivery:download_session_lease:{}",
@@ -3984,42 +3974,30 @@ impl LicenseService {
                 }
             }
         }
-        let buyer_id: Uuid = row
-            .try_get("buyer_id")
-            .map_err(|e| {
-                error!(error = ?e, "decode buyer_id failed");
-                AppLicenseError::Internal
-            })?;
-        let expires_at: OffsetDateTime = row
-            .try_get("expires_at")
-            .map_err(|e| {
-                error!(error = ?e, "decode expires_at failed");
-                AppLicenseError::Internal
-            })?;
-        let token_status: String = row
-            .try_get("token_status")
-            .map_err(|e| {
-                error!(error = ?e, "decode token_status failed");
-                AppLicenseError::Internal
-            })?;
-        let entitlement_status: String = row
-            .try_get("entitlement_status")
-            .map_err(|e| {
-                error!(error = ?e, "decode entitlement_status failed");
-                AppLicenseError::Internal
-            })?;
-        let grant_status: String = row
-            .try_get("grant_status")
-            .map_err(|e| {
-                error!(error = ?e, "decode grant_status failed");
-                AppLicenseError::Internal
-            })?;
-        let license_status: String = row
-            .try_get("license_status")
-            .map_err(|e| {
-                error!(error = ?e, "decode license_status failed");
-                AppLicenseError::Internal
-            })?;
+        let buyer_id: Uuid = row.try_get("buyer_id").map_err(|e| {
+            error!(error = ?e, "decode buyer_id failed");
+            AppLicenseError::Internal
+        })?;
+        let expires_at: OffsetDateTime = row.try_get("expires_at").map_err(|e| {
+            error!(error = ?e, "decode expires_at failed");
+            AppLicenseError::Internal
+        })?;
+        let token_status: String = row.try_get("token_status").map_err(|e| {
+            error!(error = ?e, "decode token_status failed");
+            AppLicenseError::Internal
+        })?;
+        let entitlement_status: String = row.try_get("entitlement_status").map_err(|e| {
+            error!(error = ?e, "decode entitlement_status failed");
+            AppLicenseError::Internal
+        })?;
+        let grant_status: String = row.try_get("grant_status").map_err(|e| {
+            error!(error = ?e, "decode grant_status failed");
+            AppLicenseError::Internal
+        })?;
+        let license_status: String = row.try_get("license_status").map_err(|e| {
+            error!(error = ?e, "decode license_status failed");
+            AppLicenseError::Internal
+        })?;
         if !matches!(token_status.as_str(), "issued" | "accepted")
             || entitlement_status != "active"
             || grant_status != "active"
@@ -4030,9 +4008,8 @@ impl LicenseService {
         if OffsetDateTime::now_utc() >= expires_at {
             return Err(AppLicenseError::Unauthorized);
         }
-        let allowed_ip_cidrs: Option<Vec<String>> = row
-            .try_get("allowed_ip_cidrs")
-            .map_err(|e| {
+        let allowed_ip_cidrs: Option<Vec<String>> =
+            row.try_get("allowed_ip_cidrs").map_err(|e| {
                 error!(error = ?e, "decode allowed_ip_cidrs failed");
                 AppLicenseError::Internal
             })?;
@@ -4043,18 +4020,14 @@ impl LicenseService {
             return Err(AppLicenseError::Forbidden);
         }
 
-        let max_downloads: Option<i64> = row
-            .try_get("max_downloads")
-            .map_err(|e| {
-                error!(error = ?e, "decode max_downloads failed");
-                AppLicenseError::Internal
-            })?;
-        let used_downloads: i64 = row
-            .try_get("used_downloads")
-            .map_err(|e| {
-                error!(error = ?e, "decode used_downloads failed");
-                AppLicenseError::Internal
-            })?;
+        let max_downloads: Option<i64> = row.try_get("max_downloads").map_err(|e| {
+            error!(error = ?e, "decode max_downloads failed");
+            AppLicenseError::Internal
+        })?;
+        let used_downloads: i64 = row.try_get("used_downloads").map_err(|e| {
+            error!(error = ?e, "decode used_downloads failed");
+            AppLicenseError::Internal
+        })?;
         let quota_decision = self
             .consume_download_quota_atomic(grant_id, entitlement_id, max_downloads, used_downloads)
             .await
@@ -4106,18 +4079,14 @@ impl LicenseService {
             return Err(AppLicenseError::Unauthorized);
         }
 
-        let bucket: String = row
-            .try_get("storage_bucket")
-            .map_err(|e| {
-                error!(error = ?e, "decode download storage_bucket failed");
-                AppLicenseError::Internal
-            })?;
-        let key: String = row
-            .try_get("storage_object_key")
-            .map_err(|e| {
-                error!(error = ?e, "decode download storage_object_key failed");
-                AppLicenseError::Internal
-            })?;
+        let bucket: String = row.try_get("storage_bucket").map_err(|e| {
+            error!(error = ?e, "decode download storage_bucket failed");
+            AppLicenseError::Internal
+        })?;
+        let key: String = row.try_get("storage_object_key").map_err(|e| {
+            error!(error = ?e, "decode download storage_object_key failed");
+            AppLicenseError::Internal
+        })?;
         let (content_type, bytes) = match fetch_object_bytes(&bucket, &key).await {
             Ok(v) => v,
             Err(err) => {
@@ -5481,7 +5450,12 @@ impl LicenseService {
             upstream_path.trim_start_matches('/')
         );
         let method = Method::from_str(&entry.method).map_err(|_| AppLicenseError::Internal)?;
-        let mut req = reqwest::Client::new()
+        // let mut req = reqwest::Client::new()
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|_| AppLicenseError::Internal)?;
+        let mut req = http_client
             .request(method, url)
             .timeout(Duration::from_millis(entry.timeout_ms.max(1000) as u64));
         if input.method.eq_ignore_ascii_case("GET") {

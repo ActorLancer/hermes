@@ -77,9 +77,16 @@ tbox_extract_code() {
   local pattern="${3:-}"
   local subject_contains="${4:-}"
   local since_unix="${5:-0}"
-  local waited=0
-  while (( waited < timeout )); do
+  local start_ts now_ts elapsed
+  start_ts="$(date +%s)"
+  while true; do
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    if (( elapsed >= timeout )); then
+      break
+    fi
     local out code mail_target
+    local remaining per_try_timeout
     local args=()
     local target="$inbox_id"
     if [[ "$target" != *"@"* && -n "${TEST_EMAIL:-}" ]]; then
@@ -89,7 +96,15 @@ tbox_extract_code() {
     if [[ "${TBOX_FORCE_MAILPIT:-0}" != "1" ]]; then
       args=(email extract "$target")
       [[ -n "$pattern" ]] && args+=(--pattern "$pattern")
-      out="$(_tbox "${args[@]}" 2>/dev/null || true)"
+      remaining=$((timeout - elapsed))
+      per_try_timeout=$remaining
+      if (( per_try_timeout > 20 )); then
+        per_try_timeout=20
+      fi
+      if (( per_try_timeout < 1 )); then
+        per_try_timeout=1
+      fi
+      out="$(TBOX_CMD_TIMEOUT_SECONDS="$per_try_timeout" _tbox "${args[@]}" 2>/dev/null || true)"
       code="$(echo "$out" | jq -r '.data.code // empty' 2>/dev/null || true)"
       if [[ -n "$code" && "$code" != "null" ]]; then
         local created_iso created_unix subj
@@ -119,7 +134,6 @@ tbox_extract_code() {
       fi
       if [[ -z "$mail_target" || "$mail_target" != *"@"* ]]; then
         sleep 2
-        waited=$((waited + 2))
         continue
       fi
       q="to:${mail_target}"
@@ -134,7 +148,6 @@ tbox_extract_code() {
             created_unix="$(date -d "$created_iso" +%s 2>/dev/null || true)"
             if [[ -n "$created_unix" && "$created_unix" -lt "$since_unix" ]]; then
               sleep 2
-              waited=$((waited + 2))
               continue
             fi
           fi
@@ -147,8 +160,10 @@ tbox_extract_code() {
         fi
       fi
     fi
+    if (( elapsed > 0 )) && (( elapsed % 20 == 0 )); then
+      echo "[tbox] waiting code inbox=${inbox_id} elapsed=${elapsed}s timeout=${timeout}s" >&2
+    fi
     sleep 2
-    waited=$((waited + 2))
   done
   return 1
 }
