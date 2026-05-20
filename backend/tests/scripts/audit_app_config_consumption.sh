@@ -11,7 +11,7 @@ CONFIG_KEYS=(
   # app
   "app.app_name" "app.app_version" "app.app_env" "app.tz"
   # http
-  "http.host" "http.port" "http.api_base_url" "http.frontend_base_url"
+  "http.host" "http.port" "http.frontend_base_url"
   # database
   "database.url" "database.max_connections" "database.min_connections" "database.connect_timeout_secs" "database.acquire_timeout_secs" "database.idle_timeout_secs" "database.max_lifetime_secs" "database.sql_logging" "database.auto_migrate" "database.enable_sqlx_pool" "database.sqlx_max_connections"
   # redis

@@ -24,7 +24,6 @@ pub struct AppMetaConfig {
 pub struct HttpConfig {
     pub host: IpAddr,
     pub port: u16,
-    pub api_base_url: String,
     pub frontend_base_url: String,
     pub cors_allowed_origins: Vec<String>,
     pub openapi_auto_export: bool,

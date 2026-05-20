@@ -92,8 +92,6 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("http.port", 8080)
             .map_err(ConfigError::Build)?
-            .set_default("http.api_base_url", "http://localhost:8080")
-            .map_err(ConfigError::Build)?
             .set_default("http.frontend_base_url", "http://localhost:3000")
             .map_err(ConfigError::Build)?
             .set_default("http.cors_allowed_origins", vec!["http://localhost:3000"])
@@ -651,7 +649,6 @@ impl AppConfig {
         builder = override_if_set(builder, "APP_ENV", "app.app_env")?;
         builder = override_if_set(builder, "APP_HOST", "http.host")?;
         builder = override_if_set(builder, "APP_PORT", "http.port")?;
-        builder = override_if_set(builder, "API_BASE_URL", "http.api_base_url")?;
         builder = override_if_set(builder, "FRONTEND_BASE_URL", "http.frontend_base_url")?;
         if let Ok(v) = env::var("CORS_ALLOWED_ORIGINS") {
             let origins: Vec<String> = v
@@ -1415,7 +1412,6 @@ impl AppConfig {
         require_non_empty("app.tz", &self.app.tz)?;
 
         require_port("http.port", self.http.port)?;
-        require_non_empty("http.api_base_url", &self.http.api_base_url)?;
         require_non_empty("http.frontend_base_url", &self.http.frontend_base_url)?;
         if self.http.cors_allowed_origins.is_empty() {
             return Err(ConfigError::Validation {

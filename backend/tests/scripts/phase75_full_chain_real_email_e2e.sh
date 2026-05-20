@@ -76,12 +76,12 @@ start_services() {
   rm -f "$API_PID_FILE" "$WORKER_PID_FILE"
   (
     cd "$ROOT_DIR"
-    nohup env APP__CAPTCHA__ENABLED=false LAKEHOUSE_ENABLED=false "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
+    nohup env APP__CAPTCHA__ENABLED=false LAKEHOUSE_ENABLED=true "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
     echo $! >"$API_PID_FILE"
   )
   (
     cd "$ROOT_DIR"
-    nohup env APP__WORKER__HEALTH_ENABLED=false DLQ_WATCHER_ENABLED=true OUTBOX_RELAY_POLL_INTERVAL_MS=500 LAKEHOUSE_ENABLED=false "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
+    nohup env APP__WORKER__HEALTH_ENABLED=false DLQ_WATCHER_ENABLED=true OUTBOX_RELAY_POLL_INTERVAL_MS=500 LAKEHOUSE_ENABLED=true "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
     echo $! >"$WORKER_PID_FILE"
   )
 
@@ -203,3 +203,55 @@ echo "=== Phase7.5 FULL CHAIN (real tbox emails) PASSED ==="
 echo "api_log=$API_LOG"
 echo "worker_log=$WORKER_LOG"
 echo "tbox_mail_fallback_count=$(cat "$TBOX_MAIL_FALLBACK_COUNT_FILE" 2>/dev/null || echo 0)"
+
+
+# Status for p75
+#
+# ==========================================================
+# **审查结论**
+# 不是“完全真实、零测试便利逻辑”的 E2E；是“核心链路真实 + 部分测试加速/稳定手段”。
+
+# **发现（按严重度）**
+
+# 1. **High: 运行时显式关闭 CAPTCHA（非真实用户场景）**
+#    - [phase75_full_chain_real_email_e2e.sh:79](/home/luna/devm/hermes/backend/tests/scripts/phase75_full_chain_real_email_e2e.sh:79) `APP__CAPTCHA__ENABLED=false`
+#    - [license_access_grant_e2e.sh:111](/home/luna/devm/hermes/backend/tests/scripts/license_access_grant_e2e.sh:111) 本地拉起分支同样关闭
+#    - 影响：登录/注册链路跳过真实验证码校验难度，不等价生产行为。
+
+# 2. **High: 主编排脚本关闭 lakehouse 功能开关**
+#    - [phase75_full_chain_real_email_e2e.sh:79](/home/luna/devm/hermes/backend/tests/scripts/phase75_full_chain_real_email_e2e.sh:79), [phase75_full_chain_real_email_e2e.sh:84](/home/luna/devm/hermes/backend/tests/scripts/phase75_full_chain_real_email_e2e.sh:84) `LAKEHOUSE_ENABLED=false`
+#    - 影响：虽不阻断当前 Phase7.5 核心目标，但不是完整生产拓扑仿真。
+
+# 3. **Medium: 脚本会主动清理 Redis 限流键（测试干预）**
+#    - [license_access_grant_e2e.sh:86](/home/luna/devm/hermes/backend/tests/scripts/license_access_grant_e2e.sh:86), [license_access_grant_e2e.sh:90](/home/luna/devm/hermes/backend/tests/scripts/license_access_grant_e2e.sh:90), [license_access_grant_e2e.sh:149](/home/luna/devm/hermes/backend/tests/scripts/license_access_grant_e2e.sh:149)
+#    - [license_access_proxy_e2e.sh:123](/home/luna/devm/hermes/backend/tests/scripts/license_access_proxy_e2e.sh:123)
+#    - 影响：规避真实风控节流行为，提升通过率但降低“真实环境约束”一致性。
+
+# 4. **Medium: 邮箱读取存在 fallback 直连 Mailpit（绕过 tbox 主路径）**
+#    - [lib/tbox.sh:164](/home/luna/devm/hermes/backend/tests/scripts/lib/tbox.sh:164)
+#    - 影响：邮件仍来自真实 Mailpit，但不等于“全程仅通过 tbox 命令路径验证”。
+
+# 5. **Medium: 支付仍使用 mock 支付接口**
+#    - [license_access_grant_e2e.sh:480](/home/luna/devm/hermes/backend/tests/scripts/license_access_grant_e2e.sh:480)
+#    - [license_access_delivery_e2e.sh:320](/home/luna/devm/hermes/backend/tests/scripts/license_access_delivery_e2e.sh:320)
+#    - [license_access_proxy_e2e.sh:355](/home/luna/devm/hermes/backend/tests/scripts/license_access_proxy_e2e.sh:355)
+#    - 说明：这点与你当前产品阶段一致（你已明确外部真实支付未集成），因此“符合当前版本真实场景”。
+
+# **通过项（真实链路覆盖）**
+
+# 1. **资产侧真实链路有覆盖**
+#    - seller 创建 asset/version、上传到对象存储、complete、quality、submit-review、admin approve 都走 API。
+# 2. **交易与授权主链路真实**
+#    - listing/sales-plan/order/pay -> worker 发 license/grant -> buyer/access-check/admin 状态流转。
+# 3. **Delivery 主链路真实**
+#    - buyer 发 token、下载一次成功、重放失败、过期失败、撤销后失败。
+# 4. **API Hosted/Proxy 主链路真实**
+#    - API key 发放/撤销、网关调用、quota、错误码、危险 header 过滤、usage/log 校验。
+# 5. **事件与日志校验做得较完整**
+#    - outbox/inbox/audit/usage/access_logs 都有断言。
+
+# **最终判断**
+# - 如果标准是“Phase7.5 功能是否真实可用并端到端跑通”：**是，达标**。
+# - 如果标准是“完全生产等价、零测试便利开关/零干预”：**否，当前不达标**（主要差异是 CAPTCHA/Lakehouse 开关与限流键清理、tbox fallback）。
+#
+# ==========================================================
