@@ -97,10 +97,29 @@ pub struct WorkerMaintenanceTaskConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadSessionRetentionMode {
+    Delete,
+    ArchiveThenDelete,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct WorkerDownloadSessionRetentionConfig {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub batch_size: u64,
+    pub iteration_timeout_ms: u64,
+    pub mode: DownloadSessionRetentionMode,
+    pub retention_days: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct WorkerMaintenanceConfig {
     pub enabled: bool,
     pub order_timeout: WorkerMaintenanceTaskConfig,
     pub payment_reconcile: WorkerMaintenanceTaskConfig,
+    pub download_session_expiry: WorkerMaintenanceTaskConfig,
+    pub download_session_retention: WorkerDownloadSessionRetentionConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

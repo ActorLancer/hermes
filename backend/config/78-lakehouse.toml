@@ -7,7 +7,8 @@ catalog_name = "lakekeeper"
 
 clickhouse_url = "http://localhost:18123"
 clickhouse_user = "default"
-clickhouse_password = "${APP__LAKEHOUSE__CLICKHOUSE_PASSWORD}"
+clickhouse_password = "clickhouse"
+# clickhouse_password = "${APP__LAKEHOUSE__CLICKHOUSE_PASSWORD}"
 clickhouse_database = "hermes_lakehouse"
 clickhouse_http_host_port = 18123
 clickhouse_native_host_port = 19100

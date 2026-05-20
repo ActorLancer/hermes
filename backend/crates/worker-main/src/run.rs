@@ -67,7 +67,10 @@ use app_worker::{
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
 use infra_authz_redis::RedisAuthzCache;
-use infra_config::{AppConfig, WorkerMaintenanceTaskConfig};
+use infra_config::{
+    AppConfig, DownloadSessionRetentionMode, WorkerDownloadSessionRetentionConfig,
+    WorkerMaintenanceTaskConfig,
+};
 use infra_db::connect_database;
 use infra_lakehouse::{
     ClickHouseQueryEngine, IcebergRegistrar, LakekeeperIcebergRegistrar, NoopIcebergRegistrar,
@@ -371,6 +374,31 @@ pub async fn run_embedded(
                 shutdown_rx.clone(),
             )));
         }
+        if config.license.enabled
+            && config.worker.maintenance.download_session_expiry.enabled
+            && let Some(license_service) = &license_service
+        {
+            maintenance_handles.push(tokio::spawn(run_download_session_expiry_scheduler(
+                license_service.clone(),
+                config.worker.maintenance.download_session_expiry.clone(),
+                config
+                    .worker
+                    .maintenance
+                    .download_session_retention
+                    .retention_days,
+                shutdown_rx.clone(),
+            )));
+        }
+        if config.license.enabled
+            && config.worker.maintenance.download_session_retention.enabled
+            && let Some(license_service) = &license_service
+        {
+            maintenance_handles.push(tokio::spawn(run_download_session_retention_scheduler(
+                license_service.clone(),
+                config.worker.maintenance.download_session_retention.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
         if config.gateway.quota_reconcile_interval_ms > 0 {
             maintenance_handles.push(tokio::spawn(run_quota_reconcile_scheduler(
                 pool.clone(),
@@ -628,6 +656,87 @@ async fn run_quota_reconcile_scheduler(
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     info!("quota reconcile scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_download_session_expiry_scheduler(
+    license_service: Arc<LicenseService>,
+    cfg: WorkerMaintenanceTaskConfig,
+    retention_days: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(cfg.interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let fut = license_service.process_expired_download_sessions_once(
+                    cfg.batch_size.max(1) as i64,
+                    retention_days.max(1) as i64,
+                );
+                match time::timeout(Duration::from_millis(cfg.iteration_timeout_ms.max(1)), fut).await {
+                    Ok(Ok(processed)) => {
+                        if processed > 0 {
+                            info!(processed, retention_days, "download-session expiry scheduler expired sessions");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        error!(error=?e, "download-session expiry scheduler iteration failed");
+                    }
+                    Err(_) => {
+                        error!("download-session expiry scheduler iteration timed out");
+                    }
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("download-session expiry scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_download_session_retention_scheduler(
+    license_service: Arc<LicenseService>,
+    cfg: WorkerDownloadSessionRetentionConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(cfg.interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let archive_then_delete = matches!(cfg.mode, DownloadSessionRetentionMode::ArchiveThenDelete);
+                let fut = license_service.process_download_session_retention_once(
+                    cfg.batch_size.max(1) as i64,
+                    cfg.retention_days.max(1) as i64,
+                    archive_then_delete,
+                );
+                match time::timeout(Duration::from_millis(cfg.iteration_timeout_ms.max(1)), fut).await {
+                    Ok(Ok(processed)) => {
+                        if processed > 0 {
+                            info!(processed, archive_then_delete, retention_days = cfg.retention_days, "download-session retention scheduler cleaned sessions");
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        error!(error=?e, "download-session retention scheduler iteration failed");
+                    }
+                    Err(_) => {
+                        error!("download-session retention scheduler iteration timed out");
+                    }
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("download-session retention scheduler stopping");
                     break;
                 }
             }

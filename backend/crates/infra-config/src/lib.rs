@@ -494,6 +494,50 @@ impl AppConfig {
                 10000,
             )
             .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.download_session_expiry.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_expiry.interval_ms",
+                5000,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("worker.maintenance.download_session_expiry.batch_size", 500)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_expiry.iteration_timeout_ms",
+                5000,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_retention.enabled",
+                true,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_retention.interval_ms",
+                60000,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_retention.batch_size",
+                2000,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_retention.iteration_timeout_ms",
+                15000,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_retention.mode",
+                "archive_then_delete",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "worker.maintenance.download_session_retention.retention_days",
+                30,
+            )
+            .map_err(ConfigError::Build)?
             .set_default("dlq_watcher.enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("storage.minio_root_user", "minioadmin")
@@ -1206,6 +1250,56 @@ impl AppConfig {
             "WORKER_PAYMENT_RECONCILE_ITERATION_TIMEOUT_MS",
             "worker.maintenance.payment_reconcile.iteration_timeout_ms",
         )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_EXPIRY_ENABLED",
+            "worker.maintenance.download_session_expiry.enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_EXPIRY_INTERVAL_MS",
+            "worker.maintenance.download_session_expiry.interval_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_EXPIRY_BATCH_SIZE",
+            "worker.maintenance.download_session_expiry.batch_size",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_EXPIRY_ITERATION_TIMEOUT_MS",
+            "worker.maintenance.download_session_expiry.iteration_timeout_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_RETENTION_ENABLED",
+            "worker.maintenance.download_session_retention.enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_RETENTION_INTERVAL_MS",
+            "worker.maintenance.download_session_retention.interval_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_RETENTION_BATCH_SIZE",
+            "worker.maintenance.download_session_retention.batch_size",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_RETENTION_ITERATION_TIMEOUT_MS",
+            "worker.maintenance.download_session_retention.iteration_timeout_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_RETENTION_MODE",
+            "worker.maintenance.download_session_retention.mode",
+        )?;
+        builder = override_if_set(
+            builder,
+            "WORKER_DOWNLOAD_SESSION_RETENTION_DAYS",
+            "worker.maintenance.download_session_retention.retention_days",
+        )?;
 
         builder = override_if_set(builder, "DLQ_WATCHER_ENABLED", "dlq_watcher.enabled")?;
 
@@ -1820,6 +1914,49 @@ impl AppConfig {
                 .maintenance
                 .payment_reconcile
                 .iteration_timeout_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_expiry.interval_ms",
+            self.worker.maintenance.download_session_expiry.interval_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_expiry.batch_size",
+            self.worker.maintenance.download_session_expiry.batch_size,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_expiry.iteration_timeout_ms",
+            self.worker
+                .maintenance
+                .download_session_expiry
+                .iteration_timeout_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_retention.interval_ms",
+            self.worker
+                .maintenance
+                .download_session_retention
+                .interval_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_retention.batch_size",
+            self.worker
+                .maintenance
+                .download_session_retention
+                .batch_size,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_retention.iteration_timeout_ms",
+            self.worker
+                .maintenance
+                .download_session_retention
+                .iteration_timeout_ms,
+        )?;
+        require_positive_u64(
+            "worker.maintenance.download_session_retention.retention_days",
+            self.worker
+                .maintenance
+                .download_session_retention
+                .retention_days,
         )?;
 
         require_non_empty("storage.minio_root_user", &self.storage.minio_root_user)?;

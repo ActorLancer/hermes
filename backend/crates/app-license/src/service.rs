@@ -2597,6 +2597,200 @@ impl LicenseService {
         Ok(rows.len())
     }
 
+    pub async fn process_expired_download_sessions_once(
+        &self,
+        limit: i64,
+        retention_days: i64,
+    ) -> AppLicenseResult<usize> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT s.id
+            FROM delivery_download_sessions s
+            WHERE s.status IN ('issued','accepted')
+              AND s.expires_at <= NOW()
+            ORDER BY s.expires_at ASC
+            FOR UPDATE OF s SKIP LOCKED
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+
+        if rows.is_empty() {
+            tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+            return Ok(0);
+        }
+
+        let processed = rows.len();
+        for row in rows {
+            let session_id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                r#"
+                UPDATE delivery_download_sessions
+                SET
+                  status='expired',
+                  finalized_at=COALESCE(finalized_at, NOW()),
+                  cleanup_after=COALESCE(cleanup_after, NOW() + ($2::text || ' days')::interval),
+                  expire_reason=COALESCE(expire_reason, 'ttl_timeout'),
+                  failure_code=COALESCE(failure_code, 'token_expired'),
+                  failure_message=COALESCE(failure_message, 'download token expired by maintenance sweep'),
+                  updated_at=NOW()
+                WHERE id=$1
+                "#,
+            )
+            .bind(session_id)
+            .bind(retention_days.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+            self.insert_audit_log_in_tx(
+                &mut tx,
+                None,
+                Some("system"),
+                "download.session.expired",
+                "delivery_download_session",
+                Some(session_id),
+                None,
+                None,
+                json!({
+                    "session_id": session_id,
+                    "reason": "ttl_timeout",
+                    "retention_days": retention_days,
+                }),
+                hash_event("download.session.expired", &[session_id.to_string()]),
+            )
+            .await?;
+        }
+
+        tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+        Ok(processed)
+    }
+
+    pub async fn process_download_session_retention_once(
+        &self,
+        limit: i64,
+        retention_days: i64,
+        archive_then_delete: bool,
+    ) -> AppLicenseResult<usize> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        // Backfill cleanup_after/finalized_at for terminal rows to ensure deterministic cleanup.
+        let _ = sqlx::query(
+            r#"
+            WITH target AS (
+              SELECT id, COALESCE(finalized_at, completed_at, consumed_at, updated_at, NOW()) AS base_ts
+              FROM delivery_download_sessions
+              WHERE status IN ('completed','failed','expired','revoked','denied')
+                AND cleanup_after IS NULL
+              ORDER BY created_at ASC
+              FOR UPDATE SKIP LOCKED
+              LIMIT $1
+            )
+            UPDATE delivery_download_sessions s
+            SET
+              finalized_at = COALESCE(s.finalized_at, NOW()),
+              cleanup_after = target.base_ts + ($2::text || ' days')::interval,
+              updated_at = NOW()
+            FROM target
+            WHERE s.id = target.id
+            "#,
+        )
+        .bind(limit)
+        .bind(retention_days.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+
+        let due_rows = sqlx::query(
+            r#"
+            SELECT id
+            FROM delivery_download_sessions
+            WHERE status IN ('completed','failed','expired','revoked','denied')
+              AND cleanup_after IS NOT NULL
+              AND cleanup_after <= NOW()
+            ORDER BY cleanup_after ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?;
+
+        if due_rows.is_empty() {
+            tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+            return Ok(0);
+        }
+
+        let mut ids = Vec::with_capacity(due_rows.len());
+        for row in due_rows {
+            ids.push(
+                row.try_get::<Uuid, _>("id")
+                    .map_err(|_| AppLicenseError::Internal)?,
+            );
+        }
+
+        if archive_then_delete {
+            sqlx::query(
+                r#"
+                INSERT INTO delivery_download_sessions_archive
+                SELECT s.*, NOW() AS archived_at
+                FROM delivery_download_sessions s
+                WHERE s.id = ANY($1)
+                ON CONFLICT (id) DO UPDATE
+                  SET archived_at = EXCLUDED.archived_at
+                "#,
+            )
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        }
+
+        sqlx::query("DELETE FROM delivery_download_sessions WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        for session_id in &ids {
+            self.insert_audit_log_in_tx(
+                &mut tx,
+                None,
+                Some("system"),
+                "download.session.cleaned",
+                "delivery_download_session",
+                Some(*session_id),
+                None,
+                None,
+                json!({
+                    "session_id": session_id,
+                    "archive_then_delete": archive_then_delete,
+                    "retention_days": retention_days,
+                }),
+                hash_event("download.session.cleaned", &[session_id.to_string()]),
+            )
+            .await?;
+        }
+
+        tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
+        Ok(ids.len())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn transition_license_status(
         &self,
