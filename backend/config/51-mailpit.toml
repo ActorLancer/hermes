@@ -1,0 +1,9 @@
+[mail.mailpit]
+smtp_host = "localhost"
+smtp_port = 1025
+smtp_security = "smtp" # smtp | smtps | starttls
+smtp_username = ""  # SMTP 用户名
+smtp_password = ""  # SMTP 密码
+from_email = "Hermex@datatrading.local"
+from_name = "Hermes Dev"  # 发件人名称
+http_base_url = "http://localhost:8025"  # Mailpit HTTP 接口地址

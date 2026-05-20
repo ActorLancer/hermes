@@ -19,7 +19,7 @@ use infra_authz_redis::RedisAuthzCache;
 use infra_captcha::{RedisCaptchaService, RedisLoginChallengeStore};
 use infra_config::{AppConfig, CaptchaConfig};
 use infra_db::{check_database_health, connect_database, run_migrations};
-use infra_mail::SmtpMailer;
+use infra_mail::MailServiceManager;
 use infra_persistence::{
     BootstrapAdminInput, SqlxAuthRepositories, WalletInitSettings, seed_bootstrap_admin,
 };
@@ -120,15 +120,12 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     );
     let code_gen =
         HmacVerificationCodeGenerator::new(config.auth.hmac_secret.expose_secret().to_owned());
-    if !config.mail.enabled {
-        anyhow::bail!("mail is mandatory but disabled by config: mail.enabled=false");
-    }
-
-    let mailer = SmtpMailer::new(config.mail.clone()).context("failed to build smtp mailer")?;
+    let mailer = MailServiceManager::new(config.mail.clone())
+        .context("failed to build mail service manager")?;
     mailer
         .health_check()
         .await
-        .context("mail is mandatory; smtp health check failed")?;
+        .context("mail is mandatory; health check failed")?;
 
     let captcha_service = RedisCaptchaService::new(
         redis.clone(),

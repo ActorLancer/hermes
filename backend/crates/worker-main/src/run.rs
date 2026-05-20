@@ -72,7 +72,7 @@ use infra_db::connect_database;
 use infra_lakehouse::{
     ClickHouseQueryEngine, IcebergRegistrar, LakekeeperIcebergRegistrar, NoopIcebergRegistrar,
 };
-use infra_mail::SmtpMailer;
+use infra_mail::MailServiceManager;
 use infra_nats::{ConsumerSpec, JetStreamAdmin, NatsRuntime, StreamSpec};
 use infra_outbox_pg::PgOutboxRepository;
 use infra_pii::{
@@ -231,6 +231,13 @@ pub async fn run_embedded(
         Arc::new(RegexPiiDetector::new(pii_cfg.high_risk_entities.clone()))
     };
 
+    let mailer = MailServiceManager::new(config.mail.clone())
+        .context("worker mail service manager init failed")?;
+    mailer
+        .health_check()
+        .await
+        .context("worker mail health check failed")?;
+
     let mut registry = build_handler_registry_state(
         pool.clone(),
         env.clone(),
@@ -245,8 +252,7 @@ pub async fn run_embedded(
             mode: pii_cfg.mode,
         },
         config.lakehouse.staging_bucket.clone(),
-        Arc::new(SmtpMailer::new(config.mail.clone()).context("worker smtp init failed")?)
-            as Arc<dyn Mailer>,
+        Arc::new(mailer) as Arc<dyn Mailer>,
         connect_redis(&config.redis)
             .await
             .context("worker redis init failed")?

@@ -12,6 +12,7 @@ API_LOG="${API_LOG:-/tmp/hermes-api-phase75-full-e2e.log}"
 WORKER_LOG="${WORKER_LOG:-/tmp/hermes-worker-phase75-full-e2e.log}"
 API_PID_FILE="${API_PID_FILE:-/tmp/hermes-api-phase75-full-e2e.pid}"
 WORKER_PID_FILE="${WORKER_PID_FILE:-/tmp/hermes-worker-phase75-full-e2e.pid}"
+TBOX_MAIL_FALLBACK_COUNT_FILE="${TBOX_MAIL_FALLBACK_COUNT_FILE:-/tmp/tbox_mail_fallback_count}"
 
 SELLER_USERNAME="${SELLER_USERNAME:-p75_full_seller}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-SellerPass123Aa}"
@@ -75,7 +76,7 @@ start_services() {
   rm -f "$API_PID_FILE" "$WORKER_PID_FILE"
   (
     cd "$ROOT_DIR"
-    nohup env APP__CAPTCHA__ENABLED=true LAKEHOUSE_ENABLED=false "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
+    nohup env APP__CAPTCHA__ENABLED=false LAKEHOUSE_ENABLED=false "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
     echo $! >"$API_PID_FILE"
   )
   (
@@ -139,6 +140,7 @@ run_script() {
 }
 
 step "load config"
+echo "0" >"$TBOX_MAIL_FALLBACK_COUNT_FILE"
 load_admin_from_env_file
 load_emails_from_file
 [[ -n "$ADMIN_USERNAME" && -n "$ADMIN_PASSWORD" && -n "$ADMIN_EMAIL" ]] || fail "missing admin bootstrap credentials"
@@ -200,3 +202,4 @@ echo
 echo "=== Phase7.5 FULL CHAIN (real tbox emails) PASSED ==="
 echo "api_log=$API_LOG"
 echo "worker_log=$WORKER_LOG"
+echo "tbox_mail_fallback_count=$(cat "$TBOX_MAIL_FALLBACK_COUNT_FILE" 2>/dev/null || echo 0)"

@@ -1,0 +1,3 @@
+channel = "mailpit" # mailpit | external_smtp
+template_dir = "templates/mail"
+timeout_seconds = 10  # SMTP 邮件发送操作的最大等待时间

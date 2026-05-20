@@ -13,6 +13,9 @@ cors_allowed_origins = ["http://localhost:3000"]
 openapi_auto_export = true
 openapi_output_dir = "openapi"
 
+[mail]
+channel = "mailpit" # mailpit | external_smtp
+
 [security]
 jwt_access_token_ttl_seconds = 900
 jwt_refresh_token_ttl_seconds = 2592000

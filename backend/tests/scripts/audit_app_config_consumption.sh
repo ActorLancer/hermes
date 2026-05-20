@@ -19,7 +19,9 @@ CONFIG_KEYS=(
   # auth
   "auth.issuer" "auth.audience" "auth.access_token_ttl_seconds" "auth.refresh_token_ttl_seconds" "auth.login_challenge_ttl_seconds" "auth.email_code_ttl_seconds" "auth.email_code_length" "auth.email_code_max_attempts" "auth.password_min_length" "auth.password_max_length" "auth.password_argon2_memory_cost_kib" "auth.password_argon2_time_cost" "auth.password_argon2_parallelism" "auth.refresh_token_bytes" "auth.hmac_secret" "auth.jwt_secret" "auth.access_token_blacklist_enabled" "auth.bootstrap_admin_username" "auth.bootstrap_admin_email" "auth.bootstrap_admin_display_name" "auth.bootstrap_admin_password" "auth.rate_limit.login_fail_max_attempts" "auth.rate_limit.login_fail_window_seconds" "auth.rate_limit.email_code_send_interval_seconds" "auth.rate_limit.email_code_daily_limit" "auth.rate_limit.captcha_max_attempts"
   # mail
-  "mail.enabled" "mail.provider" "mail.host" "mail.port" "mail.security" "mail.username" "mail.password" "mail.from_email" "mail.from_name" "mail.template_dir" "mail.timeout_seconds"
+  "mail.channel" "mail.template_dir" "mail.timeout_seconds"
+  "mail.mailpit.smtp_host" "mail.mailpit.smtp_port" "mail.mailpit.smtp_security" "mail.mailpit.smtp_username" "mail.mailpit.smtp_password" "mail.mailpit.from_email" "mail.mailpit.from_name" "mail.mailpit.http_base_url"
+  "mail.external_smtp.provider" "mail.external_smtp.host" "mail.external_smtp.port" "mail.external_smtp.security" "mail.external_smtp.username" "mail.external_smtp.password" "mail.external_smtp.from_email" "mail.external_smtp.from_name"
   # captcha
   "captcha.enabled" "captcha.length" "captcha.width" "captcha.height" "captcha.ttl_seconds" "captcha.max_attempts" "captcha.complexity" "captcha.image_format"
   # logging (logical fields)
@@ -27,14 +29,13 @@ CONFIG_KEYS=(
   # reserved sections in current phase
   "nats.url" "nats.host_port" "nats.monitor_host_port"
   "storage.minio_root_user" "storage.minio_root_password" "storage.minio_api_host_port" "storage.minio_console_host_port" "storage.s3.endpoint" "storage.s3.region" "storage.s3.access_key" "storage.s3.secret_key" "storage.s3.force_path_style" "storage.s3.bucket_data_assets" "storage.s3.bucket_samples" "storage.s3.bucket_quality_reports" "storage.s3.bucket_exports"
-  "smtp.mailpit_smtp_host_port" "smtp.mailpit_web_host_port" "smtp.smtp_host" "smtp.smtp_port" "smtp.smtp_username" "smtp.smtp_password" "smtp.smtp_from"
   "chain.anvil_chain_id" "chain.anvil_host_port" "chain.evm_rpc_url" "chain.evm_chain_id"
   "security.jwt_access_token_ttl_seconds" "security.jwt_refresh_token_ttl_seconds" "security.jwt_secret" "security.password_pepper"
 )
 
 is_reserved_section() {
   case "$1" in
-    nats|storage|smtp|chain|security) return 0 ;;
+    nats|storage|chain|security) return 0 ;;
     *) return 1 ;;
   esac
 }

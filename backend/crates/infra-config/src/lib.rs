@@ -40,7 +40,6 @@ pub struct AppConfig {
     pub worker: WorkerConfig,
     pub dlq_watcher: DlqWatcherConfig,
     pub storage: StorageConfig,
-    pub smtp: SmtpConfig,
     pub chain: ChainConfig,
     pub security: SecurityConfig,
     pub logging: LoggingConfig,
@@ -196,27 +195,43 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("auth.rate_limit.captcha_max_attempts", 5)
             .map_err(ConfigError::Build)?
-            .set_default("mail.enabled", true)
-            .map_err(ConfigError::Build)?
-            .set_default("mail.provider", "qq")
-            .map_err(ConfigError::Build)?
-            .set_default("mail.host", "smtp.qq.com")
-            .map_err(ConfigError::Build)?
-            .set_default("mail.port", 465)
-            .map_err(ConfigError::Build)?
-            .set_default("mail.security", "smtps")
-            .map_err(ConfigError::Build)?
-            .set_default("mail.username", "Hermes")
-            .map_err(ConfigError::Build)?
-            .set_default("mail.password", "hzcwiwsllwkvbcei")
-            .map_err(ConfigError::Build)?
-            .set_default("mail.from_email", "656290187@qq.com")
-            .map_err(ConfigError::Build)?
-            .set_default("mail.from_name", "数据交易平台")
+            .set_default("mail.channel", "mailpit")
             .map_err(ConfigError::Build)?
             .set_default("mail.template_dir", "templates/mail")
             .map_err(ConfigError::Build)?
             .set_default("mail.timeout_seconds", 10)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.smtp_host", "localhost")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.smtp_port", 1025)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.smtp_security", "smtp")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.smtp_username", "")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.smtp_password", "")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.from_email", "no-reply@datatrading.local")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.from_name", "Hermes Dev")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.mailpit.http_base_url", "http://localhost:8025")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.provider", "qq")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.host", "smtp.qq.com")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.port", 587)
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.security", "starttls")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.username", "656290187@qq.com")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.password", "hzcwiwsllwkvbcei")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.from_email", "656290187@qq.com")
+            .map_err(ConfigError::Build)?
+            .set_default("mail.external_smtp.from_name", "数据交易平台")
             .map_err(ConfigError::Build)?
             .set_default("captcha.enabled", true)
             .map_err(ConfigError::Build)?
@@ -526,20 +541,6 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("storage.s3.retry.head_jitter", true)
             .map_err(ConfigError::Build)?
-            .set_default("smtp.mailpit_smtp_host_port", 1025)
-            .map_err(ConfigError::Build)?
-            .set_default("smtp.mailpit_web_host_port", 8025)
-            .map_err(ConfigError::Build)?
-            .set_default("smtp.smtp_host", "localhost")
-            .map_err(ConfigError::Build)?
-            .set_default("smtp.smtp_port", 1025)
-            .map_err(ConfigError::Build)?
-            .set_default("smtp.smtp_username", "")
-            .map_err(ConfigError::Build)?
-            .set_default("smtp.smtp_password", "")
-            .map_err(ConfigError::Build)?
-            .set_default("smtp.smtp_from", "no-reply@datatrading.local")
-            .map_err(ConfigError::Build)?
             .set_default("chain.anvil_chain_id", 31337)
             .map_err(ConfigError::Build)?
             .set_default("chain.anvil_host_port", 8545)
@@ -842,20 +843,92 @@ impl AppConfig {
             "auth.bootstrap_admin_password",
         )?;
 
-        builder = override_if_set(builder, "APP__MAIL__ENABLED", "mail.enabled")?;
-        builder = override_if_set(builder, "APP__MAIL__PROVIDER", "mail.provider")?;
-        builder = override_if_set(builder, "APP__MAIL__HOST", "mail.host")?;
-        builder = override_if_set(builder, "APP__MAIL__PORT", "mail.port")?;
-        builder = override_if_set(builder, "APP__MAIL__SECURITY", "mail.security")?;
-        builder = override_if_set(builder, "APP__MAIL__USERNAME", "mail.username")?;
-        builder = override_if_set(builder, "APP__MAIL__PASSWORD", "mail.password")?;
-        builder = override_if_set(builder, "APP__MAIL__FROM_EMAIL", "mail.from_email")?;
-        builder = override_if_set(builder, "APP__MAIL__FROM_NAME", "mail.from_name")?;
+        builder = override_if_set(builder, "APP__MAIL__CHANNEL", "mail.channel")?;
         builder = override_if_set(builder, "APP__MAIL__TEMPLATE_DIR", "mail.template_dir")?;
         builder = override_if_set(
             builder,
             "APP__MAIL__TIMEOUT_SECONDS",
             "mail.timeout_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__SMTP_HOST",
+            "mail.mailpit.smtp_host",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__SMTP_PORT",
+            "mail.mailpit.smtp_port",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__SMTP_SECURITY",
+            "mail.mailpit.smtp_security",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__SMTP_USERNAME",
+            "mail.mailpit.smtp_username",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__SMTP_PASSWORD",
+            "mail.mailpit.smtp_password",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__FROM_EMAIL",
+            "mail.mailpit.from_email",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__FROM_NAME",
+            "mail.mailpit.from_name",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__MAILPIT__HTTP_BASE_URL",
+            "mail.mailpit.http_base_url",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__PROVIDER",
+            "mail.external_smtp.provider",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__HOST",
+            "mail.external_smtp.host",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__PORT",
+            "mail.external_smtp.port",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__SECURITY",
+            "mail.external_smtp.security",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__USERNAME",
+            "mail.external_smtp.username",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__PASSWORD",
+            "mail.external_smtp.password",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__FROM_EMAIL",
+            "mail.external_smtp.from_email",
+        )?;
+        builder = override_if_set(
+            builder,
+            "APP__MAIL__EXTERNAL_SMTP__FROM_NAME",
+            "mail.external_smtp.from_name",
         )?;
 
         builder = override_if_set(builder, "APP__CAPTCHA__ENABLED", "captcha.enabled")?;
@@ -1196,22 +1269,6 @@ impl AppConfig {
         )?;
         builder = override_if_set(builder, "S3_HEAD_JITTER", "storage.s3.retry.head_jitter")?;
 
-        builder = override_if_set(
-            builder,
-            "MAILPIT_SMTP_HOST_PORT",
-            "smtp.mailpit_smtp_host_port",
-        )?;
-        builder = override_if_set(
-            builder,
-            "MAILPIT_WEB_HOST_PORT",
-            "smtp.mailpit_web_host_port",
-        )?;
-        builder = override_if_set(builder, "SMTP_HOST", "smtp.smtp_host")?;
-        builder = override_if_set(builder, "SMTP_PORT", "smtp.smtp_port")?;
-        builder = override_if_set(builder, "SMTP_USERNAME", "smtp.smtp_username")?;
-        builder = override_if_set(builder, "SMTP_PASSWORD", "smtp.smtp_password")?;
-        builder = override_if_set(builder, "SMTP_FROM", "smtp.smtp_from")?;
-
         builder = override_if_set(builder, "ANVIL_CHAIN_ID", "chain.anvil_chain_id")?;
         builder = override_if_set(builder, "ANVIL_HOST_PORT", "chain.anvil_host_port")?;
         builder = override_if_set(builder, "EVM_RPC_URL", "chain.evm_rpc_url")?;
@@ -1329,9 +1386,21 @@ impl AppConfig {
         self.auth.bootstrap_admin_display_name = expand(&self.auth.bootstrap_admin_display_name)?;
         self.auth.bootstrap_admin_password =
             SecretString::from(expand(self.auth.bootstrap_admin_password.expose_secret())?);
-        self.mail.username = expand(&self.mail.username)?;
-        self.mail.password = SecretString::from(expand(self.mail.password.expose_secret())?);
-        self.mail.from_email = expand(&self.mail.from_email)?;
+        self.mail.template_dir = expand(&self.mail.template_dir)?;
+        self.mail.mailpit.smtp_host = expand(&self.mail.mailpit.smtp_host)?;
+        self.mail.mailpit.smtp_username = expand(&self.mail.mailpit.smtp_username)?;
+        self.mail.mailpit.smtp_password =
+            SecretString::from(expand(self.mail.mailpit.smtp_password.expose_secret())?);
+        self.mail.mailpit.from_email = expand(&self.mail.mailpit.from_email)?;
+        self.mail.mailpit.from_name = expand(&self.mail.mailpit.from_name)?;
+        self.mail.mailpit.http_base_url = expand(&self.mail.mailpit.http_base_url)?;
+        self.mail.external_smtp.provider = expand(&self.mail.external_smtp.provider)?;
+        self.mail.external_smtp.host = expand(&self.mail.external_smtp.host)?;
+        self.mail.external_smtp.username = expand(&self.mail.external_smtp.username)?;
+        self.mail.external_smtp.password =
+            SecretString::from(expand(self.mail.external_smtp.password.expose_secret())?);
+        self.mail.external_smtp.from_email = expand(&self.mail.external_smtp.from_email)?;
+        self.mail.external_smtp.from_name = expand(&self.mail.external_smtp.from_name)?;
         self.license.token.prefix = expand(&self.license.token.prefix)?;
         self.license.token.pepper =
             SecretString::from(expand(self.license.token.pepper.expose_secret())?);
@@ -1492,12 +1561,30 @@ impl AppConfig {
             });
         }
 
-        require_non_empty("mail.provider", &self.mail.provider)?;
-        require_non_empty("mail.host", &self.mail.host)?;
-        require_port("mail.port", self.mail.port)?;
-        require_non_empty("mail.from_email", &self.mail.from_email)?;
         require_non_empty("mail.template_dir", &self.mail.template_dir)?;
         require_positive_u64("mail.timeout_seconds", self.mail.timeout_seconds)?;
+        require_non_empty("mail.mailpit.smtp_host", &self.mail.mailpit.smtp_host)?;
+        require_port("mail.mailpit.smtp_port", self.mail.mailpit.smtp_port)?;
+        require_non_empty("mail.mailpit.from_email", &self.mail.mailpit.from_email)?;
+        require_non_empty("mail.mailpit.from_name", &self.mail.mailpit.from_name)?;
+        require_non_empty(
+            "mail.mailpit.http_base_url",
+            &self.mail.mailpit.http_base_url,
+        )?;
+        require_non_empty(
+            "mail.external_smtp.provider",
+            &self.mail.external_smtp.provider,
+        )?;
+        require_non_empty("mail.external_smtp.host", &self.mail.external_smtp.host)?;
+        require_port("mail.external_smtp.port", self.mail.external_smtp.port)?;
+        require_non_empty(
+            "mail.external_smtp.from_email",
+            &self.mail.external_smtp.from_email,
+        )?;
+        require_non_empty(
+            "mail.external_smtp.from_name",
+            &self.mail.external_smtp.from_name,
+        )?;
 
         require_positive_u64("captcha.length", self.captcha.length as u64)?;
         require_positive_u64("captcha.width", self.captcha.width as u64)?;
@@ -1811,18 +1898,6 @@ impl AppConfig {
             });
         }
 
-        require_port(
-            "smtp.mailpit_smtp_host_port",
-            self.smtp.mailpit_smtp_host_port,
-        )?;
-        require_port(
-            "smtp.mailpit_web_host_port",
-            self.smtp.mailpit_web_host_port,
-        )?;
-        require_non_empty("smtp.smtp_host", &self.smtp.smtp_host)?;
-        require_port("smtp.smtp_port", self.smtp.smtp_port)?;
-        require_non_empty("smtp.smtp_from", &self.smtp.smtp_from)?;
-
         require_positive_u64("chain.anvil_chain_id", self.chain.anvil_chain_id)?;
         require_port("chain.anvil_host_port", self.chain.anvil_host_port)?;
         require_non_empty("chain.evm_rpc_url", &self.chain.evm_rpc_url)?;
@@ -1943,9 +2018,27 @@ bootstrap_admin_email = "admin@test.internal"
 bootstrap_admin_display_name = "Test Admin"
 bootstrap_admin_password = "test-password"
 [mail]
+channel = "mailpit"
+template_dir = "templates/mail"
+timeout_seconds = 10
+[mail.mailpit]
+smtp_host = "localhost"
+smtp_port = 1025
+smtp_security = "smtp"
+smtp_username = ""
+smtp_password = ""
+from_email = "noreply@test.internal"
+from_name = "Test Local"
+http_base_url = "http://localhost:8025"
+[mail.external_smtp]
+provider = "qq"
+host = "smtp.qq.com"
+port = 587
+security = "starttls"
 username = "test-mail-user"
 password = "test-mail-pass"
 from_email = "noreply@test.internal"
+from_name = "Test External"
 [license.token]
 pepper = "test-license-token-pepper"
 "#;

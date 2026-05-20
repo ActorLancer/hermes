@@ -1,0 +1,9 @@
+[mail.external_smtp]
+provider = "qq"
+host = "smtp.qq.com"
+port = 587
+security = "starttls" # smtp | smtps | starttls
+username = "656290187@qq.com"
+password = "hzcwiwsllwkvbcei"
+from_email = "656290187@qq.com"
+from_name = "数据交易平台"

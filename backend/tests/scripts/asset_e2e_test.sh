@@ -11,6 +11,7 @@ NOW="$(date +%s)"
 PG="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
+source "$SCRIPT_DIR/lib/tbox.sh"
 
 if [[ -f "$ENV_FILE" ]]; then
   _env_val() { grep "^${1}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs; }
@@ -29,33 +30,29 @@ NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $*"; }
 fail() { echo -e "${RED}[FAIL]${NC} $*"; exit 1; }
 
-# ── Helper: extract email verification code from Mailpit ────────────────
+# ── Helper: extract email verification code via tbox ────────────────────
 get_email_code() {
   local email="$1"
-  local msg_id
-  msg_id=$(curl --noproxy "*" -sS "http://localhost:8025/api/v1/search?query=to:${email}" \
-    | jq -r '.messages[0].ID // empty')
-  if [ -z "$msg_id" ]; then sleep 1; msg_id=$(curl --noproxy "*" -sS "http://localhost:8025/api/v1/search?query=to:${email}" | jq -r '.messages[0].ID // empty'); fi
-  [ -z "$msg_id" ] && return 1
-  curl --noproxy "*" -sS "http://localhost:8025/api/v1/message/$msg_id" \
-    | jq -r '.Text // .HTML // empty' \
-    | perl -0ne 'if (/验证码为：\s*\*?(\d{6})\*?/) { print "$1\n" }'
+  local since="${2:-0}"
+  tbox_extract_code "$email" 40 "[0-9]{6}" "" "$since"
 }
 
 # ── Helper: get auth token from login ──────────────────────────────────
 login_as() {
   local username="$1" password="$2" email="${3:-$1@hermes-test.local}"
   local captcha_json captcha_id captcha_answer resp
+  local since
   captcha_json="$("${CURL[@]}" "$API/api/v1/auth/captcha")"
   captcha_id="$(echo "$captcha_json" | jq -r '.captcha_id')"
   captcha_answer="dummy"
+  since="$(date +%s)"
   resp=$("${CURL[@]}" -X POST "$API/api/v1/auth/login/start" \
     -H 'Content-Type: application/json' \
     -d "{\"account\":\"$username\",\"password\":\"$password\",\"captcha_id\":\"$captcha_id\",\"captcha_answer\":\"$captcha_answer\"}")
   local login_id
   login_id=$(echo "$resp" | jq -r '.challenge_id')
   local email_code
-  email_code=$(get_email_code "$email")
+  email_code=$(get_email_code "$email" "$since")
   local tokens
   tokens=$("${CURL[@]}" -X POST "$API/api/v1/auth/login/verify" \
     -H 'Content-Type: application/json' \

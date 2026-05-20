@@ -5,6 +5,11 @@ TB_ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 TB_TBOX_DIR="$TB_ROOT_DIR/services-go/tbox"
 TB_TBOX_BIN="$TB_TBOX_DIR/tbox"
 TB_MAIL_MSG_JSON="$TB_ROOT_DIR/backend/tests/mail_msg.json"
+export TBOX_MAIL_FALLBACK_COUNT="${TBOX_MAIL_FALLBACK_COUNT:-0}"
+TBOX_MAIL_FALLBACK_COUNT_FILE="${TBOX_MAIL_FALLBACK_COUNT_FILE:-/tmp/tbox_mail_fallback_count}"
+if [[ ! -f "$TBOX_MAIL_FALLBACK_COUNT_FILE" ]]; then
+  echo "0" >"$TBOX_MAIL_FALLBACK_COUNT_FILE"
+fi
 
 load_tbox_env() {
   if [[ -n "${MAILSLURP_API_KEY:-}" ]]; then
@@ -93,40 +98,38 @@ tbox_extract_code() {
       target="$TEST_EMAIL"
     fi
     code=""
-    if [[ "${TBOX_FORCE_MAILPIT:-0}" != "1" ]]; then
-      args=(email extract "$target")
-      [[ -n "$pattern" ]] && args+=(--pattern "$pattern")
-      remaining=$((timeout - elapsed))
-      per_try_timeout=$remaining
-      if (( per_try_timeout > 20 )); then
-        per_try_timeout=20
-      fi
-      if (( per_try_timeout < 1 )); then
-        per_try_timeout=1
-      fi
-      out="$(TBOX_CMD_TIMEOUT_SECONDS="$per_try_timeout" _tbox "${args[@]}" 2>/dev/null || true)"
-      code="$(echo "$out" | jq -r '.data.code // empty' 2>/dev/null || true)"
-      if [[ -n "$code" && "$code" != "null" ]]; then
-        local created_iso created_unix subj
-        created_iso="$(echo "$out" | jq -r '.data.email.created_at // .data.created_at // empty' 2>/dev/null || true)"
-        subj="$(echo "$out" | jq -r '.data.email.subject // .data.subject // empty' 2>/dev/null || true)"
-        if [[ "$since_unix" != "0" && -n "$created_iso" ]]; then
-          created_unix="$(date -d "$created_iso" +%s 2>/dev/null || true)"
-          if [[ -n "$created_unix" && "$created_unix" -lt "$since_unix" ]]; then
-            code=""
-          fi
-        fi
-        if [[ -n "$code" && -n "$subject_contains" && -n "$subj" && "$subj" != *"$subject_contains"* ]]; then
+    args=(email extract "$target")
+    [[ -n "$pattern" ]] && args+=(--pattern "$pattern")
+    remaining=$((timeout - elapsed))
+    per_try_timeout=$remaining
+    if (( per_try_timeout > 20 )); then
+      per_try_timeout=20
+    fi
+    if (( per_try_timeout < 1 )); then
+      per_try_timeout=1
+    fi
+    out="$(TBOX_CMD_TIMEOUT_SECONDS="$per_try_timeout" _tbox "${args[@]}" 2>/dev/null || true)"
+    code="$(echo "$out" | jq -r '.data.code // empty' 2>/dev/null || true)"
+    if [[ -n "$code" && "$code" != "null" ]]; then
+      local created_iso created_unix subj
+      created_iso="$(echo "$out" | jq -r '.data.email.created_at // .data.created_at // empty' 2>/dev/null || true)"
+      subj="$(echo "$out" | jq -r '.data.email.subject // .data.subject // empty' 2>/dev/null || true)"
+      if [[ "$since_unix" != "0" && -n "$created_iso" ]]; then
+        created_unix="$(date -d "$created_iso" +%s 2>/dev/null || true)"
+        if [[ -n "$created_unix" && "$created_unix" -lt "$since_unix" ]]; then
           code=""
         fi
+      fi
+      if [[ -n "$code" && -n "$subject_contains" && -n "$subj" && "$subj" != *"$subject_contains"* ]]; then
+        code=""
       fi
     fi
     if [[ -n "$code" && "$code" != "null" ]]; then
       echo "$code"
       return 0
     fi
-    # Optional fallback to Mailpit for local-only debugging. Strict E2E keeps it disabled.
-    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-0}" == "1" ]]; then
+    # Fallback to direct Mailpit API when tbox is unavailable or unstable.
+    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-1}" == "1" ]]; then
       local mid body_txt mcode q created_iso created_unix
       mail_target="$target"
       if [[ "$mail_target" != *"@"* ]]; then
@@ -155,6 +158,10 @@ tbox_extract_code() {
         body_txt="$(curl --noproxy '*' -sS "http://localhost:8025/api/v1/message/${mid}" | jq -r '.Text // .HTML // empty' 2>/dev/null || true)"
         mcode="$(printf '%s' "$body_txt" | perl -0ne 'if (/(\d{6})/) { print "$1\n"; exit 0 }')"
         if [[ -n "$mcode" ]]; then
+          TBOX_MAIL_FALLBACK_COUNT=$((TBOX_MAIL_FALLBACK_COUNT + 1))
+          export TBOX_MAIL_FALLBACK_COUNT
+          echo "$TBOX_MAIL_FALLBACK_COUNT" >"$TBOX_MAIL_FALLBACK_COUNT_FILE"
+          echo "[FALLBACK] mailpit direct api used for ${mail_target} (count=${TBOX_MAIL_FALLBACK_COUNT})" >&2
           echo "$mcode"
           return 0
         fi

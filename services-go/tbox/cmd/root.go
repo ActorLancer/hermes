@@ -17,10 +17,10 @@ var (
 // RootCmd is the base command for tbox.
 var RootCmd = &cobra.Command{
 	Use:   "tbox",
-	Short: "Test automation toolbox for IMAP email operations",
+	Short: "Test automation toolbox for email/captcha operations",
 	Long: `tbox is a CLI tool for test automation that reads inbox emails
-and extracts email verification codes. Used by integration test scripts
-to automate registration/login flows requiring email verification.`,
+from configured backends (mailpit or imap) and extracts email verification
+codes. Used by integration test scripts to automate auth flows.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		var err error
 		cfg, err = config.Load(cfgFile)

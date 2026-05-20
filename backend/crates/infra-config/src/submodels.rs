@@ -157,17 +157,6 @@ pub struct StorageConfig {
     pub s3: S3Config,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct SmtpConfig {
-    pub mailpit_smtp_host_port: u16,
-    pub mailpit_web_host_port: u16,
-    pub smtp_host: String,
-    pub smtp_port: u16,
-    pub smtp_username: String,
-    pub smtp_password: SecretString,
-    pub smtp_from: String,
-}
-
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ChainConfig {
     pub anvil_chain_id: u64,
@@ -227,9 +216,27 @@ pub enum MailSecurity {
     Starttls,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MailChannel {
+    Mailpit,
+    ExternalSmtp,
+}
+
 #[derive(Debug, Clone, Deserialize)]
-pub struct MailConfig {
-    pub enabled: bool,
+pub struct MailpitConfig {
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: MailSecurity,
+    pub smtp_username: String,
+    pub smtp_password: SecretString,
+    pub from_email: String,
+    pub from_name: String,
+    pub http_base_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExternalSmtpConfig {
     pub provider: String,
     pub host: String,
     pub port: u16,
@@ -238,8 +245,15 @@ pub struct MailConfig {
     pub password: SecretString,
     pub from_email: String,
     pub from_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MailConfig {
+    pub channel: MailChannel,
     pub template_dir: String,
     pub timeout_seconds: u64,
+    pub mailpit: MailpitConfig,
+    pub external_smtp: ExternalSmtpConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

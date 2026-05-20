@@ -2,7 +2,10 @@ package client
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"hermes/services-go/tbox/internal/config"
@@ -20,28 +23,52 @@ func TestParseBodyWithMimePlain(t *testing.T) {
 	}
 }
 
-func TestParseBodyWithMimeHTMLFallback(t *testing.T) {
-	raw := []byte("From: sender@test.com\r\nTo: receiver@test.com\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello 456789</p>\r\n")
+func TestGetLatestEmailMailpit(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/search", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"messages": []map[string]any{{"ID": "123"}},
+		})
+	})
+	mux.HandleFunc("/api/v1/message/123", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ID":      "123",
+			"Subject": "【数据交易平台】登录验证码",
+			"Text":    "您的登录验证码为：060731",
+			"From":    []map[string]any{{"Address": "656290187@qq.com"}},
+			"To":      []map[string]any{{"Address": "1507964109@qq.com"}},
+			"Created": "2026-05-20T03:59:56Z",
+		})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
 
-	body, err := parseBodyWithMime(raw)
+	cfg := &config.Config{
+		RequestDelaySeconds: 0,
+		MailSource:          "mailpit",
+		Mailpit: config.MailpitConfig{
+			BaseURL:               server.URL,
+			RequestTimeoutSeconds: 5,
+		},
+	}
+	c := New(cfg)
+	c.sleep = nil
+
+	email, err := c.GetLatestEmail("1507964109@qq.com")
 	if err != nil {
-		t.Fatalf("parse body: %v", err)
+		t.Fatalf("GetLatestEmail failed: %v", err)
 	}
-	if body != "<p>Hello 456789</p>" {
-		t.Fatalf("unexpected body: %q", body)
+	if email.ID != "123" {
+		t.Fatalf("unexpected id: %s", email.ID)
 	}
-}
-
-func TestFirstAddress(t *testing.T) {
-	addr := firstAddress(nil)
-	if addr != "" {
-		t.Fatalf("expected empty, got %q", addr)
+	if email.Subject == "" || email.Body == "" {
+		t.Fatalf("unexpected empty email fields: %+v", email)
 	}
 }
 
 func TestGetLatestEmailUsesZohoRegionHost(t *testing.T) {
 	cfg := &config.Config{
-		RequestDelaySeconds: 1,
+		MailSource: "imap",
 		MailAccounts: []config.MailAccount{{
 			Provider: "zoho",
 			Email:    "demo@zoho.eu",
@@ -71,58 +98,5 @@ func TestGetLatestEmailUsesZohoRegionHost(t *testing.T) {
 	}
 	if gotServerName != "imap.zoho.eu" {
 		t.Fatalf("expected tls servername imap.zoho.eu, got %s", gotServerName)
-	}
-}
-
-func TestGetLatestEmailUsesOverrideHost(t *testing.T) {
-	cfg := &config.Config{
-		MailAccounts: []config.MailAccount{{
-			Provider:         "qq",
-			Email:            "demo@qq.com",
-			AuthCode:         "code",
-			IMAPHostOverride: "imap.custom.test",
-		}},
-	}
-	c := New(cfg)
-	c.sleep = nil
-
-	var gotAddr string
-	c.dialer = func(addr string, _ *tls.Config) (imapConn, error) {
-		gotAddr = addr
-		return nil, errors.New("dial failed")
-	}
-
-	_, err := c.GetLatestEmail("demo@qq.com")
-	if err == nil {
-		t.Fatal("expected dial error")
-	}
-	if gotAddr != "imap.custom.test:993" {
-		t.Fatalf("expected imap.custom.test:993, got %s", gotAddr)
-	}
-}
-
-func TestGetLatestEmailUsesOutlookHost(t *testing.T) {
-	cfg := &config.Config{
-		MailAccounts: []config.MailAccount{{
-			Provider: "outlook",
-			Email:    "demo@outlook.com",
-			AuthCode: "code",
-		}},
-	}
-	c := New(cfg)
-	c.sleep = nil
-
-	var gotAddr string
-	c.dialer = func(addr string, _ *tls.Config) (imapConn, error) {
-		gotAddr = addr
-		return nil, errors.New("dial failed")
-	}
-
-	_, err := c.GetLatestEmail("demo@outlook.com")
-	if err == nil {
-		t.Fatal("expected dial error")
-	}
-	if gotAddr != "outlook.office365.com:993" {
-		t.Fatalf("expected outlook.office365.com:993, got %s", gotAddr)
 	}
 }

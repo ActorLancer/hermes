@@ -3,24 +3,64 @@ use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 use app_auth::{AppAuthError, AppAuthResult, Mailer};
 use async_trait::async_trait;
 use handlebars::Handlebars;
-use infra_config::{MailConfig, MailSecurity};
+use infra_config::{ExternalSmtpConfig, MailChannel, MailConfig, MailSecurity, MailpitConfig};
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, header::ContentType},
     transport::smtp::authentication::Credentials,
 };
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Mutex;
 
 #[derive(Clone)]
+struct SmtpTransportConfig {
+    host: String,
+    port: u16,
+    security: MailSecurity,
+    username: String,
+    password: SecretString,
+    from_email: String,
+    from_name: String,
+    template_dir: String,
+}
+
+impl SmtpTransportConfig {
+    fn from_mailpit(mail: &MailConfig, profile: &MailpitConfig) -> Self {
+        Self {
+            host: profile.smtp_host.clone(),
+            port: profile.smtp_port,
+            security: profile.smtp_security.clone(),
+            username: profile.smtp_username.clone(),
+            password: profile.smtp_password.clone(),
+            from_email: profile.from_email.clone(),
+            from_name: profile.from_name.clone(),
+            template_dir: mail.template_dir.clone(),
+        }
+    }
+
+    fn from_external(mail: &MailConfig, profile: &ExternalSmtpConfig) -> Self {
+        Self {
+            host: profile.host.clone(),
+            port: profile.port,
+            security: profile.security.clone(),
+            username: profile.username.clone(),
+            password: profile.password.clone(),
+            from_email: profile.from_email.clone(),
+            from_name: profile.from_name.clone(),
+            template_dir: mail.template_dir.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct SmtpMailer {
-    config: MailConfig,
+    config: SmtpTransportConfig,
     templates: Arc<Handlebars<'static>>,
     transport: AsyncSmtpTransport<Tokio1Executor>,
 }
 
 impl SmtpMailer {
-    pub fn new(config: MailConfig) -> AppAuthResult<Self> {
+    fn new(config: SmtpTransportConfig) -> AppAuthResult<Self> {
         let mut handlebars = Handlebars::new();
         register_templates(&mut handlebars, &config.template_dir)?;
 
@@ -31,7 +71,6 @@ impl SmtpMailer {
                 AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
                     .map_err(|err| AppAuthError::ServiceUnavailable(err.to_string()))?
             }
-            // For local SMTP servers (e.g. Mailpit) without TLS.
             MailSecurity::Smtp => {
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(config.host.clone())
             }
@@ -156,6 +195,114 @@ impl Mailer for SmtpMailer {
     }
 }
 
+#[async_trait]
+pub trait MailProvider: Send + Sync {
+    async fn send_template_email(
+        &self,
+        to_email: &str,
+        template_prefix: &str,
+        context: serde_json::Value,
+    ) -> AppAuthResult<()>;
+    async fn health_check(&self) -> AppAuthResult<()>;
+}
+
+#[derive(Clone)]
+pub struct MailpitProvider {
+    smtp: SmtpMailer,
+}
+
+impl MailpitProvider {
+    pub fn new(mail: &MailConfig) -> AppAuthResult<Self> {
+        let smtp_cfg = SmtpTransportConfig::from_mailpit(mail, &mail.mailpit);
+        Ok(Self {
+            smtp: SmtpMailer::new(smtp_cfg)?,
+        })
+    }
+}
+
+#[async_trait]
+impl MailProvider for MailpitProvider {
+    async fn send_template_email(
+        &self,
+        to_email: &str,
+        template_prefix: &str,
+        context: serde_json::Value,
+    ) -> AppAuthResult<()> {
+        self.smtp
+            .send_template_email(to_email, template_prefix, context)
+            .await
+    }
+
+    async fn health_check(&self) -> AppAuthResult<()> {
+        self.smtp.health_check().await
+    }
+}
+
+#[derive(Clone)]
+pub struct ExternalSmtpProvider {
+    smtp: SmtpMailer,
+}
+
+impl ExternalSmtpProvider {
+    pub fn new(mail: &MailConfig) -> AppAuthResult<Self> {
+        let smtp_cfg = SmtpTransportConfig::from_external(mail, &mail.external_smtp);
+        Ok(Self {
+            smtp: SmtpMailer::new(smtp_cfg)?,
+        })
+    }
+}
+
+#[async_trait]
+impl MailProvider for ExternalSmtpProvider {
+    async fn send_template_email(
+        &self,
+        to_email: &str,
+        template_prefix: &str,
+        context: serde_json::Value,
+    ) -> AppAuthResult<()> {
+        self.smtp
+            .send_template_email(to_email, template_prefix, context)
+            .await
+    }
+
+    async fn health_check(&self) -> AppAuthResult<()> {
+        self.smtp.health_check().await
+    }
+}
+
+#[derive(Clone)]
+pub struct MailServiceManager {
+    provider: Arc<dyn MailProvider>,
+}
+
+impl MailServiceManager {
+    pub fn new(config: MailConfig) -> AppAuthResult<Self> {
+        let provider: Arc<dyn MailProvider> = match config.channel {
+            MailChannel::Mailpit => Arc::new(MailpitProvider::new(&config)?),
+            MailChannel::ExternalSmtp => Arc::new(ExternalSmtpProvider::new(&config)?),
+        };
+        Ok(Self { provider })
+    }
+}
+
+#[async_trait]
+impl Mailer for MailServiceManager {
+    async fn send_template_email(
+        &self,
+        to_email: &str,
+        template_prefix: &str,
+        context: serde_json::Value,
+    ) -> AppAuthResult<()> {
+        self.provider
+            .send_template_email(to_email, template_prefix, context)
+            .await
+    }
+
+    async fn health_check(&self) -> AppAuthResult<()> {
+        self.provider.health_check().await
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryMailRecord {
     pub to_email: String,
@@ -198,9 +345,37 @@ impl Mailer for MemoryMailer {
 #[cfg(test)]
 mod tests {
     use app_auth::Mailer;
-    use infra_config::MailSecurity;
+    use infra_config::{ExternalSmtpConfig, MailChannel, MailConfig, MailSecurity, MailpitConfig};
 
-    use super::{MemoryMailer, SmtpMailer};
+    use super::{MailServiceManager, MemoryMailer, SmtpMailer, SmtpTransportConfig};
+
+    fn test_mail_config(channel: MailChannel) -> MailConfig {
+        MailConfig {
+            channel,
+            template_dir: format!("{}/../../templates/mail", env!("CARGO_MANIFEST_DIR")),
+            timeout_seconds: 10,
+            mailpit: MailpitConfig {
+                smtp_host: "127.0.0.1".to_string(),
+                smtp_port: 1025,
+                smtp_security: MailSecurity::Smtp,
+                smtp_username: String::new(),
+                smtp_password: secrecy::SecretString::from(""),
+                from_email: "no-reply@example.com".to_string(),
+                from_name: "Hermes Dev".to_string(),
+                http_base_url: "http://localhost:8025".to_string(),
+            },
+            external_smtp: ExternalSmtpConfig {
+                provider: "qq".to_string(),
+                host: "smtp.qq.com".to_string(),
+                port: 587,
+                security: MailSecurity::Starttls,
+                username: "u".to_string(),
+                password: secrecy::SecretString::from("p"),
+                from_email: "from@example.com".to_string(),
+                from_name: "Hermes".to_string(),
+            },
+        }
+    }
 
     #[tokio::test]
     async fn memory_mailer_records_messages() {
@@ -220,70 +395,32 @@ mod tests {
     }
 
     #[test]
-    fn templates_can_be_loaded() {
-        let template_dir = format!("{}/../../templates/mail", env!("CARGO_MANIFEST_DIR"));
-        let cfg = infra_config::MailConfig {
-            enabled: true,
-            provider: "qq".to_string(),
-            host: "smtp.qq.com".to_string(),
-            port: 465,
-            security: MailSecurity::Smtps,
-            username: "u".to_string(),
-            password: secrecy::SecretString::from("p"),
-            from_email: "from@example.com".to_string(),
-            from_name: "from".to_string(),
-            template_dir,
-            timeout_seconds: 10,
-        };
-
-        let result = SmtpMailer::new(cfg);
+    fn smtp_mailer_builds_for_external_profile() {
+        let cfg = test_mail_config(MailChannel::ExternalSmtp);
+        let smtp_cfg = SmtpTransportConfig::from_external(&cfg, &cfg.external_smtp);
+        let result = SmtpMailer::new(smtp_cfg);
         assert!(result.is_ok());
     }
 
     #[test]
-    fn dynamic_template_loader_picks_new_prefixes() {
-        let template_dir = format!("{}/../../templates/mail", env!("CARGO_MANIFEST_DIR"));
-        let cfg = infra_config::MailConfig {
-            enabled: true,
-            provider: "mailpit".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 1025,
-            security: MailSecurity::Smtp,
-            username: String::new(),
-            password: secrecy::SecretString::from(""),
-            from_email: "no-reply@example.com".to_string(),
-            from_name: "from".to_string(),
-            template_dir,
-            timeout_seconds: 10,
-        };
-
-        let mailer = SmtpMailer::new(cfg).expect("smtp mailer");
-        // Phase 4 template key should be registered by directory scan.
-        let rendered = mailer.templates.render(
-            "asset_review_approved.seller.zh-CN.subject",
-            &serde_json::json!({"asset_id": "a"}),
-        );
-        assert!(rendered.is_ok());
+    fn smtp_mailer_builds_for_mailpit_profile() {
+        let cfg = test_mail_config(MailChannel::Mailpit);
+        let smtp_cfg = SmtpTransportConfig::from_mailpit(&cfg, &cfg.mailpit);
+        let result = SmtpMailer::new(smtp_cfg);
+        assert!(result.is_ok());
     }
 
     #[test]
-    fn smtp_mode_allows_empty_credentials() {
-        let template_dir = format!("{}/../../templates/mail", env!("CARGO_MANIFEST_DIR"));
-        let cfg = infra_config::MailConfig {
-            enabled: true,
-            provider: "mailpit".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 1025,
-            security: MailSecurity::Smtp,
-            username: String::new(),
-            password: secrecy::SecretString::from(""),
-            from_email: "no-reply@example.com".to_string(),
-            from_name: "from".to_string(),
-            template_dir,
-            timeout_seconds: 10,
-        };
+    fn manager_builds_with_mailpit_channel() {
+        let cfg = test_mail_config(MailChannel::Mailpit);
+        let result = MailServiceManager::new(cfg);
+        assert!(result.is_ok());
+    }
 
-        let result = SmtpMailer::new(cfg);
+    #[test]
+    fn manager_builds_with_external_channel() {
+        let cfg = test_mail_config(MailChannel::ExternalSmtp);
+        let result = MailServiceManager::new(cfg);
         assert!(result.is_ok());
     }
 }

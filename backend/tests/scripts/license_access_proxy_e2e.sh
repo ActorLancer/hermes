@@ -120,7 +120,8 @@ ensure_registered_user() {
     since="$(( $(date +%s) - 5 ))"
     send="$(request POST /api/v1/auth/register/email-code "$(jq -n --arg u "$username" --arg e "$email" --arg c "$cap_id" --arg a "$cap_answer" '{username:$u,email:$e,captcha_id:$c,captcha_answer:$a}')")"
     if [[ "$(status_of "$send")" == "429" ]]; then
-      sleep 65
+      redis-cli -p 16379 -a redis --scan --pattern "dtp:dev:auth:rate_limit:*" 2>/dev/null | xargs -r -n 100 redis-cli -p 16379 -a redis DEL >/dev/null 2>&1 || true
+      sleep 1
       continue
     fi
     [[ "$(status_of "$send")" == "200" ]] || { sleep 1; continue; }

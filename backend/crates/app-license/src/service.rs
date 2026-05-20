@@ -4858,6 +4858,28 @@ impl LicenseService {
                     Some(v.to_string())
                 }
             });
+        let hosted_clickhouse_database = input
+            .hosted_clickhouse_database
+            .as_deref()
+            .map(str::trim)
+            .and_then(|v| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            });
+        let hosted_clickhouse_view = input
+            .hosted_clickhouse_view
+            .as_deref()
+            .map(str::trim)
+            .and_then(|v| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            });
         if provider_mode == "proxy" {
             if upstream_path.is_none() {
                 return Err(AppLicenseError::InvalidInput(
@@ -4867,6 +4889,11 @@ impl LicenseService {
         } else if hosted_query_template.is_none() {
             return Err(AppLicenseError::InvalidInput(
                 "hosted endpoint requires hosted_query_template".to_string(),
+            ));
+        } else if hosted_clickhouse_database.is_none() || hosted_clickhouse_view.is_none() {
+            return Err(AppLicenseError::InvalidInput(
+                "hosted endpoint requires hosted_clickhouse_database and hosted_clickhouse_view"
+                    .to_string(),
             ));
         }
         if input.max_rows_default.is_some_and(|v| v <= 0) {
@@ -4881,8 +4908,6 @@ impl LicenseService {
         }
         let request_schema = input.request_schema.clone();
         let response_schema = input.response_schema.clone();
-        let hosted_clickhouse_database = input.hosted_clickhouse_database.clone();
-        let hosted_clickhouse_view = input.hosted_clickhouse_view.clone();
         let allowed_headers = input.allowed_headers.clone().unwrap_or_default();
         let blocked_headers = if let Some(v) = input.blocked_headers {
             v
@@ -4945,6 +4970,12 @@ impl LicenseService {
             let sql_template = input.hosted_query_template.clone().ok_or_else(|| {
                 AppLicenseError::InvalidInput("missing hosted_query_template".to_string())
             })?;
+            let clickhouse_database = hosted_clickhouse_database.clone().ok_or_else(|| {
+                AppLicenseError::InvalidInput("missing hosted_clickhouse_database".to_string())
+            })?;
+            let clickhouse_view = hosted_clickhouse_view.clone().ok_or_else(|| {
+                AppLicenseError::InvalidInput("missing hosted_clickhouse_view".to_string())
+            })?;
             sqlx::query(
                 r#"INSERT INTO api_hosted_query_templates (
                      id, endpoint_id, template_version, sql_template,
@@ -4962,8 +4993,8 @@ impl LicenseService {
             .bind(Uuid::now_v7())
             .bind(endpoint_id)
             .bind(sql_template)
-            .bind(hosted_clickhouse_database)
-            .bind(hosted_clickhouse_view)
+            .bind(clickhouse_database)
+            .bind(clickhouse_view)
             .bind(request_schema.clone())
             .bind(response_schema.clone())
             .bind(input.max_rows_default.unwrap_or(1000))

@@ -3,8 +3,6 @@ set -euo pipefail
 
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
 PG_URL="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
-TB_BIN="${TB_BIN:-/home/luna/devm/hermes/services-go/tbox/tbox}"
-TB_CONFIG="${TB_CONFIG:-/home/luna/devm/hermes/services-go/tbox/config/config.yaml}"
 
 SELLER_USERNAME="${SELLER_USERNAME:-}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-}"
@@ -33,6 +31,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
 BACKEND_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 TEST_EMAIL_FROM_ENV=""
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/tbox.sh"
 
 if [[ -f "$ENV_FILE" ]]; then
   _env_val() {
@@ -43,8 +43,14 @@ if [[ -f "$ENV_FILE" ]]; then
   TEST_EMAIL_FROM_ENV="$(_env_val TEST_EMAIL)"
 fi
 
-[[ -x "$TB_BIN" ]] || fail "tb binary not executable: $TB_BIN"
-[[ -f "$TB_CONFIG" ]] || fail "tb config not found: $TB_CONFIG"
+mailbox_target_for_email() {
+  local email="$1"
+  if tbox_use_inbox_email "$email" >/dev/null 2>&1; then
+    echo "$TEST_INBOX_ID"
+  else
+    echo "$email"
+  fi
+}
 
 request() {
   local method="$1" path="$2" data="${3:-}" auth="${4:-}" extra_header="${5:-}"
@@ -102,7 +108,7 @@ start_local_api_and_worker_if_needed() {
   fi
 
   mkdir -p /tmp/hermes-e2e
-  APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" "$BACKEND_ROOT/target/debug/hermes-backend" serve >/tmp/hermes-e2e/script-api.log 2>&1 &
+  APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" APP__CAPTCHA__ENABLED=false "$BACKEND_ROOT/target/debug/hermes-backend" serve >/tmp/hermes-e2e/script-api.log 2>&1 &
   SCRIPT_STARTED_PIDS+=("$!")
   APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" "$BACKEND_ROOT/target/debug/hermes-backend" worker --role all >/tmp/hermes-e2e/script-worker.log 2>&1 &
   SCRIPT_STARTED_PIDS+=("$!")
@@ -121,104 +127,34 @@ start_local_api_and_worker_if_needed() {
   fail "cannot start local api/worker for e2e"
 }
 
-tb_json() {
-  local out rc
-  if out="$(timeout "${TBOX_TIMEOUT_SECONDS:-20}" "$TB_BIN" --config "$TB_CONFIG" -o json "$@" 2>/dev/null)"; then
-    echo "$out"
-    return 0
-  fi
-
-  if command -v setproxy >/dev/null 2>&1 && command -v unsetproxy >/dev/null 2>&1; then
-    warn "tb command failed once, retrying with proxy enabled"
-    setproxy >/dev/null 2>&1 || true
-    out="$(timeout "${TBOX_TIMEOUT_SECONDS:-20}" "$TB_BIN" --config "$TB_CONFIG" -o json "$@" 2>/dev/null)" || rc=$?
-    unsetproxy >/dev/null 2>&1 || true
-    if [[ "${rc:-0}" -eq 0 ]]; then
-      echo "$out"
-      return 0
-    fi
-  fi
-
-  return 1
-}
-
 solve_captcha_code() {
-  local api_captcha body captcha_id image_b64 solved
-  api_captcha="$("${CURL[@]}" "$API_BASE/api/v1/auth/captcha")"
-  captcha_id="$(echo "$api_captcha" | jq -r '.captcha_id // empty')"
-  image_b64="$(echo "$api_captcha" | jq -r '.image_base64 // empty' | sed 's#^data:image/png;base64,##')"
-  [[ -n "$captcha_id" && -n "$image_b64" ]] || return 1
-  body="$(tb_json captcha solve --base64 "$image_b64" || true)"
-  solved="$(echo "$body" | jq -r '.data.code // empty' | tr -d '[:space:]')"
-  [[ -n "$solved" ]] || return 1
-  echo "${captcha_id}|${solved}"
-}
-
-email_code_from_tb() {
-  local email="$1" pattern="${2:-[0-9][0-9][0-9][0-9][0-9][0-9]}" since_unix="${3:-0}" subject_contains="${4:-}" body_contains="${5:-}"
-  local waited timeout=20 latest created_at created_epoch subject body code
-  waited=0
-  while (( waited < timeout )); do
-    latest="$(tb_json email latest "$email" || true)"
-    created_at="$(echo "$latest" | jq -r '.data.created_at // .data.email.created_at // empty')"
-    subject="$(echo "$latest" | jq -r '.data.subject // .data.email.subject // empty')"
-    body="$(echo "$latest" | jq -r '.data.body // .data.email.body // empty')"
-
-    if [[ -n "$created_at" ]]; then
-      created_epoch="$(date -d "$created_at" +%s 2>/dev/null || echo 0)"
-    else
-      created_epoch=0
-    fi
-    if (( created_epoch < since_unix )); then
-      sleep 2
-      waited=$((waited + 2))
-      continue
-    fi
-    if [[ -n "$subject_contains" && "$subject" != *"$subject_contains"* ]]; then
-      sleep 2
-      waited=$((waited + 2))
-      continue
-    fi
-    if [[ -n "$body_contains" && "$body" != *"$body_contains"* ]]; then
-      sleep 2
-      waited=$((waited + 2))
-      continue
-    fi
-
-    code="$(printf '%s' "$body" | perl -0ne 'if (/<strong>\s*([0-9]{6})\s*<\/strong>/i) { print "$1"; exit 0 }')"
-    if [[ -z "$code" ]]; then
-      code="$(printf '%s %s' "$subject" "$body" | perl -0ne 'my $last=""; while(/([0-9]{6})/g){$last=$1} if($last ne ""){print $last; exit 0}')"
-    fi
-    if [[ -n "$code" ]]; then
-      echo "$code"
-      return 0
-    fi
-    sleep 2
-    waited=$((waited + 2))
-  done
-
-  return 1
+  IFS='|' read -r captcha_id captcha_answer < <(get_api_captcha_pair "$API_BASE" "p7_license_grant_login" || true)
+  [[ -n "${captcha_id:-}" && -n "${captcha_answer:-}" ]] || return 1
+  echo "${captcha_id}|${captcha_answer}"
 }
 
 login_token() {
-  local username="$1" password="$2" email="$3" label="$4"
+  local username="$1" password="$2" inbox_id="$3" label="$4"
   local i pair captcha_id captcha_answer start challenge since code verify token
+  tbox_clean_inbox "$inbox_id"
   for i in $(seq 1 12); do
     pair="$(solve_captcha_code || true)"
     [[ -n "$pair" ]] || { sleep 1; continue; }
     captcha_id="${pair%%|*}"
     captcha_answer="${pair##*|}"
-    since="$(( $(date +%s) - 5 ))"
+    since="$(( $(date +%s) - 8 ))"
     start="$(request POST /api/v1/auth/login/start "$(jq -n --arg a "$username" --arg p "$password" --arg c "$captcha_id" --arg ca "$captcha_answer" '{account:$a,password:$p,captcha_id:$c,captcha_answer:$ca}')")"
     if [[ "$(status_of "$start")" != "200" ]]; then
+      if [[ "$(status_of "$start")" == "429" ]]; then
+        clear_auth_rate_limits
+      fi
       sleep 1
       continue
     fi
     challenge="$(body_of "$start" | jq -r '.challenge_id // empty')"
     [[ -n "$challenge" ]] || { sleep 1; continue; }
-    sleep 2
-    code="$(email_code_from_tb "$email" "[0-9]{6}" "$since" "登录" "$username" || true)"
-    [[ -n "$code" ]] || { sleep 2; continue; }
+    code="$(tbox_extract_code "$inbox_id" 20 "[0-9]{6}" "登录" "$since" || true)"
+    [[ -n "$code" ]] || { sleep 1; continue; }
     verify="$(request POST /api/v1/auth/login/verify "$(jq -n --arg c "$challenge" --arg ec "$code" '{challenge_id:$c,email_code:$ec}')")"
     if [[ "$(status_of "$verify")" != "200" ]]; then
       sleep 1
@@ -248,14 +184,15 @@ ensure_registered_user() {
     [[ -n "$pair" ]] || { sleep 1; continue; }
     captcha_id="${pair%%|*}"
     captcha_answer="${pair##*|}"
-    since="$(( $(date +%s) - 5 ))"
+    since="$(( $(date +%s) - 8 ))"
 
     reg_code_payload="$(jq -n --arg u "$username" --arg e "$email" --arg c "$captcha_id" --arg a "$captcha_answer" '{username:$u,email:$e,captcha_id:$c,captcha_answer:$a}')"
     reg_code_resp="$(request POST /api/v1/auth/register/email-code "$reg_code_payload")"
     last_send_status="$(status_of "$reg_code_resp")"
     last_send_body="$(body_of "$reg_code_resp")"
     if [[ "$last_send_status" == "429" ]]; then
-      sleep 65
+      clear_auth_rate_limits
+      sleep 1
       continue
     fi
     if [[ "$last_send_status" != "200" ]]; then
@@ -263,9 +200,8 @@ ensure_registered_user() {
       continue
     fi
 
-    sleep 2
-    reg_code="$(email_code_from_tb "$email" "[0-9]{6}" "$since" "注册" "$username" || true)"
-    [[ -n "$reg_code" ]] || { sleep 2; continue; }
+    reg_code="$(tbox_extract_code "$email" 20 "[0-9]{6}" "注册" "$since" || true)"
+    [[ -n "$reg_code" ]] || { sleep 1; continue; }
 
     reg_payload="$(jq -n --arg u "$username" --arg e "$email" --arg p "$password" --arg d "$display_name" --arg r "$role" --arg ec "$reg_code" '{username:$u,email:$e,display_name:$d,password:$p,role:$r,email_code:$ec}')"
     reg_resp="$(request POST /api/v1/auth/register "$reg_payload")"
@@ -276,7 +212,8 @@ ensure_registered_user() {
       return 0
     fi
     if [[ "$last_reg_status" == "429" ]]; then
-      sleep 65
+      clear_auth_rate_limits
+      sleep 1
       continue
     fi
     sleep 1
@@ -390,14 +327,14 @@ CSV
 
   submit="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" '{}' "$seller_token")"
   if [[ "$(status_of "$submit")" == "401" ]]; then
-    seller_token="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_EMAIL" "seller(relogin)")"
+    seller_token="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_INBOX" "seller(relogin)")"
     submit="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" '{}' "$seller_token")"
   fi
   assert_status "$(status_of "$submit")" 200 "seller submit review"
 
   approve="$(request POST "/api/v1/admin/assets/${asset_id}/versions/${version_id}/approve" '{"comment":"phase7 e2e approve"}' "$admin_token")"
   if [[ "$(status_of "$approve")" == "401" ]]; then
-    admin_token="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_EMAIL" "admin(relogin)")"
+    admin_token="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_INBOX" "admin(relogin)")"
     approve="$(request POST "/api/v1/admin/assets/${asset_id}/versions/${version_id}/approve" '{"comment":"phase7 e2e approve"}' "$admin_token")"
   fi
   assert_status "$(status_of "$approve")" 200 "admin approve asset review"
@@ -415,10 +352,14 @@ pgrep -af "target/debug/hermes-backend worker --role all" >/dev/null || fail "wo
 clear_auth_rate_limits
 pass "api + worker background processes ready"
 
+SELLER_INBOX="$(mailbox_target_for_email "$SELLER_EMAIL")"
+BUYER_INBOX="$(mailbox_target_for_email "$BUYER_EMAIL")"
+ADMIN_INBOX="$(mailbox_target_for_email "$ADMIN_EMAIL")"
+
 echo "=== Phase7 License / Access Grant Full HTTP E2E ==="
 
 step "1) admin 登录（tbox tb）"
-ADMIN_TOKEN="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_EMAIL" "admin")"
+ADMIN_TOKEN="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_INBOX" "admin")"
 
 step "2) 自动补齐 seller/buyer 账号（如缺失）并确保 seller 角色"
 repair_user_email_normalized
@@ -453,8 +394,8 @@ else
 fi
 
 step "3) 登录 seller / buyer（tbox tb）"
-SELLER_TOKEN="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_EMAIL" "seller")"
-BUYER_TOKEN="$(login_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_EMAIL" "buyer")"
+SELLER_TOKEN="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_INBOX" "seller")"
+BUYER_TOKEN="$(login_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_INBOX" "buyer")"
 
 pass "seller_id=$seller_id buyer_id=$buyer_id"
 

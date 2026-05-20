@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,9 +22,16 @@ type MailAccount struct {
 	AutoInferProvider bool   `mapstructure:"auto_infer_provider"`
 }
 
+type MailpitConfig struct {
+	BaseURL               string `mapstructure:"base_url"`
+	RequestTimeoutSeconds int    `mapstructure:"request_timeout_seconds"`
+}
+
 type Config struct {
 	OutputFormat        string        `mapstructure:"output_format"`
 	RequestDelaySeconds int           `mapstructure:"request_delay_seconds"`
+	MailSource          string        `mapstructure:"mail_source"`
+	Mailpit             MailpitConfig `mapstructure:"mailpit"`
 	MailAccounts        []MailAccount `mapstructure:"mail_accounts"`
 }
 
@@ -30,16 +39,18 @@ func Load(cfgFile string) (*Config, error) {
 	v := viper.New()
 
 	v.SetDefault("output_format", "json")
-	v.SetDefault("request_delay_seconds", 10)
+	v.SetDefault("request_delay_seconds", 5)
+	v.SetDefault("mail_source", "mailpit")
+	v.SetDefault("mailpit.request_timeout_seconds", 10)
 
-	// Env vars must be registered BEFORE reading config files so they take
-	// precedence. BindEnv + AutomaticEnv give env vars the highest priority.
 	v.AutomaticEnv()
 	v.SetEnvPrefix("")
-	v.BindEnv("output_format", "TBOX_OUTPUT_FORMAT")
-	v.BindEnv("request_delay_seconds", "TBOX_REQUEST_DELAY_SECONDS")
+	_ = v.BindEnv("output_format", "TBOX_OUTPUT_FORMAT")
+	_ = v.BindEnv("request_delay_seconds", "TBOX_REQUEST_DELAY_SECONDS")
+	_ = v.BindEnv("mail_source", "TBOX_MAIL_SOURCE")
+	_ = v.BindEnv("mailpit.base_url", "TBOX_MAILPIT_BASE_URL")
+	_ = v.BindEnv("mailpit.request_timeout_seconds", "TBOX_MAILPIT_REQUEST_TIMEOUT_SECONDS")
 
-	// Read config.yaml (lowest file priority)
 	if cfgFile != "" {
 		v.SetConfigFile(cfgFile)
 	} else {
@@ -54,7 +65,6 @@ func Load(cfgFile string) (*Config, error) {
 		}
 	}
 
-	// Read .env from config directory (overrides config.yaml, but env vars win)
 	envFile := filepath.Join("config", ".env")
 	if cfgFile != "" {
 		envFile = filepath.Join(filepath.Dir(cfgFile), ".env")
@@ -73,7 +83,6 @@ func Load(cfgFile string) (*Config, error) {
 		}
 	}
 
-	// Also merge CWD .env (lowest priority among env files)
 	if _, err := os.Stat(".env"); err == nil {
 		tmp := viper.New()
 		tmp.SetConfigFile(".env")
@@ -93,7 +102,15 @@ func Load(cfgFile string) (*Config, error) {
 	}
 
 	if cfg.RequestDelaySeconds <= 0 {
-		cfg.RequestDelaySeconds = 10
+		cfg.RequestDelaySeconds = 5
+	}
+	cfg.MailSource = strings.ToLower(strings.TrimSpace(cfg.MailSource))
+	if cfg.MailSource == "" {
+		cfg.MailSource = "mailpit"
+	}
+	cfg.Mailpit.BaseURL = strings.TrimSpace(cfg.Mailpit.BaseURL)
+	if cfg.Mailpit.RequestTimeoutSeconds <= 0 {
+		cfg.Mailpit.RequestTimeoutSeconds = 10
 	}
 
 	for i := range cfg.MailAccounts {
@@ -108,15 +125,28 @@ func Load(cfgFile string) (*Config, error) {
 			}
 		}
 	}
-	seen := make(map[string]struct{}, len(cfg.MailAccounts))
-	for _, account := range cfg.MailAccounts {
-		if err := validateAccount(account); err != nil {
+
+	switch cfg.MailSource {
+	case "mailpit":
+		if err := validateMailpitConfig(cfg.Mailpit); err != nil {
 			return nil, err
 		}
-		if _, exists := seen[account.Email]; exists {
-			return nil, fmt.Errorf("duplicate mail account %s in config", account.Email)
+	case "imap":
+		seen := make(map[string]struct{}, len(cfg.MailAccounts))
+		for _, account := range cfg.MailAccounts {
+			if err := validateAccount(account); err != nil {
+				return nil, err
+			}
+			if _, exists := seen[account.Email]; exists {
+				return nil, fmt.Errorf("duplicate mail account %s in config", account.Email)
+			}
+			seen[account.Email] = struct{}{}
 		}
-		seen[account.Email] = struct{}{}
+		if len(cfg.MailAccounts) == 0 {
+			return nil, fmt.Errorf("mail_source=imap requires at least one mail_accounts entry")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported mail_source %q (allowed: mailpit, imap)", cfg.MailSource)
 	}
 
 	return &cfg, nil
@@ -139,6 +169,38 @@ func (c *Config) FindMailAccount(email string) (*MailAccount, error) {
 	}
 
 	return nil, fmt.Errorf("mail account %s not found in config", email)
+}
+
+func validateMailpitConfig(cfg MailpitConfig) error {
+	if cfg.BaseURL == "" {
+		return fmt.Errorf("mailpit.base_url is required when mail_source=mailpit")
+	}
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil {
+		return fmt.Errorf("invalid mailpit.base_url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("mailpit.base_url must use http or https scheme")
+	}
+	host := u.Host
+	if host == "" {
+		return fmt.Errorf("mailpit.base_url host is required")
+	}
+	hostOnly := host
+	if strings.Contains(hostOnly, ":") {
+		parsedHost, _, err := net.SplitHostPort(hostOnly)
+		if err == nil {
+			hostOnly = parsedHost
+		}
+	}
+	hostOnly = strings.ToLower(strings.TrimSpace(hostOnly))
+	if hostOnly != "localhost" && hostOnly != "127.0.0.1" {
+		return fmt.Errorf("mailpit.base_url must be localhost/127.0.0.1, got %q", hostOnly)
+	}
+	if cfg.RequestTimeoutSeconds <= 0 {
+		return fmt.Errorf("mailpit.request_timeout_seconds must be > 0")
+	}
+	return nil
 }
 
 func validateAccount(account MailAccount) error {
