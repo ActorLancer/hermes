@@ -59,6 +59,7 @@ load_emails_from_file() {
 start_services() {
   step "start stack + reset db + restart api/worker"
   make -C "$REPO_DIR" dev-stack-up >/dev/null
+  (cd "$REPO_DIR" && docker compose --profile gateway up -d etcd apisix >/dev/null)
   make -C "$REPO_DIR" dev-stack-check >/dev/null
 
   (cd "$ROOT_DIR" && cargo run -p cli -- db migrate reset >/dev/null)
@@ -172,6 +173,8 @@ step "phase7.5 delivery e2e"
 ensure_runtime_ready
 run_script "license_access_delivery_e2e.sh" \
   "API_BASE=$API_BASE" \
+  "APISIX_BASE=http://127.0.0.1:19080" \
+  "USE_APISIX_GATEWAY=1" \
   "PG_URL=$PG_URL" \
   "SELLER_USERNAME=$SELLER_USERNAME" \
   "SELLER_PASSWORD=$SELLER_PASSWORD" \
@@ -187,6 +190,8 @@ step "phase7.5 proxy e2e"
 ensure_runtime_ready
 run_script "license_access_proxy_e2e.sh" \
   "API_BASE=$API_BASE" \
+  "APISIX_BASE=http://127.0.0.1:19080" \
+  "USE_APISIX_GATEWAY=1" \
   "PG_URL=$PG_URL" \
   "SELLER_USERNAME=$SELLER_USERNAME" \
   "SELLER_PASSWORD=$SELLER_PASSWORD" \

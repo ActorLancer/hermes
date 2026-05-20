@@ -3570,7 +3570,7 @@ impl LicenseService {
         if let Some(until) = valid_until {
             self.insert_outbox_in_tx(
                 tx,
-                "gateway.route_sync_requested.v1",
+                "gateway.route.sync_requested.v1",
                 "access_grant",
                 Some(grant_id),
                 Some(buyer_id),
@@ -4137,14 +4137,142 @@ impl LicenseService {
             error!(error = ?e, "decode license_status failed");
             AppLicenseError::Internal
         })?;
+        let seller_id: Uuid = row.try_get("seller_id").map_err(|e| {
+            error!(error = ?e, "decode seller_id failed");
+            AppLicenseError::Internal
+        })?;
+        let asset_id: Uuid = row.try_get("asset_id").map_err(|e| {
+            error!(error = ?e, "decode asset_id failed");
+            AppLicenseError::Internal
+        })?;
+        let asset_version_id: Uuid = row.try_get("asset_version_id").map_err(|e| {
+            error!(error = ?e, "decode asset_version_id failed");
+            AppLicenseError::Internal
+        })?;
+        let request_causation = parse_uuid_opt(&request_id);
         if !matches!(token_status.as_str(), "issued" | "accepted")
             || entitlement_status != "active"
             || grant_status != "active"
             || license_status != "active"
         {
+            sqlx::query(
+                "UPDATE delivery_download_sessions SET status='failed', failure_code='status_invalid', failure_message='token/grant/license/entitlement invalid', updated_at=NOW() WHERE id=$1",
+            )
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                r#"INSERT INTO delivery_download_access_logs (
+                     id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                     asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                     status, http_status, bytes_sent, deny_reason, failure_code, failure_message,
+                     started_at, completed_at, latency_ms, created_at
+                   ) VALUES (
+                     $1,$2,$3,$4,$5,$6,$7,
+                     $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                     'denied',401,0,'status_invalid','status_invalid','token/grant/license/entitlement invalid',
+                     NOW(),NOW(),0,NOW()
+                   )"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(token_id)
+            .bind(grant_id)
+            .bind(entitlement_id)
+            .bind(token_id)
+            .bind(buyer_id)
+            .bind(seller_id)
+            .bind(asset_id)
+            .bind(asset_version_id)
+            .bind(&request_id)
+            .bind(request_ip.as_deref())
+            .bind(user_agent.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "download.denied.v1",
+                "download_session",
+                Some(token_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "download_session_id": token_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entitlement_id,
+                    "request_id": request_id,
+                    "deny_reason": "status_invalid"
+                }),
+            )
+            .await?;
+            tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
             return Err(AppLicenseError::Unauthorized);
         }
         if OffsetDateTime::now_utc() >= expires_at {
+            sqlx::query(
+                "UPDATE delivery_download_sessions SET status='failed', failure_code='token_expired', failure_message='download token expired', updated_at=NOW() WHERE id=$1",
+            )
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                error!(error = ?e, "update delivery_download_sessions for token_expired failed");
+                AppLicenseError::Internal
+            })?;
+            sqlx::query(
+                r#"INSERT INTO delivery_download_access_logs (
+                     id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                     asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                     status, http_status, bytes_sent, deny_reason, failure_code, failure_message,
+                     started_at, completed_at, latency_ms, created_at
+                   ) VALUES (
+                     $1,$2,$3,$4,$5,$6,$7,
+                     $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                     'denied',401,0,'token_expired','token_expired','download token expired',
+                     NOW(),NOW(),0,NOW()
+                   )"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(token_id)
+            .bind(grant_id)
+            .bind(entitlement_id)
+            .bind(token_id)
+            .bind(buyer_id)
+            .bind(seller_id)
+            .bind(asset_id)
+            .bind(asset_version_id)
+            .bind(&request_id)
+            .bind(request_ip.as_deref())
+            .bind(user_agent.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                error!(error = ?e, "insert delivery_download_access_logs for token_expired failed");
+                AppLicenseError::Internal
+            })?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "download.denied.v1",
+                "download_session",
+                Some(token_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "download_session_id": token_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entitlement_id,
+                    "request_id": request_id,
+                    "deny_reason": "token_expired"
+                }),
+            )
+            .await?;
+            tx.commit().await.map_err(|e| {
+                error!(error = ?e, "commit token_expired denial failed");
+                AppLicenseError::Internal
+            })?;
             return Err(AppLicenseError::Unauthorized);
         }
         let allowed_ip_cidrs: Option<Vec<String>> =
@@ -4156,6 +4284,59 @@ impl LicenseService {
             && !c.is_empty()
             && !ip_allowed(request_ip.as_deref(), c)
         {
+            sqlx::query(
+                "UPDATE delivery_download_sessions SET status='failed', failure_code='ip_not_allowed', failure_message='request ip is not allowed', updated_at=NOW() WHERE id=$1",
+            )
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                r#"INSERT INTO delivery_download_access_logs (
+                     id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                     asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                     status, http_status, bytes_sent, deny_reason, failure_code, failure_message,
+                     started_at, completed_at, latency_ms, created_at
+                   ) VALUES (
+                     $1,$2,$3,$4,$5,$6,$7,
+                     $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                     'denied',403,0,'ip_not_allowed','ip_not_allowed','request ip is not allowed',
+                     NOW(),NOW(),0,NOW()
+                   )"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(token_id)
+            .bind(grant_id)
+            .bind(entitlement_id)
+            .bind(token_id)
+            .bind(buyer_id)
+            .bind(seller_id)
+            .bind(asset_id)
+            .bind(asset_version_id)
+            .bind(&request_id)
+            .bind(request_ip.as_deref())
+            .bind(user_agent.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "download.denied.v1",
+                "download_session",
+                Some(token_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "download_session_id": token_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entitlement_id,
+                    "request_id": request_id,
+                    "deny_reason": "ip_not_allowed"
+                }),
+            )
+            .await?;
+            tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
             return Err(AppLicenseError::Forbidden);
         }
 
@@ -4175,6 +4356,75 @@ impl LicenseService {
                 e
             })?;
         if !quota_decision.allowed {
+            sqlx::query(
+                "UPDATE delivery_download_sessions SET status='failed', failure_code='quota_exhausted', failure_message='download quota exhausted', updated_at=NOW() WHERE id=$1",
+            )
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                r#"INSERT INTO delivery_download_access_logs (
+                     id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                     asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                     status, http_status, bytes_sent, deny_reason, failure_code, failure_message,
+                     started_at, completed_at, latency_ms, created_at
+                   ) VALUES (
+                     $1,$2,$3,$4,$5,$6,$7,
+                     $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                     'denied',429,0,'quota_exhausted','quota_exhausted','download quota exhausted',
+                     NOW(),NOW(),0,NOW()
+                   )"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(token_id)
+            .bind(grant_id)
+            .bind(entitlement_id)
+            .bind(token_id)
+            .bind(buyer_id)
+            .bind(seller_id)
+            .bind(asset_id)
+            .bind(asset_version_id)
+            .bind(&request_id)
+            .bind(request_ip.as_deref())
+            .bind(user_agent.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "quota.exhausted.v1",
+                "download_entitlement",
+                Some(entitlement_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "download_session_id": token_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entitlement_id,
+                    "request_id": request_id
+                }),
+            )
+            .await?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "download.denied.v1",
+                "download_session",
+                Some(token_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "download_session_id": token_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entitlement_id,
+                    "request_id": request_id,
+                    "deny_reason": "quota_exhausted"
+                }),
+            )
+            .await?;
+            tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
             return Err(AppLicenseError::Unprocessable(
                 "download quota exhausted".to_string(),
             ));
@@ -4202,6 +4452,24 @@ impl LicenseService {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        self.insert_outbox_in_tx(
+            &mut tx,
+            "quota.reserved.v1",
+            "quota_reservation",
+            Some(reservation_id),
+            Some(buyer_id),
+            Some(request_id.as_str()),
+            request_causation,
+            json!({
+                "quota_reservation_id": reservation_id,
+                "download_session_id": token_id,
+                "grant_id": grant_id,
+                "entitlement_id": entitlement_id,
+                "quota_key": "download_count",
+                "units": 1
+            }),
+        )
+        .await?;
 
         sqlx::query(
             "UPDATE delivery_download_sessions SET status='accepted', accepted_at=NOW(), request_id=$2, updated_at=NOW() WHERE id=$1",
@@ -4236,6 +4504,59 @@ impl LicenseService {
         .await
         .map_err(|_| AppLicenseError::Internal)?;
         if updated.is_none() {
+            sqlx::query(
+                "UPDATE delivery_download_sessions SET status='failed', failure_code='already_consumed', failure_message='download token already consumed', updated_at=NOW() WHERE id=$1",
+            )
+            .bind(token_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                r#"INSERT INTO delivery_download_access_logs (
+                     id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                     asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                     status, http_status, bytes_sent, deny_reason, failure_code, failure_message,
+                     started_at, completed_at, latency_ms, created_at
+                   ) VALUES (
+                     $1,$2,$3,$4,$5,$6,$7,
+                     $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                     'denied',401,0,'already_consumed','already_consumed','download token already consumed',
+                     NOW(),NOW(),0,NOW()
+                   )"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(token_id)
+            .bind(grant_id)
+            .bind(entitlement_id)
+            .bind(token_id)
+            .bind(buyer_id)
+            .bind(seller_id)
+            .bind(asset_id)
+            .bind(asset_version_id)
+            .bind(&request_id)
+            .bind(request_ip.as_deref())
+            .bind(user_agent.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "download.denied.v1",
+                "download_session",
+                Some(token_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "download_session_id": token_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entitlement_id,
+                    "request_id": request_id,
+                    "deny_reason": "already_consumed"
+                }),
+            )
+            .await?;
+            tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
             return Err(AppLicenseError::Unauthorized);
         }
         self.insert_outbox_in_tx(
@@ -4288,6 +4609,74 @@ impl LicenseService {
                 .bind(err.to_string())
                 .execute(&mut *tx)
                 .await;
+                let _ = sqlx::query(
+                    r#"INSERT INTO delivery_download_access_logs (
+                         id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                         asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                         status, http_status, bytes_sent, failure_code, failure_message,
+                         started_at, completed_at, latency_ms, created_at
+                       ) VALUES (
+                         $1,$2,$3,$4,$5,$6,$7,
+                         $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                         'failed',502,0,'object_fetch_failed',$13,
+                         NOW(),NOW(),0,NOW()
+                       )"#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(token_id)
+                .bind(grant_id)
+                .bind(entitlement_id)
+                .bind(token_id)
+                .bind(buyer_id)
+                .bind(seller_id)
+                .bind(asset_id)
+                .bind(asset_version_id)
+                .bind(&request_id)
+                .bind(request_ip.as_deref())
+                .bind(user_agent.as_deref())
+                .bind(err.to_string())
+                .execute(&mut *tx)
+                .await;
+                let _ = self
+                    .insert_outbox_in_tx(
+                        &mut tx,
+                        "quota.released.v1",
+                        "quota_reservation",
+                        Some(reservation_id),
+                        Some(buyer_id),
+                        Some(request_id.as_str()),
+                        request_causation,
+                        json!({
+                            "quota_reservation_id": reservation_id,
+                            "download_session_id": token_id,
+                            "grant_id": grant_id,
+                            "entitlement_id": entitlement_id,
+                            "quota_key": "download_count",
+                            "units": 1,
+                            "reason": "upstream_failed"
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .insert_outbox_in_tx(
+                        &mut tx,
+                        "download.failed.v1",
+                        "download_session",
+                        Some(token_id),
+                        Some(buyer_id),
+                        Some(request_id.as_str()),
+                        request_causation,
+                        json!({
+                            "download_session_id": token_id,
+                            "grant_id": grant_id,
+                            "entitlement_id": entitlement_id,
+                            "request_id": request_id,
+                            "failure_code": "object_fetch_failed",
+                            "failure_message": err.to_string()
+                        }),
+                    )
+                    .await;
+                let _ = tx.commit().await;
                 return Err(err);
             }
         };
@@ -4319,6 +4708,74 @@ impl LicenseService {
                     .bind(err.to_string())
                     .execute(&mut *tx)
                     .await;
+                    let _ = sqlx::query(
+                        r#"INSERT INTO delivery_download_access_logs (
+                             id, session_id, grant_id, entitlement_id, token_id, buyer_id, seller_id,
+                             asset_id, asset_version_id, request_id, request_ip, user_agent, method, path,
+                             status, http_status, bytes_sent, failure_code, failure_message,
+                             started_at, completed_at, latency_ms, created_at
+                           ) VALUES (
+                             $1,$2,$3,$4,$5,$6,$7,
+                             $8,$9,$10,$11::inet,$12,'GET','/api/v1/delivery/downloads/{token}',
+                             'failed',416,0,'invalid_range',$13,
+                             NOW(),NOW(),0,NOW()
+                           )"#,
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(token_id)
+                    .bind(grant_id)
+                    .bind(entitlement_id)
+                    .bind(token_id)
+                    .bind(buyer_id)
+                    .bind(seller_id)
+                    .bind(asset_id)
+                    .bind(asset_version_id)
+                    .bind(&request_id)
+                    .bind(request_ip.as_deref())
+                    .bind(user_agent.as_deref())
+                    .bind(err.to_string())
+                    .execute(&mut *tx)
+                    .await;
+                    let _ = self
+                        .insert_outbox_in_tx(
+                            &mut tx,
+                            "quota.released.v1",
+                            "quota_reservation",
+                            Some(reservation_id),
+                            Some(buyer_id),
+                            Some(request_id.as_str()),
+                            request_causation,
+                            json!({
+                                "quota_reservation_id": reservation_id,
+                                "download_session_id": token_id,
+                                "grant_id": grant_id,
+                                "entitlement_id": entitlement_id,
+                                "quota_key": "download_count",
+                                "units": 1,
+                                "reason": "invalid_range"
+                            }),
+                        )
+                        .await;
+                    let _ = self
+                        .insert_outbox_in_tx(
+                            &mut tx,
+                            "download.failed.v1",
+                            "download_session",
+                            Some(token_id),
+                            Some(buyer_id),
+                            Some(request_id.as_str()),
+                            request_causation,
+                            json!({
+                                "download_session_id": token_id,
+                                "grant_id": grant_id,
+                                "entitlement_id": entitlement_id,
+                                "request_id": request_id,
+                                "failure_code": "invalid_range",
+                                "failure_message": err.to_string()
+                            }),
+                        )
+                        .await;
+                    let _ = tx.commit().await;
                     return Err(err);
                 }
             };
@@ -4332,6 +4789,24 @@ impl LicenseService {
         .execute(&mut *tx)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
+        self.insert_outbox_in_tx(
+            &mut tx,
+            "quota.confirmed.v1",
+            "quota_reservation",
+            Some(reservation_id),
+            Some(buyer_id),
+            Some(request_id.as_str()),
+            request_causation,
+            json!({
+                "quota_reservation_id": reservation_id,
+                "download_session_id": token_id,
+                "grant_id": grant_id,
+                "entitlement_id": entitlement_id,
+                "quota_key": "download_count",
+                "units": 1
+            }),
+        )
+        .await?;
 
         if !quota_decision.reserved_in_db {
             sqlx::query(
@@ -4343,12 +4818,6 @@ impl LicenseService {
             .map_err(|_| AppLicenseError::Internal)?;
         }
 
-        let asset_id: Uuid = row
-            .try_get("asset_id")
-            .map_err(|_| AppLicenseError::Internal)?;
-        let asset_version_id: Uuid = row
-            .try_get("asset_version_id")
-            .map_err(|_| AppLicenseError::Internal)?;
         let range_log_id = Uuid::now_v7();
         sqlx::query(
             r#"INSERT INTO delivery_download_ranges (
@@ -5211,8 +5680,6 @@ impl LicenseService {
         let entry = self
             .load_gateway_entry(grant_id, &input.endpoint_key, &input.method)
             .await?;
-        self.enforce_gateway_prechecks(&entry, input.request_ip.as_deref())
-            .await?;
         let idempotency_key = input
             .idempotency_key
             .as_deref()
@@ -5228,7 +5695,14 @@ impl LicenseService {
             .map(Some)
             .unwrap_or(None);
         let gateway_request_id = Uuid::now_v7();
+        let method_upper = input.method.to_ascii_uppercase();
+        let request_causation = parse_uuid_opt(&request_id);
 
+        let mut initial_tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
         sqlx::query(
             r#"INSERT INTO api_gateway_requests (
                  id, request_id, idempotency_key, api_key_id, grant_id, entitlement_id, endpoint_id,
@@ -5254,16 +5728,126 @@ impl LicenseService {
         .bind(entry.asset_id)
         .bind(entry.asset_version_id)
         .bind(&entry.provider_mode)
-        .bind(input.method.to_ascii_uppercase())
+        .bind(&method_upper)
         .bind(&entry.public_path)
         .bind(query_hash.as_deref())
         .bind(body_hash.as_deref())
         .bind(input.request_ip.as_deref())
         .bind(input.user_agent.as_deref())
         .bind(&entry.charge_policy)
-        .execute(&self.pool)
+        .execute(&mut *initial_tx)
         .await
         .map_err(map_sqlx_error)?;
+        self.insert_outbox_in_tx(
+            &mut initial_tx,
+            "api.request.accepted.v1",
+            "api_gateway_request",
+            Some(gateway_request_id),
+            Some(buyer_id),
+            Some(request_id.as_str()),
+            request_causation,
+            json!({
+                "gateway_request_id": gateway_request_id,
+                "request_id": request_id,
+                "grant_id": grant_id,
+                "entitlement_id": entry.entitlement_id,
+                "endpoint_id": entry.endpoint_id,
+                "provider_mode": entry.provider_mode
+            }),
+        )
+        .await?;
+        initial_tx
+            .commit()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        if let Err(err) = self
+            .enforce_gateway_prechecks(&entry, input.request_ip.as_deref())
+            .await
+        {
+            let (deny_reason, http_status) = match &err {
+                AppLicenseError::Forbidden => ("forbidden", 403_i32),
+                AppLicenseError::Conflict(msg) if msg.contains("rate limited") => {
+                    ("rate_limited", 429_i32)
+                }
+                AppLicenseError::Conflict(_) => ("conflict", 409_i32),
+                AppLicenseError::Unprocessable(_) => ("unprocessable", 422_i32),
+                _ => ("denied", 403_i32),
+            };
+            let mut deny_tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                "UPDATE api_gateway_requests SET status='denied', deny_reason=$2, failure_code=$3, failure_message=$4, completed_at=NOW() WHERE id=$1",
+            )
+            .bind(gateway_request_id)
+            .bind(deny_reason)
+            .bind(deny_reason)
+            .bind(err.to_string())
+            .execute(&mut *deny_tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            sqlx::query(
+                r#"INSERT INTO api_call_access_logs (
+                     id, gateway_request_id, request_id, grant_id, entitlement_id, endpoint_id, api_key_id,
+                     buyer_id, seller_id, asset_id, provider_mode, method, path, request_ip, user_agent,
+                     status, http_status, deny_reason, charged, charge_units, latency_ms, failure_code,
+                     failure_message, created_at, completed_at
+                   ) VALUES (
+                     $1,$2,$3,$4,$5,$6,$7,
+                     $8,$9,$10,$11,$12,$13,$14::inet,$15,
+                     'denied',$16,$17,false,0,0,$18,
+                     $19,NOW(),NOW()
+                   )"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(gateway_request_id)
+            .bind(&request_id)
+            .bind(grant_id)
+            .bind(entry.entitlement_id)
+            .bind(entry.endpoint_id)
+            .bind(key_id)
+            .bind(buyer_id)
+            .bind(entry.seller_id)
+            .bind(entry.asset_id)
+            .bind(&entry.provider_mode)
+            .bind(&method_upper)
+            .bind(&entry.public_path)
+            .bind(input.request_ip.as_deref())
+            .bind(input.user_agent.as_deref())
+            .bind(http_status)
+            .bind(deny_reason)
+            .bind(deny_reason)
+            .bind(err.to_string())
+            .execute(&mut *deny_tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut deny_tx,
+                "api.request.denied.v1",
+                "api_gateway_request",
+                Some(gateway_request_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "gateway_request_id": gateway_request_id,
+                    "request_id": request_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entry.entitlement_id,
+                    "endpoint_id": entry.endpoint_id,
+                    "deny_reason": deny_reason
+                }),
+            )
+            .await?;
+            deny_tx
+                .commit()
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            return Err(err);
+        }
 
         let call_started_at = std::time::Instant::now();
         let usage_units = 1i64;
@@ -5277,11 +5861,16 @@ impl LicenseService {
             )
             .await?;
         if !quota_decision.allowed {
+            let mut quota_exhausted_tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
             sqlx::query(
                 "UPDATE api_gateway_requests SET status='denied', deny_reason='quota_exhausted', failure_code='quota_exhausted', completed_at=NOW() WHERE id=$1",
             )
             .bind(gateway_request_id)
-            .execute(&self.pool)
+            .execute(&mut *quota_exhausted_tx)
             .await
             .map_err(|_| AppLicenseError::Internal)?;
             sqlx::query(
@@ -5308,19 +5897,62 @@ impl LicenseService {
             .bind(entry.seller_id)
             .bind(entry.asset_id)
             .bind(&entry.provider_mode)
-            .bind(input.method.to_ascii_uppercase())
+            .bind(&method_upper)
             .bind(&entry.public_path)
             .bind(input.request_ip.as_deref())
             .bind(input.user_agent.as_deref())
-            .execute(&self.pool)
+            .execute(&mut *quota_exhausted_tx)
             .await
             .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut quota_exhausted_tx,
+                "quota.exhausted.v1",
+                "api_entitlement",
+                Some(entry.entitlement_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "gateway_request_id": gateway_request_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entry.entitlement_id,
+                    "endpoint_id": entry.endpoint_id
+                }),
+            )
+            .await?;
+            self.insert_outbox_in_tx(
+                &mut quota_exhausted_tx,
+                "api.request.denied.v1",
+                "api_gateway_request",
+                Some(gateway_request_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "gateway_request_id": gateway_request_id,
+                    "request_id": request_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entry.entitlement_id,
+                    "endpoint_id": entry.endpoint_id,
+                    "deny_reason": "quota_exhausted"
+                }),
+            )
+            .await?;
+            quota_exhausted_tx
+                .commit()
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
             return Err(AppLicenseError::Unprocessable(
                 "api quota exhausted".to_string(),
             ));
         }
 
         let reservation_id = Uuid::now_v7();
+        let mut reserve_tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
         sqlx::query(
             r#"INSERT INTO quota_reservations (
                  id, grant_id, entitlement_type, entitlement_id, quota_key, units, status,
@@ -5339,7 +5971,7 @@ impl LicenseService {
         } else {
             None
         })
-        .execute(&self.pool)
+        .execute(&mut *reserve_tx)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -5348,9 +5980,50 @@ impl LicenseService {
         )
         .bind(gateway_request_id)
         .bind(reservation_id)
-        .execute(&self.pool)
+        .execute(&mut *reserve_tx)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
+        self.insert_outbox_in_tx(
+            &mut reserve_tx,
+            "quota.reserved.v1",
+            "quota_reservation",
+            Some(reservation_id),
+            Some(buyer_id),
+            Some(request_id.as_str()),
+            request_causation,
+            json!({
+                "quota_reservation_id": reservation_id,
+                "gateway_request_id": gateway_request_id,
+                "grant_id": grant_id,
+                "entitlement_id": entry.entitlement_id,
+                "endpoint_id": entry.endpoint_id,
+                "quota_key": "api_call",
+                "units": 1
+            }),
+        )
+        .await?;
+        self.insert_outbox_in_tx(
+            &mut reserve_tx,
+            "api.call.started.v1",
+            "api_gateway_request",
+            Some(gateway_request_id),
+            Some(buyer_id),
+            Some(request_id.as_str()),
+            request_causation,
+            json!({
+                "gateway_request_id": gateway_request_id,
+                "request_id": request_id,
+                "grant_id": grant_id,
+                "entitlement_id": entry.entitlement_id,
+                "endpoint_id": entry.endpoint_id,
+                "provider_mode": entry.provider_mode
+            }),
+        )
+        .await?;
+        reserve_tx
+            .commit()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
 
         let invoke_result = if entry.provider_mode == "hosted" {
             self.invoke_hosted_query(&entry, &input, &request_id).await
@@ -5390,48 +6063,6 @@ impl LicenseService {
         };
 
         // TODO(phase9): support optional dual-end confirmation before final quota confirm.
-        if charged {
-            sqlx::query(
-                "UPDATE quota_reservations SET status='confirmed', confirmed_at=NOW(), updated_at=NOW() WHERE id=$1 AND status='reserved'",
-            )
-            .bind(reservation_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| AppLicenseError::Internal)?;
-            if !quota_decision.reserved_in_db {
-                sqlx::query(
-                    "UPDATE api_entitlements SET used_calls = used_calls + 1, updated_at=NOW() WHERE id=$1",
-                )
-                .bind(entry.entitlement_id)
-                .execute(&self.pool)
-                .await
-                .map_err(|_| AppLicenseError::Internal)?;
-            }
-        } else {
-            self.release_api_quota_atomic(
-                grant_id,
-                entry.entitlement_id,
-                entry.endpoint_id,
-                quota_decision.reserved_in_db,
-            )
-            .await?;
-            sqlx::query(
-                "UPDATE quota_reservations SET status='released', released_at=NOW(), reason=$2, updated_at=NOW() WHERE id=$1 AND status='reserved'",
-            )
-            .bind(reservation_id)
-            .bind(if failure_code.is_some() {
-                "upstream_failed"
-            } else {
-                "not_chargeable"
-            })
-            .execute(&self.pool)
-            .await
-            .map_err(|_| AppLicenseError::Internal)?;
-            if failure_code.is_none() {
-                deny_reason = Some("not_chargeable".to_string());
-            }
-        }
-
         let rows_returned = response_body
             .get("data")
             .and_then(|v| v.as_array())
@@ -5441,6 +6072,102 @@ impl LicenseService {
                 .unwrap_or(0);
         let latency_ms = i64::try_from(call_started_at.elapsed().as_millis()).unwrap_or(0);
         let status_text = if charged { "completed" } else { "failed" };
+
+        let mut finalize_tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        if charged {
+            sqlx::query(
+                "UPDATE quota_reservations SET status='confirmed', confirmed_at=NOW(), updated_at=NOW() WHERE id=$1 AND status='reserved'",
+            )
+            .bind(reservation_id)
+            .execute(&mut *finalize_tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            if !quota_decision.reserved_in_db {
+                sqlx::query(
+                    "UPDATE api_entitlements SET used_calls = used_calls + 1, updated_at=NOW() WHERE id=$1",
+                )
+                .bind(entry.entitlement_id)
+                .execute(&mut *finalize_tx)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            }
+            self.insert_outbox_in_tx(
+                &mut finalize_tx,
+                "quota.confirmed.v1",
+                "quota_reservation",
+                Some(reservation_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "quota_reservation_id": reservation_id,
+                    "gateway_request_id": gateway_request_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entry.entitlement_id,
+                    "endpoint_id": entry.endpoint_id,
+                    "quota_key": "api_call",
+                    "units": usage_units
+                }),
+            )
+            .await?;
+        } else {
+            if quota_decision.reserved_in_db {
+                sqlx::query(
+                    "UPDATE api_entitlements SET used_calls = GREATEST(used_calls - 1, 0), updated_at=NOW() WHERE id=$1",
+                )
+                .bind(entry.entitlement_id)
+                .execute(&mut *finalize_tx)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            } else if let Some(redis) = &self.redis {
+                let key = format!(
+                    "hermes:{}:quota:api_call:{}:{}",
+                    self.env, grant_id, entry.endpoint_id
+                );
+                if let Err(err) = redis.release_quota_floor_zero(&key).await {
+                    warn!(error = ?err, "api quota release on redis failed");
+                }
+            }
+            sqlx::query(
+                "UPDATE quota_reservations SET status='released', released_at=NOW(), reason=$2, updated_at=NOW() WHERE id=$1 AND status='reserved'",
+            )
+            .bind(reservation_id)
+            .bind(if failure_code.is_some() {
+                "upstream_failed"
+            } else {
+                "not_chargeable"
+            })
+            .execute(&mut *finalize_tx)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut finalize_tx,
+                "quota.released.v1",
+                "quota_reservation",
+                Some(reservation_id),
+                Some(buyer_id),
+                Some(request_id.as_str()),
+                request_causation,
+                json!({
+                    "quota_reservation_id": reservation_id,
+                    "gateway_request_id": gateway_request_id,
+                    "grant_id": grant_id,
+                    "entitlement_id": entry.entitlement_id,
+                    "endpoint_id": entry.endpoint_id,
+                    "quota_key": "api_call",
+                    "units": usage_units,
+                    "reason": if failure_code.is_some() { "upstream_failed" } else { "not_chargeable" }
+                }),
+            )
+            .await?;
+            if failure_code.is_none() {
+                deny_reason = Some("not_chargeable".to_string());
+            }
+        }
 
         sqlx::query(
             r#"INSERT INTO api_call_access_logs (
@@ -5468,7 +6195,7 @@ impl LicenseService {
         .bind(entry.seller_id)
         .bind(entry.asset_id)
         .bind(&entry.provider_mode)
-        .bind(&input.method)
+        .bind(&method_upper)
         .bind(&entry.public_path)
         .bind(input.request_ip.as_deref())
         .bind(input.user_agent.as_deref())
@@ -5484,7 +6211,7 @@ impl LicenseService {
         .bind(latency_ms)
         .bind(failure_code.as_deref())
         .bind(failure_message.as_deref())
-        .execute(&self.pool)
+        .execute(&mut *finalize_tx)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
 
@@ -5503,17 +6230,18 @@ impl LicenseService {
         .bind(deny_reason.as_deref())
         .bind(failure_code.as_deref())
         .bind(failure_message.as_deref())
-        .execute(&self.pool)
+        .execute(&mut *finalize_tx)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
 
         if charged {
             sqlx::query("UPDATE api_access_keys SET last_used_at=NOW() WHERE id=$1")
                 .bind(key_id)
-                .execute(&self.pool)
+                .execute(&mut *finalize_tx)
                 .await
                 .map_err(|_| AppLicenseError::Internal)?;
-            self.insert_usage_event(
+            self.insert_usage_event_in_tx(
+                &mut finalize_tx,
                 "api.call.completed",
                 "api_entitlement",
                 entry.entitlement_id,
@@ -5536,6 +6264,39 @@ impl LicenseService {
             )
             .await?;
         }
+        self.insert_outbox_in_tx(
+            &mut finalize_tx,
+            if failure_code.is_some() || !charged {
+                "api.call.failed.v1"
+            } else {
+                "api.call.completed.v1"
+            },
+            "api_gateway_request",
+            Some(gateway_request_id),
+            Some(buyer_id),
+            Some(request_id.as_str()),
+            request_causation,
+            json!({
+                "gateway_request_id": gateway_request_id,
+                "request_id": request_id,
+                "grant_id": grant_id,
+                "entitlement_id": entry.entitlement_id,
+                "endpoint_id": entry.endpoint_id,
+                "provider_mode": entry.provider_mode,
+                "status_code": status_code,
+                "charged": charged,
+                "rows_returned": rows_returned,
+                "bytes_returned": bytes_returned,
+                "latency_ms": latency_ms,
+                "failure_code": failure_code,
+                "failure_message": failure_message
+            }),
+        )
+        .await?;
+        finalize_tx
+            .commit()
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
 
         Ok(GatewayCallResult {
             request_id,
@@ -6076,35 +6837,6 @@ impl LicenseService {
         })
     }
 
-    async fn release_api_quota_atomic(
-        &self,
-        grant_id: Uuid,
-        entitlement_id: Uuid,
-        endpoint_id: Uuid,
-        reserved_in_db: bool,
-    ) -> AppLicenseResult<()> {
-        if reserved_in_db {
-            sqlx::query(
-                "UPDATE api_entitlements SET used_calls = GREATEST(used_calls - 1, 0), updated_at=NOW() WHERE id=$1",
-            )
-            .bind(entitlement_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| AppLicenseError::Internal)?;
-            return Ok(());
-        }
-        if let Some(redis) = &self.redis {
-            let key = format!(
-                "hermes:{}:quota:api_call:{}:{}",
-                self.env, grant_id, endpoint_id
-            );
-            if let Err(err) = redis.release_quota_floor_zero(&key).await {
-                warn!(error = ?err, "api quota release on redis failed");
-            }
-        }
-        Ok(())
-    }
-
     async fn consume_download_quota_atomic(
         &self,
         grant_id: Uuid,
@@ -6487,47 +7219,6 @@ impl LicenseService {
             return Ok(value);
         }
         Ok(1)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_usage_event(
-        &self,
-        event_type: &str,
-        subject_type: &str,
-        subject_id: Uuid,
-        buyer_id: Option<Uuid>,
-        seller_id: Option<Uuid>,
-        asset_id: Option<Uuid>,
-        grant_id: Option<Uuid>,
-        usage_unit: &str,
-        usage_value: i64,
-        source: &str,
-        request_id: Option<String>,
-        payload: Value,
-    ) -> AppLicenseResult<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| AppLicenseError::Internal)?;
-        self.insert_usage_event_in_tx(
-            &mut tx,
-            event_type,
-            subject_type,
-            subject_id,
-            buyer_id,
-            seller_id,
-            asset_id,
-            grant_id,
-            usage_unit,
-            usage_value,
-            source,
-            request_id,
-            payload,
-        )
-        .await?;
-        tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

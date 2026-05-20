@@ -299,7 +299,7 @@ Access Grant 是具体访问授权。
 - license.expired.v1
 - license.revoked.v1
 - usage.metered.v1
-- gateway.route_sync_requested.v1
+- gateway.route.sync_requested.v1
 
 必须保证：
 

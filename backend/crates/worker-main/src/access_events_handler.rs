@@ -311,6 +311,19 @@ impl AccessEventsHandler {
                     Some("apisix sync disabled by config".to_string()),
                 )
                 .await?;
+                self.insert_outbox_event(
+                    "gateway.route.sync_failed.v1",
+                    "gateway_route_binding",
+                    Some(endpoint.endpoint_id),
+                    json!({
+                        "grant_id": grant_id,
+                        "endpoint_id": endpoint.endpoint_id,
+                        "endpoint_key": endpoint.endpoint_key,
+                        "public_path": endpoint.public_path,
+                        "reason": "apisix_sync_disabled"
+                    }),
+                )
+                .await?;
                 continue;
             }
 
@@ -321,9 +334,22 @@ impl AccessEventsHandler {
                         &endpoint.endpoint_key,
                         &endpoint.public_path,
                         "synced",
-                        Some(route_id),
+                        Some(route_id.clone()),
                         None,
                         None,
+                    )
+                    .await?;
+                    self.insert_outbox_event(
+                        "gateway.route.synced.v1",
+                        "gateway_route_binding",
+                        Some(endpoint.endpoint_id),
+                        json!({
+                            "grant_id": grant_id,
+                            "endpoint_id": endpoint.endpoint_id,
+                            "endpoint_key": endpoint.endpoint_key,
+                            "public_path": endpoint.public_path,
+                            "gateway_route_id": route_id
+                        }),
                     )
                     .await?;
                 }
@@ -336,6 +362,19 @@ impl AccessEventsHandler {
                         None,
                         None,
                         Some(err.clone()),
+                    )
+                    .await?;
+                    self.insert_outbox_event(
+                        "gateway.route.sync_failed.v1",
+                        "gateway_route_binding",
+                        Some(endpoint.endpoint_id),
+                        json!({
+                            "grant_id": grant_id,
+                            "endpoint_id": endpoint.endpoint_id,
+                            "endpoint_key": endpoint.endpoint_key,
+                            "public_path": endpoint.public_path,
+                            "reason": err
+                        }),
                     )
                     .await?;
                     return Err(HandlerError::Transient(err));
@@ -389,6 +428,39 @@ impl AccessEventsHandler {
             });
         }
         Ok(out)
+    }
+
+    async fn insert_outbox_event(
+        &self,
+        event_type: &str,
+        aggregate_type: &str,
+        aggregate_id: Option<Uuid>,
+        payload: serde_json::Value,
+    ) -> Result<(), HandlerError> {
+        let subject = format!("hermes.{}.{}", self.env, event_type);
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_events (
+                id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                correlation_id, causation_id, payload, metadata, status, attempts, max_attempts,
+                next_attempt_at, occurred_at, created_at, updated_at
+            ) VALUES (
+                $1, $2, 1, $3, $4, $5, NULL,
+                NULL, NULL, $6, '{}'::jsonb, 'pending', 0, 10,
+                NOW(), NOW(), NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(event_type)
+        .bind(subject)
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| HandlerError::Transient(e.to_string()))?;
+        Ok(())
     }
 
     async fn upsert_binding_status(
@@ -565,7 +637,7 @@ impl EventHandler for AccessEventsHandler {
             "hermes.*.license.>",
             "hermes.*.access_grant.>",
             "hermes.*.license_token.>",
-            "hermes.*.gateway.route_sync_requested.v1",
+            "hermes.*.gateway.route.sync_requested.v1",
         ]
     }
 
@@ -595,7 +667,7 @@ impl EventHandler for AccessEventsHandler {
                 self.handle_license_token_event(&event.event_type, &event.payload)
                     .await
             }
-            "gateway.route_sync_requested.v1" => {
+            "gateway.route.sync_requested.v1" => {
                 self.handle_gateway_route_sync(&event.payload).await
             }
             _ => {

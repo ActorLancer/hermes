@@ -2,6 +2,8 @@
 set -euo pipefail
 
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
+APISIX_BASE="${APISIX_BASE:-http://127.0.0.1:19080}"
+USE_APISIX_GATEWAY="${USE_APISIX_GATEWAY:-1}"
 PG_URL="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
 
 SELLER_USERNAME="${SELLER_USERNAME:-}"
@@ -15,6 +17,8 @@ BUYER_EMAIL="${BUYER_EMAIL:-}"
 ADMIN_USERNAME="${ADMIN_USERNAME:-}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-2756865549@qq.com}"
+RUN_TAG="${RUN_TAG:-$(date +%s%N)}"
+PROXY_PUBLIC_PREFIX="${PROXY_PUBLIC_PREFIX:-/proxy/${RUN_TAG}}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
@@ -50,6 +54,18 @@ request() {
   fi
 }
 
+gateway_request() {
+  local base="$1" method="$2" path="$3" data="${4:-}" api_key="${5:-}" extra_header="${6:-}"
+  local headers=()
+  [[ -n "$api_key" ]] && headers+=(-H "x-api-key: ${api_key}")
+  [[ -n "$extra_header" ]] && headers+=(-H "$extra_header")
+  if [[ -n "$data" ]]; then
+    "${CURL[@]}" -X "$method" "${base}${path}" -H 'Content-Type: application/json' "${headers[@]}" -d "$data" -w '\n%{http_code}'
+  else
+    "${CURL[@]}" -X "$method" "${base}${path}" "${headers[@]}" -w '\n%{http_code}'
+  fi
+}
+
 status_of() { echo "$1" | tail -n1; }
 body_of() { echo "$1" | sed '$d'; }
 assert_status() {
@@ -62,6 +78,19 @@ assert_status() {
   fi
 }
 psql_q() { psql "$PG_URL" -Atc "$1"; }
+
+wait_route_synced() {
+  local grant_id="$1" min_count="${2:-1}"
+  local i cnt
+  for i in $(seq 1 60); do
+    cnt="$(psql_q "select count(1) from gateway_route_bindings b join api_entitlements e on e.endpoint_id=b.endpoint_id where e.grant_id='${grant_id}' and b.status='synced';")"
+    if [[ "${cnt:-0}" -ge "$min_count" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
 
 solve_captcha_code() {
   local cap_json cap_id cap_b64 code
@@ -334,11 +363,11 @@ endpoint_create() {
   assert_status "$(status_of "$resp")" 200 "create endpoint ${endpoint_key}" "$(body_of "$resp")"
 }
 
-endpoint_create "$ek_get" "proxy get" "/proxy/get" "/anything/get" "GET" '{"type":"object","properties":{"q":{"type":"string"}}}' 1048576
-endpoint_create "$ek_post" "proxy post" "/proxy/post" "/anything/post" "POST" '{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}' 1048576
-endpoint_create "$ek_err" "proxy err" "/proxy/error" "/status/500" "GET" '{"type":"object","properties":{}}' 1048576
-endpoint_create "$ek_slow" "proxy slow" "/proxy/slow" "/delay/12" "POST" '{"type":"object","properties":{"n":{"type":"integer"}}}' 1048576
-endpoint_create "$ek_big" "proxy big" "/proxy/big" "/bytes/4096" "GET" '{"type":"object","properties":{}}' 200
+endpoint_create "$ek_get" "proxy get" "${PROXY_PUBLIC_PREFIX}/get" "/anything/get" "GET" '{"type":"object","properties":{"q":{"type":"string"}}}' 1048576
+endpoint_create "$ek_post" "proxy post" "${PROXY_PUBLIC_PREFIX}/post" "/anything/post" "POST" '{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}' 1048576
+endpoint_create "$ek_err" "proxy err" "${PROXY_PUBLIC_PREFIX}/error" "/status/500" "GET" '{"type":"object","properties":{}}' 1048576
+endpoint_create "$ek_slow" "proxy slow" "${PROXY_PUBLIC_PREFIX}/slow" "/delay/12" "POST" '{"type":"object","properties":{"n":{"type":"integer"}}}' 1048576
+endpoint_create "$ek_big" "proxy big" "${PROXY_PUBLIC_PREFIX}/big" "/bytes/4096" "GET" '{"type":"object","properties":{}}' 200
 pass "proxy provider + endpoint specs configured"
 
 activate_plan="$(request POST "/api/v1/seller/sales-plans/${sales_plan_id}/activate" "" "$SELLER_TOKEN")"
@@ -366,28 +395,48 @@ assert_status "$(status_of "$key_resp")" 200 "create proxy api key"
 api_key="$(body_of "$key_resp" | jq -r '.key')"
 [[ -n "$api_key" && "$api_key" != "null" ]] || fail "proxy api key missing"
 
-call_get="$(request GET "/api/v1/gateway/apis/${ek_get}?q=hello_proxy" "" "" "x-api-key: ${api_key}")"
+gateway_base="$API_BASE"
+gateway_get_path="/api/v1/gateway/apis/${ek_get}?q=hello_proxy"
+gateway_post_path="/api/v1/gateway/apis/${ek_post}"
+gateway_err_path="/api/v1/gateway/apis/${ek_err}"
+gateway_slow_path="/api/v1/gateway/apis/${ek_slow}"
+gateway_big_path="/api/v1/gateway/apis/${ek_big}"
+if [[ "${USE_APISIX_GATEWAY}" == "1" ]]; then
+  if wait_route_synced "$proxy_grant_id" 5; then
+    gateway_base="$APISIX_BASE"
+    gateway_get_path="${PROXY_PUBLIC_PREFIX}/get?q=hello_proxy"
+    gateway_post_path="${PROXY_PUBLIC_PREFIX}/post"
+    gateway_err_path="${PROXY_PUBLIC_PREFIX}/error"
+    gateway_slow_path="${PROXY_PUBLIC_PREFIX}/slow"
+    gateway_big_path="${PROXY_PUBLIC_PREFIX}/big"
+    pass "APISIX route synced, using gateway path ${gateway_base}${PROXY_PUBLIC_PREFIX}/*"
+  else
+    fail "APISIX route sync not ready for grant=${proxy_grant_id}"
+  fi
+fi
+
+call_get="$(gateway_request "$gateway_base" GET "$gateway_get_path" "" "${api_key}")"
 assert_status "$(status_of "$call_get")" 200 "proxy GET success" "$(body_of "$call_get")"
 echo "$(body_of "$call_get")" | jq -e '.args.q == "hello_proxy"' >/dev/null || fail "proxy GET body mismatch"
 
-call_post="$(request POST "/api/v1/gateway/apis/${ek_post}" '{"n":7}' "" "x-api-key: ${api_key}")"
+call_post="$(gateway_request "$gateway_base" POST "$gateway_post_path" '{"n":7}' "${api_key}")"
 assert_status "$(status_of "$call_post")" 200 "proxy POST success" "$(body_of "$call_post")"
 echo "$(body_of "$call_post")" | jq -e '.json.n == 7' >/dev/null || fail "proxy POST body mismatch"
 
-call_bad_key="$(request POST "/api/v1/gateway/apis/${ek_post}" '{"n":7}' "" "x-api-key: bad_proxy_key")"
+call_bad_key="$(gateway_request "$gateway_base" POST "$gateway_post_path" '{"n":7}' "bad_proxy_key")"
 assert_status "$(status_of "$call_bad_key")" 401 "proxy bad api key rejected"
 
-call_provider_5xx="$(request GET "/api/v1/gateway/apis/${ek_err}" "" "" "x-api-key: ${api_key}")"
+call_provider_5xx="$(gateway_request "$gateway_base" GET "$gateway_err_path" "" "${api_key}")"
 assert_status "$(status_of "$call_provider_5xx")" 500 "proxy provider 5xx forwarded"
 
-call_provider_slow="$(request POST "/api/v1/gateway/apis/${ek_slow}" '{"n":8}' "" "x-api-key: ${api_key}")"
+call_provider_slow="$(gateway_request "$gateway_base" POST "$gateway_slow_path" '{"n":8}' "${api_key}")"
 assert_status "$(status_of "$call_provider_slow")" 502 "proxy timeout returns 502"
 echo "$(body_of "$call_provider_slow")" | jq -e '.error | contains("Internal") or contains("error")' >/dev/null || true
 
-call_provider_big="$(request GET "/api/v1/gateway/apis/${ek_big}" "" "" "x-api-key: ${api_key}")"
+call_provider_big="$(gateway_request "$gateway_base" GET "$gateway_big_path" "" "${api_key}")"
 assert_status "$(status_of "$call_provider_big")" 502 "proxy max response bytes enforced"
 
-call_danger_headers="$(request POST "/api/v1/gateway/apis/${ek_post}" '{"n":9}' "" "x-api-key: ${api_key}" "Authorization: Bearer evil")"
+call_danger_headers="$(gateway_request "$gateway_base" POST "$gateway_post_path" '{"n":9}' "${api_key}" "Authorization: Bearer evil")"
 assert_status "$(status_of "$call_danger_headers")" 200 "proxy call with dangerous buyer header"
 echo "$(body_of "$call_danger_headers")" | jq -e '(.headers.Authorization // "") | contains("evil") | not' >/dev/null || fail "dangerous authorization header leaked upstream"
 pass "dangerous authorization header filtered"
@@ -402,9 +451,17 @@ END;")"
 [[ -n "$api_log_table" ]] || fail "api call log table not found (api_call_access_logs/api_call_logs)"
 api_log_cnt="$(psql_q "select count(1) from ${api_log_table} where grant_id='${proxy_grant_id}';")"
 route_binding_cnt="$(psql_q "select count(1) from gateway_route_bindings b join api_entitlements e on e.endpoint_id=b.endpoint_id where e.grant_id='${proxy_grant_id}';")"
+route_synced_cnt="$(psql_q "select count(1) from gateway_route_bindings b join api_entitlements e on e.endpoint_id=b.endpoint_id where e.grant_id='${proxy_grant_id}' and b.status='synced';")"
+outbox_route_synced_cnt="$(psql_q "select count(1) from outbox_events where event_type='gateway.route.synced.v1' and payload->>'grant_id'='${proxy_grant_id}';")"
+outbox_api_call_cnt="$(psql_q "select count(1) from outbox_events where event_type in ('api.request.accepted.v1','api.request.denied.v1','api.call.started.v1','api.call.completed.v1','api.call.failed.v1') and payload->>'grant_id'='${proxy_grant_id}';")"
+outbox_quota_cnt="$(psql_q "select count(1) from outbox_events where event_type in ('quota.reserved.v1','quota.confirmed.v1','quota.released.v1','quota.exhausted.v1') and payload->>'grant_id'='${proxy_grant_id}';")"
 [[ "${usage_cnt:-0}" -ge 3 ]] || fail "proxy usage_events missing"
 [[ "${api_log_cnt:-0}" -ge 6 ]] || fail "proxy api_call_logs missing"
 [[ "${route_binding_cnt:-0}" -ge 1 ]] || warn "gateway_route_bindings not yet synced (worker lag or gateway disabled)"
+[[ "${route_synced_cnt:-0}" -ge 1 ]] || fail "gateway route binding synced missing"
+[[ "${outbox_route_synced_cnt:-0}" -ge 1 ]] || fail "gateway.route.synced.v1 outbox missing"
+[[ "${outbox_api_call_cnt:-0}" -ge 5 ]] || fail "proxy api request/call outbox events missing"
+[[ "${outbox_quota_cnt:-0}" -ge 3 ]] || fail "proxy quota outbox events missing"
 pass "proxy usage/log assertions passed"
 
 echo "=== Phase7.5 Proxy API E2E passed ==="

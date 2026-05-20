@@ -595,9 +595,9 @@ outbox_grant_created_cnt="$(psql_q "
 outbox_grant_revoked_cnt="$(psql_q "
   select count(1) from outbox_events
   where payload->>'grant_id'='${grant_id}'
-    and event_type='gateway.route_sync_requested.v1';
+    and event_type='gateway.route.sync_requested.v1';
 ")"
-[[ "${outbox_grant_revoked_cnt:-0}" -ge 1 ]] || fail "gateway.route_sync_requested.v1 outbox missing for grant"
+[[ "${outbox_grant_revoked_cnt:-0}" -ge 1 ]] || fail "gateway.route.sync_requested.v1 outbox missing for grant"
 
 grant_status_after_revoke="$(psql_q "select status::text from access_grants where id='${grant_id}' limit 1;")"
 [[ "${grant_status_after_revoke}" == "revoked" ]] || fail "grant status should be revoked after license revoke, got=${grant_status_after_revoke}"

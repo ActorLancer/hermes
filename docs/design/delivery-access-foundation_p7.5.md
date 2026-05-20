@@ -1158,7 +1158,7 @@ license.issued.v1
 access_grant.created.v1
   -> delivery_entitlement.create_requested.v1
   -> api_entitlement.create_requested.v1
-  -> gateway.route_sync_requested.v1
+  -> gateway.route.sync_requested.v1
 
 download.token.issued.v1
 download.started.v1

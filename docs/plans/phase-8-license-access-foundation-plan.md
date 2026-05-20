@@ -376,7 +376,7 @@
 - **Description**: 保留 `APISIX route sync` 事件接点，先实现 no-op + apisix http client。
 - **Dependencies**: Task 7.1
 - **Acceptance Criteria**:
-  - `gateway.route_sync_requested.v1` 可写出
+  - `gateway.route.sync_requested.v1` 可写出
 - **Validation**:
   - 单元测试
 

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
+APISIX_BASE="${APISIX_BASE:-http://127.0.0.1:19080}"
+USE_APISIX_GATEWAY="${USE_APISIX_GATEWAY:-1}"
 PG_URL="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
 SELLER_USERNAME="${SELLER_USERNAME:-}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-}"
@@ -12,6 +14,7 @@ ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 SELLER_EMAIL="${SELLER_EMAIL:-1507964109@qq.com}"
 BUYER_EMAIL="${BUYER_EMAIL:-2187607831@qq.com}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-2756865549@qq.com}"
+RUN_TAG="${RUN_TAG:-$(date +%s%N)}"
 
 CURL=(curl --noproxy '*' -sS)
 RED='\033[0;31m'; GREEN='\033[0;32m'; NC='\033[0m'
@@ -51,6 +54,18 @@ request() {
   fi
 }
 
+gateway_request() {
+  local base="$1" method="$2" path="$3" data="${4:-}" api_key="${5:-}" extra_header="${6:-}"
+  local headers=()
+  [[ -n "$api_key" ]] && headers+=(-H "x-api-key: ${api_key}")
+  [[ -n "$extra_header" ]] && headers+=(-H "$extra_header")
+  if [[ -n "$data" ]]; then
+    "${CURL[@]}" -X "$method" "${base}${path}" -H 'Content-Type: application/json' "${headers[@]}" -d "$data" -w '\n%{http_code}'
+  else
+    "${CURL[@]}" -X "$method" "${base}${path}" "${headers[@]}" -w '\n%{http_code}'
+  fi
+}
+
 status_of() { echo "$1" | tail -n1; }
 body_of() { echo "$1" | sed '$d'; }
 assert_status() {
@@ -63,6 +78,19 @@ assert_status() {
     fi
     fail "$msg: expected $expected, got $got"
   fi
+}
+
+wait_route_synced() {
+  local grant_id="$1" min_count="${2:-1}"
+  local i cnt
+  for i in $(seq 1 60); do
+    cnt="$(psql_q "select count(1) from gateway_route_bindings b join api_entitlements e on e.endpoint_id=b.endpoint_id where e.grant_id='${grant_id}' and b.status='synced';")"
+    if [[ "${cnt:-0}" -ge "$min_count" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
 }
 
 login_token() {
@@ -381,6 +409,14 @@ http_exp="$(curl --noproxy '*' -sS -o /tmp/p75_dl_exp.bin -w '%{http_code}' "$AP
 [[ "$http_exp" == "401" || "$http_exp" == "403" ]] || fail "expired download token should fail, got $http_exp"
 pass "expired download token rejected"
 
+# invalid range should fail and produce download.failed.v1 (quota released)
+issue_token_bad_range="$(request POST "/api/v1/access/grants/${gr_download_id}/downloads/${entitlement_id}/tokens" "" "$BUYER_TOKEN")"
+assert_status "$(status_of "$issue_token_bad_range")" 200 "create invalid-range download token"
+download_token_bad_range="$(body_of "$issue_token_bad_range" | jq -r '.download_token')"
+http_bad_range="$(curl --noproxy '*' -sS -o /tmp/p75_dl_bad_range.bin -w '%{http_code}' -H 'Range: bytes=999999-1000000' "$API_BASE/api/v1/delivery/downloads/${download_token_bad_range}")"
+[[ "$http_bad_range" == "416" || "$http_bad_range" == "422" || "$http_bad_range" == "400" ]] || fail "invalid range should fail, got $http_bad_range"
+pass "invalid range download rejected"
+
 # revoke grant then token issue fails
 revoke_grant_resp="$(request POST "/api/v1/admin/access-grants/${gr_download_id}/revoke" '{"reason":"e2e revoke"}' "$ADMIN_TOKEN")"
 assert_status "$(status_of "$revoke_grant_resp")" 200 "admin revoke access grant"
@@ -411,16 +447,18 @@ assert_status "$(status_of "$created_plan_api")" 200 "create api sales plan"
 sales_plan_api_id="$(body_of "$created_plan_api" | jq -r '.id')"
 
 endpoint_key="p75_hosted_$(date +%s)"
+hosted_public_path="/p75/hosted/${RUN_TAG}"
 provider_resp="$(request POST /api/v1/seller/access/providers "$(jq -n --arg aid "$asset_id" '{asset_id:$aid,provider_mode:"hosted",name:"p75-hosted",auth_type:"none"}')" "$SELLER_TOKEN")"
 assert_status "$(status_of "$provider_resp")" 200 "create hosted provider connection" "$(body_of "$provider_resp")"
 provider_id="$(body_of "$provider_resp" | jq -r '.id')"
 create_endpoint_payload="$(jq -n \
   --arg ek "$endpoint_key" \
+  --arg pp "$hosted_public_path" \
   '{
     endpoint_key:$ek,
     title:"P75 Hosted Echo",
     description:"e2e hosted endpoint",
-    public_path:"/p75/hosted",
+    public_path:$pp,
     method:"POST",
     request_schema:{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}},
     response_schema:{},
@@ -466,23 +504,35 @@ api_key="$(body_of "$create_key_resp" | jq -r '.key')"
 key_id="$(body_of "$create_key_resp" | jq -r '.id')"
 [[ -n "$api_key" && "$api_key" != "null" ]] || fail "api key plaintext missing"
 
+gateway_base="$API_BASE"
+gateway_hosted_path="/api/v1/gateway/apis/${endpoint_key}"
+if [[ "${USE_APISIX_GATEWAY}" == "1" ]]; then
+  if wait_route_synced "$api_grant_id" 1; then
+    gateway_base="$APISIX_BASE"
+    gateway_hosted_path="$hosted_public_path"
+    pass "APISIX route synced, using gateway path ${gateway_base}${gateway_hosted_path}"
+  else
+    fail "APISIX route sync not ready for grant=${api_grant_id}"
+  fi
+fi
+
 # valid hosted call
-api_call_1="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":7}' "" "x-api-key: ${api_key}")"
+api_call_1="$(gateway_request "$gateway_base" POST "$gateway_hosted_path" '{"n":7}' "${api_key}")"
 assert_status "$(status_of "$api_call_1")" 200 "gateway hosted call #1" "$(body_of "$api_call_1")"
 
 # invalid key
-api_call_bad="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":7}' "" "x-api-key: bad_key")"
+api_call_bad="$(gateway_request "$gateway_base" POST "$gateway_hosted_path" '{"n":7}' "bad_key")"
 [[ "$(status_of "$api_call_bad")" == "401" ]] || fail "bad api key should fail"
 pass "bad api key rejected"
 
 # second call may pass or already hit quota boundary depending on entitlement charge semantics.
-api_call_2="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":8}' "" "x-api-key: ${api_key}")"
+api_call_2="$(gateway_request "$gateway_base" POST "$gateway_hosted_path" '{"n":8}' "${api_key}")"
 api_call_2_status="$(status_of "$api_call_2")"
 expected_api_usage_min=1
 if [[ "$api_call_2_status" == "200" ]]; then
   pass "gateway hosted call #2 (200)"
   expected_api_usage_min=2
-  api_call_3="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":9}' "" "x-api-key: ${api_key}")"
+  api_call_3="$(gateway_request "$gateway_base" POST "$gateway_hosted_path" '{"n":9}' "${api_key}")"
   [[ "$(status_of "$api_call_3")" == "422" || "$(status_of "$api_call_3")" == "429" ]] || fail "quota exhausted should fail on call #3, got $(status_of "$api_call_3") body=$(body_of "$api_call_3")"
   pass "api quota exhaustion enforced on call #3"
 elif [[ "$api_call_2_status" == "422" || "$api_call_2_status" == "429" ]]; then
@@ -495,7 +545,7 @@ revoke_key_resp="$(request DELETE "/api/v1/access/grants/${api_grant_id}/api-key
 [[ "$(status_of "$revoke_key_resp")" == "204" ]] || fail "revoke api key failed"
 pass "api key revoked"
 
-api_call_revoked="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":10}' "" "x-api-key: ${api_key}")"
+api_call_revoked="$(gateway_request "$gateway_base" POST "$gateway_hosted_path" '{"n":10}' "${api_key}")"
 [[ "$(status_of "$api_call_revoked")" == "401" ]] || fail "revoked api key should fail"
 pass "revoked api key rejected"
 
@@ -527,10 +577,18 @@ if [[ -n "${api_log_table}" ]]; then
 else
   api_log_cnt="0"
 fi
+outbox_download_completed_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type='download.completed.v1' and payload->>'grant_id'='${gr_download_id}';")"
+outbox_download_denied_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type='download.denied.v1' and payload->>'grant_id'='${gr_download_id}';")"
+outbox_download_quota_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type in ('quota.reserved.v1','quota.confirmed.v1','quota.released.v1','quota.exhausted.v1') and payload->>'grant_id'='${gr_download_id}';")"
+outbox_api_call_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type in ('api.request.accepted.v1','api.request.denied.v1','api.call.started.v1','api.call.completed.v1','api.call.failed.v1') and payload->>'grant_id'='${api_grant_id}';")"
 [[ "${usage_dl_cnt:-0}" -ge 1 ]] || fail "download usage_events missing"
 [[ "${usage_api_cnt:-0}" -ge "${expected_api_usage_min:-1}" ]] || fail "api usage_events missing"
 [[ "${dl_log_cnt:-0}" -ge 1 ]] || fail "download_access_logs missing"
 [[ "${api_log_cnt:-0}" -ge 2 ]] || fail "api_call_logs missing"
+[[ "${outbox_download_completed_cnt:-0}" -ge 1 ]] || fail "download.completed.v1 outbox missing"
+[[ "${outbox_download_denied_cnt:-0}" -ge 1 ]] || fail "download.denied.v1 outbox missing"
+[[ "${outbox_download_quota_cnt:-0}" -ge 2 ]] || fail "download quota outbox events missing"
+[[ "${outbox_api_call_cnt:-0}" -ge 3 ]] || fail "api request/call outbox events missing"
 pass "usage and access logs recorded"
 
 echo "=== Phase7.5 License/Access + Delivery Foundation E2E passed ==="
