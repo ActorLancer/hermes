@@ -284,7 +284,7 @@ License:
 状态机：
 
 ```text
-pending
+pending_issue
 → active
 → expired
 
@@ -1926,7 +1926,7 @@ rows_returned
 
 ```text
 domain-access:
-- License 状态机 pending -> active
+- License 状态机 pending_issue -> active
 - active -> expired
 - active -> suspended -> active
 - active -> revoked

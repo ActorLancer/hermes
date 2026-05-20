@@ -7900,7 +7900,6 @@ fn parse_delivery_mode(raw: &str) -> AppLicenseResult<DeliveryMode> {
 
 fn parse_license_status(raw: &str) -> AppLicenseResult<LicenseStatus> {
     match raw {
-        "pending" => Ok(LicenseStatus::Pending),
         "pending_issue" => Ok(LicenseStatus::PendingIssue),
         "active" => Ok(LicenseStatus::Active),
         "suspended" => Ok(LicenseStatus::Suspended),

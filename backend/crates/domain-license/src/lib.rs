@@ -6,7 +6,6 @@ use utoipa::ToSchema;
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "license_status", rename_all = "snake_case")]
 pub enum LicenseStatus {
-    Pending,
     PendingIssue,
     Active,
     Suspended,
@@ -20,9 +19,7 @@ impl LicenseStatus {
     pub fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Pending, Self::PendingIssue)
-                | (Self::Pending, Self::Active)
-                | (Self::PendingIssue, Self::Active)
+            (Self::PendingIssue, Self::Active)
                 | (Self::PendingIssue, Self::Cancelled)
                 | (Self::Active, Self::Suspended)
                 | (Self::Active, Self::Revoked)

@@ -26,7 +26,7 @@
   - `license_status`: `pending_issue/active/suspended/revoked/expired/cancelled`
   - `access_grant_status`: `active/suspended/revoked/expired`
 - Target:
-  - license/grant 需要支持 `exhausted`，license 初始态 `pending`
+  - license/grant 需要支持 `exhausted`，license 初始态 `pending_issue`
 - Impact:
   - 需扩展枚举与状态流转规则，避免破坏既有数据。
 

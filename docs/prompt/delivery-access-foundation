@@ -69,7 +69,7 @@ License 是订单支付成功后生成的许可证。
 
 - 关联 buyer/seller/order/asset/listing/sales_plan
 - 保存 sales_plan_snapshot、asset_snapshot、price_snapshot
-- 状态：pending, active, suspended, expired, revoked, exhausted
+- 状态：pending_issue, active, suspended, expired, revoked, exhausted
 - 支持 valid_from / valid_until
 - 支持 revoke_reason
 - 使用 idempotency_key 防止重复生成
