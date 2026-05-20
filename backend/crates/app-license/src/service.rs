@@ -1559,13 +1559,25 @@ impl LicenseService {
         .await
         .map_err(|_| AppLicenseError::Internal)?;
 
-        sqlx::query(
-            "UPDATE access_grants SET status='revoked', revoked_at=NOW(), revoked_by=$2, revoke_reason=$3, updated_at=NOW() WHERE license_id=$1 AND status IN ('active','suspended')",
+        let revoked_grants = sqlx::query(
+            r#"
+            WITH target AS (
+                SELECT id, status::text AS from_status
+                FROM access_grants
+                WHERE license_id=$1 AND status IN ('active','suspended')
+                FOR UPDATE
+            )
+            UPDATE access_grants g
+            SET status='revoked', revoked_at=NOW(), revoked_by=$2, revoke_reason=$3, updated_at=NOW()
+            FROM target t
+            WHERE g.id = t.id
+            RETURNING g.id, t.from_status
+            "#,
         )
         .bind(license_id)
         .bind(admin_id)
         .bind(reason.as_deref())
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|_| AppLicenseError::Internal)?;
 
@@ -1612,7 +1624,7 @@ impl LicenseService {
                 "license_id": license_id,
                 "from_status": from_status,
                 "to_status": "revoked",
-                "reason": reason,
+                "reason": reason.clone(),
             }),
             hash_event("license.revoked", &[license_id.to_string()]),
         )
@@ -1626,21 +1638,35 @@ impl LicenseService {
             Some(admin_id),
             correlation_id.as_deref(),
             request_id.as_deref().and_then(parse_uuid_opt),
-            json!({"license_id": license_id, "reason": reason}),
+            json!({"license_id": license_id, "reason": reason.clone()}),
         )
         .await?;
 
-        self.insert_outbox_in_tx(
-            &mut tx,
-            "access_grant.revoked.v1",
-            "license",
-            Some(license_id),
-            Some(admin_id),
-            correlation_id.as_deref(),
-            request_id.as_deref().and_then(parse_uuid_opt),
-            json!({"license_id": license_id, "reason": reason}),
-        )
-        .await?;
+        for row in revoked_grants {
+            let grant_id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+            let from_status: String = row
+                .try_get("from_status")
+                .map_err(|_| AppLicenseError::Internal)?;
+            self.insert_outbox_in_tx(
+                &mut tx,
+                "access_grant.revoked.v1",
+                "access_grant",
+                Some(grant_id),
+                Some(admin_id),
+                correlation_id.as_deref(),
+                request_id.as_deref().and_then(parse_uuid_opt),
+                json!({
+                    "access_grant_id": grant_id,
+                    "license_id": license_id,
+                    "buyer_id": buyer_id,
+                    "from_status": from_status,
+                    "to_status": "revoked",
+                    "reason": reason.clone(),
+                    "occurred_at": OffsetDateTime::now_utc(),
+                }),
+            )
+            .await?;
+        }
 
         sqlx::query("UPDATE licenses SET version = version + 1 WHERE id=$1")
             .bind(license_id)
@@ -2427,19 +2453,36 @@ impl LicenseService {
             .await
             .map_err(|_| AppLicenseError::Internal)?;
 
-            sqlx::query(
-                "UPDATE access_grants SET status='expired', expired_at=NOW(), updated_at=NOW() WHERE license_id=$1 AND status IN ('active','suspended')",
+            let expired_grants = sqlx::query(
+                r#"
+                WITH target AS (
+                    SELECT id, status::text AS from_status, buyer_id
+                    FROM access_grants
+                    WHERE license_id=$1 AND status IN ('active','suspended')
+                    FOR UPDATE
+                )
+                UPDATE access_grants g
+                SET status='expired', expired_at=NOW(), updated_at=NOW()
+                FROM target t
+                WHERE g.id = t.id
+                RETURNING g.id, t.from_status, t.buyer_id
+                "#,
             )
             .bind(license_id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|_| AppLicenseError::Internal)?;
 
-            sqlx::query(
-                "UPDATE license_tokens SET status='expired', updated_at=NOW() WHERE license_id=$1 AND status='active'",
+            let expired_tokens = sqlx::query(
+                r#"
+                UPDATE license_tokens
+                SET status='expired', updated_at=NOW()
+                WHERE license_id=$1 AND status='active'
+                RETURNING id, buyer_id
+                "#,
             )
             .bind(license_id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|_| AppLicenseError::Internal)?;
 
@@ -2493,29 +2536,58 @@ impl LicenseService {
             )
             .await?;
 
-            self.insert_outbox_in_tx(
-                &mut tx,
-                "access_grant.expired.v1",
-                "license",
-                Some(license_id),
-                None,
-                None,
-                None,
-                json!({"license_id": license_id}),
-            )
-            .await?;
+            for row in expired_grants {
+                let grant_id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+                let grant_from_status: String = row
+                    .try_get("from_status")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                let grant_buyer_id: Uuid = row
+                    .try_get("buyer_id")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                self.insert_outbox_in_tx(
+                    &mut tx,
+                    "access_grant.expired.v1",
+                    "access_grant",
+                    Some(grant_id),
+                    None,
+                    None,
+                    None,
+                    json!({
+                        "access_grant_id": grant_id,
+                        "license_id": license_id,
+                        "buyer_id": grant_buyer_id,
+                        "from_status": grant_from_status,
+                        "to_status": "expired",
+                        "reason": serde_json::Value::Null,
+                        "occurred_at": OffsetDateTime::now_utc(),
+                    }),
+                )
+                .await?;
+            }
 
-            self.insert_outbox_in_tx(
-                &mut tx,
-                "license_token.expired.v1",
-                "license",
-                Some(license_id),
-                None,
-                None,
-                None,
-                json!({"license_id": license_id}),
-            )
-            .await?;
+            for row in expired_tokens {
+                let token_id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+                let token_buyer_id: Uuid = row
+                    .try_get("buyer_id")
+                    .map_err(|_| AppLicenseError::Internal)?;
+                self.insert_outbox_in_tx(
+                    &mut tx,
+                    "license_token.expired.v1",
+                    "license_token",
+                    Some(token_id),
+                    None,
+                    None,
+                    None,
+                    json!({
+                        "license_token_id": token_id,
+                        "license_id": license_id,
+                        "buyer_id": token_buyer_id,
+                        "to_status": "expired",
+                        "occurred_at": OffsetDateTime::now_utc(),
+                    }),
+                )
+                .await?;
+            }
 
             self.invalidate_for_license(license_id, buyer_id).await;
             self.bump_revocation_version_cache(license_id).await;

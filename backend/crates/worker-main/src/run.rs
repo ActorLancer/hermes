@@ -266,20 +266,7 @@ pub async fn run_embedded(
             .map_err(anyhow::Error::msg)?;
     }
 
-    let consumer_names: Vec<String> = if role.includes_consumer() {
-        if let Some(name) = consumer_name {
-            vec![name]
-        } else if role == WorkerRole::All {
-            default_consumers(&env, &events_stream_name)
-                .into_iter()
-                .map(|c| c.durable_name)
-                .collect()
-        } else {
-            vec![config.worker.consumer.clone()]
-        }
-    } else {
-        Vec::new()
-    };
+    let consumer_names = select_consumer_names(role, consumer_name, &env, &events_stream_name);
 
     let health_state = HealthState {
         metrics: metrics.clone(),
@@ -287,12 +274,7 @@ pub async fn run_embedded(
         nats: nats.clone(),
         events_stream: events_stream_name.clone(),
         dlq_stream: dlq_stream_name.clone(),
-        consumers: Arc::new(
-            default_consumers(&env, &events_stream_name)
-                .into_iter()
-                .map(|c| c.durable_name)
-                .collect(),
-        ),
+        consumers: Arc::new(consumer_names.clone()),
     };
 
     let mut health_server_handle = None;
@@ -1096,6 +1078,24 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
     ]
 }
 
+fn select_consumer_names(
+    role: WorkerRole,
+    consumer_name: Option<String>,
+    env: &str,
+    stream: &str,
+) -> Vec<String> {
+    if !role.includes_consumer() {
+        return Vec::new();
+    }
+    if let Some(name) = consumer_name {
+        return vec![name];
+    }
+    default_consumers(env, stream)
+        .into_iter()
+        .map(|c| c.durable_name)
+        .collect()
+}
+
 async fn healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status":"ok"}))
 }
@@ -1174,7 +1174,10 @@ async fn metrics_handler(axum::extract::State(state): axum::extract::State<Healt
 
 #[cfg(test)]
 mod tests {
-    use super::{HandlerRegistry, WorkerRole, default_consumers, default_event_subjects};
+    use super::{
+        HandlerRegistry, WorkerRole, default_consumers, default_event_subjects,
+        select_consumer_names,
+    };
 
     #[test]
     fn worker_role_inclusion_matrix_is_correct() {
@@ -1225,6 +1228,31 @@ mod tests {
         assert!(names.contains("access-grant-events-worker"));
         assert!(names.contains("license-token-events-worker"));
         assert!(names.contains("gateway-events-worker"));
+    }
+
+    #[test]
+    fn consumer_role_defaults_to_all_consumers_when_unspecified() {
+        let env = "itest";
+        let stream = "HERMES_EVENTS";
+        let selected = select_consumer_names(WorkerRole::Consumer, None, env, stream);
+        assert_eq!(selected.len(), 12);
+        assert!(selected.contains(&"license-events-worker".to_string()));
+        assert!(selected.contains(&"access-grant-events-worker".to_string()));
+        assert!(selected.contains(&"license-token-events-worker".to_string()));
+        assert!(selected.contains(&"gateway-events-worker".to_string()));
+    }
+
+    #[test]
+    fn explicit_consumer_selection_still_works() {
+        let env = "itest";
+        let stream = "HERMES_EVENTS";
+        let selected = select_consumer_names(
+            WorkerRole::Consumer,
+            Some("license-events-worker".to_string()),
+            env,
+            stream,
+        );
+        assert_eq!(selected, vec!["license-events-worker".to_string()]);
     }
 
     #[tokio::test]
