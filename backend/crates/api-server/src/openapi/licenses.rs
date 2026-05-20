@@ -7,6 +7,7 @@ use crate::routes::licenses;
 #[openapi(
     paths(
         licenses::list_me_licenses,
+        licenses::list_me_download_logs,
         licenses::list_me_access_grants,
         licenses::get_me_access_grant,
         licenses::check_access,
@@ -46,6 +47,7 @@ use crate::routes::licenses;
         app_license::LicenseTokenSummary,
         app_license::CreateTokenResponse,
         app_license::DownloadEntitlementSummary,
+        app_license::DownloadAccessLogSummary,
         app_license::DownloadTokenIssueResponse,
         app_license::ApiAccessKeySummary,
         app_license::CreateApiAccessKeyResponse,
@@ -54,6 +56,7 @@ use crate::routes::licenses;
         licenses::LicenseListQuery,
         licenses::TokenListQuery,
         licenses::AccessGrantListQuery,
+        licenses::DownloadLogListQuery,
         licenses::CreateLicenseTokenRequest,
         licenses::CreateApiAccessKeyRequest,
         licenses::StatusReasonRequest,

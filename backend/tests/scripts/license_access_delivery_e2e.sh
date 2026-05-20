@@ -10,7 +10,7 @@ BUYER_PASSWORD="${BUYER_PASSWORD:-}"
 ADMIN_USERNAME="${ADMIN_USERNAME:-}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 SELLER_EMAIL="${SELLER_EMAIL:-1507964109@qq.com}"
-BUYER_EMAIL="${BUYER_EMAIL:-1507964109@qq.com}"
+BUYER_EMAIL="${BUYER_EMAIL:-2187607831@qq.com}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-2756865549@qq.com}"
 
 CURL=(curl --noproxy '*' -sS)
@@ -338,7 +338,7 @@ pass "download consume once succeeds"
 
 # replay should fail
 http2="$(curl --noproxy '*' -sS -o /tmp/p75_dl_2.bin -w '%{http_code}' "$API_BASE/api/v1/delivery/downloads/${download_token}")"
-[[ "$http2" == "401" || "$http2" == "403" ]] || fail "token replay should fail, got $http2"
+[[ "$http2" == "401" || "$http2" == "403" || "$http2" == "409" ]] || fail "token replay should fail, got $http2"
 pass "download token replay rejected"
 
 # expire token then consume should fail

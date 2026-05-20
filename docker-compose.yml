@@ -282,10 +282,17 @@ services:
         ports:
             - "${PRESIDIO_ANALYZER_HOST_PORT:-18300}:3000"
         healthcheck:
-            test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:3000/ || exit 1"]
+            test:
+                [
+                    "CMD",
+                    "python",
+                    "-c",
+                    "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=3).read()",
+                ]
             interval: 10s
             timeout: 5s
             retries: 10
+            start_period: 30s
         networks:
             - dtp-net
 
@@ -296,10 +303,17 @@ services:
         ports:
             - "${PRESIDIO_ANONYMIZER_HOST_PORT:-18301}:3000"
         healthcheck:
-            test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:3000/ || exit 1"]
+            test:
+                [
+                    "CMD",
+                    "python",
+                    "-c",
+                    "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=3).read()",
+                ]
             interval: 10s
             timeout: 5s
             retries: 10
+            start_period: 30s
         networks:
             - dtp-net
 
@@ -337,20 +351,39 @@ services:
             - dtp-net
 
     etcd:
-        image: bitnami/etcd:3.5
+        image: gcr.io/etcd-development/etcd:v3.5.30
         container_name: dtp-etcd
         restart: unless-stopped
         profiles: ["gateway"]
-        environment:
-            ALLOW_NONE_AUTHENTICATION: "yes"
-            ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
+        command:
+            - /usr/local/bin/etcd
+            - --name=etcd
+            - --data-dir=/etcd-data
+            - --listen-client-urls=http://0.0.0.0:2379
+            - --advertise-client-urls=http://etcd:2379
+            - --listen-peer-urls=http://0.0.0.0:2380
+            - --initial-advertise-peer-urls=http://etcd:2380
+            - --initial-cluster=etcd=http://etcd:2380
+            - --initial-cluster-state=new
+            - --initial-cluster-token=dtp-etcd
+            - --enable-grpc-gateway=true
         ports:
             - "${ETCD_HOST_PORT:-12379}:2379"
+        volumes:
+            - etcd_data:/etcd-data
         healthcheck:
-            test: ["CMD-SHELL", "etcdctl endpoint health --endpoints=http://127.0.0.1:2379 || exit 1"]
+            test:
+                [
+                    "CMD",
+                    "/usr/local/bin/etcdctl",
+                    "--endpoints=http://127.0.0.1:2379",
+                    "endpoint",
+                    "health",
+                ]
             interval: 10s
             timeout: 5s
             retries: 10
+            start_period: 20s
         networks:
             - dtp-net
 
@@ -371,14 +404,11 @@ services:
         volumes:
             - ./infra/docker/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
         healthcheck:
-            test:
-                [
-                    "CMD-SHELL",
-                    "wget -qO- --header='X-API-KEY: hermes-apisix-admin-key' http://127.0.0.1:9180/apisix/admin/routes > /dev/null || exit 1",
-                ]
+            test: ["CMD", "apisix", "healthcheck"]
             interval: 10s
             timeout: 5s
             retries: 10
+            start_period: 20s
         networks:
             - dtp-net
 
@@ -400,3 +430,5 @@ volumes:
         name: dtp-anvil-data
     clickhouse_data:
         name: dtp-clickhouse-data
+    etcd_data:
+        name: dtp-etcd-data

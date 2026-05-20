@@ -1,8 +1,8 @@
 use app_license::{
     AccessCheckInput, AccessCheckResult, AccessGrantSummary, ApiAccessKeySummary, AppLicenseError,
-    CreateApiAccessKeyResponse, CreateTokenResponse, DownloadEntitlementSummary,
-    DownloadTokenIssueResponse, GatewayInvokeInput, LicenseEventSummary, LicenseSummary,
-    LicenseTokenSummary,
+    CreateApiAccessKeyResponse, CreateTokenResponse, DownloadAccessLogSummary,
+    DownloadEntitlementSummary, DownloadTokenIssueResponse, GatewayInvokeInput,
+    LicenseEventSummary, LicenseSummary, LicenseTokenSummary,
 };
 use axum::{
     Json, Router,
@@ -45,6 +45,12 @@ pub struct TokenListQuery {
 #[derive(Debug, serde::Deserialize, ToSchema)]
 pub struct AccessGrantListQuery {
     pub status: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize, ToSchema)]
+pub struct DownloadLogListQuery {
     pub page: Option<i64>,
     pub page_size: Option<i64>,
 }
@@ -99,6 +105,7 @@ fn parse_token_type(value: Option<&str>) -> Result<LicenseTokenType, ApiError> {
 pub fn buyer_license_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/me/licenses", get(list_me_licenses))
+        .route("/me/download-logs", get(list_me_download_logs))
         .route("/me/access-grants", get(list_me_access_grants))
         .route("/me/access-grants/{grant_id}", get(get_me_access_grant))
         .route("/access/check", post(check_access))
@@ -223,6 +230,16 @@ fn api_key_from_headers(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+fn idempotency_key_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("Idempotency-Key")
+        .or_else(|| headers.get("idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 #[utoipa::path(get, path = "/api/v1/me/licenses", tag = "licenses", security(("bearerAuth" = [])), responses((status=200, body=[LicenseSummary])))]
 pub async fn list_me_licenses(
     State(state): State<AppState>,
@@ -241,6 +258,31 @@ pub async fn list_me_licenses(
         .list_licenses_for_buyer(
             user.user_id,
             q.status,
+            q.page.unwrap_or(1),
+            q.page_size.unwrap_or(20),
+        )
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(get, path = "/api/v1/me/download-logs", tag = "downloads", security(("bearerAuth" = [])), params(("page"=Option<i64>, Query), ("page_size"=Option<i64>, Query)), responses((status=200, body=[DownloadAccessLogSummary])))]
+pub async fn list_me_download_logs(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+    Query(q): Query<DownloadLogListQuery>,
+) -> Result<Json<Vec<DownloadAccessLogSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "access_grant:read_own",
+        ResourceKind::AccessGrant,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .list_download_access_logs_for_buyer(
+            user.user_id,
             q.page.unwrap_or(1),
             q.page_size.unwrap_or(20),
         )
@@ -367,6 +409,7 @@ pub async fn create_download_token(
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned),
+            idempotency_key_from_headers(&headers),
         )
         .await
         .map_err(map_license_error)?;
@@ -503,6 +546,7 @@ pub async fn gateway_get(
                     .and_then(|v| v.to_str().ok())
                     .map(ToOwned::to_owned),
                 request_id: request_id_from_headers(&headers),
+                idempotency_key: idempotency_key_from_headers(&headers),
             },
         )
         .await
@@ -534,6 +578,7 @@ pub async fn gateway_post(
                     .and_then(|v| v.to_str().ok())
                     .map(ToOwned::to_owned),
                 request_id: request_id_from_headers(&headers),
+                idempotency_key: idempotency_key_from_headers(&headers),
             },
         )
         .await

@@ -60,7 +60,10 @@ TEST_CATEGORIES[config]="
 "
 
 TEST_CATEGORIES[license]="
-  license_access_delivery_e2e.sh:L1:Phase7.5 license/access/delivery full-chain e2e
+  license_access_grant_e2e.sh:L1:Phase7.5 license/access-grant full-chain e2e
+  license_access_delivery_e2e.sh:L2:Phase7.5 delivery (download+hosted api) e2e
+  license_access_proxy_e2e.sh:L3:Phase7.5 proxy api e2e
+  phase75_full_chain_real_email_e2e.sh:L4:Phase7.5 full-chain orchestrated e2e (real emails)
 "
 
 # ── main ──────────────────────────────────────────────────────────────

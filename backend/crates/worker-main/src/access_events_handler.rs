@@ -252,10 +252,10 @@ impl AccessEventsHandler {
                 .cleanup_runtime_keys(&[
                     "license:token:introspect:*",
                     &format!("license:token:{token_id}:*"),
+                    "hermes:*:delivery:download_token:*",
+                    "hermes:*:delivery:download_token_used:*",
+                    "hermes:*:delivery:download_session_lease:*",
                 ])
-                .await;
-            let _ = redis
-                .del(&format!("access:download_token:{token_id}"))
                 .await;
         }
 
