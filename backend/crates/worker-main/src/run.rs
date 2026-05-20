@@ -644,7 +644,7 @@ async fn process_expired_quota_reservations_once(
     let mut tx = pool.begin().await?;
     let rows = sqlx::query(
         r#"
-        SELECT id, grant_id, entitlement_type::text AS entitlement_type, entitlement_id, reason
+        SELECT id, grant_id, entitlement_type::text AS entitlement_type, entitlement_id, quota_key, units
         FROM quota_reservations
         WHERE status = 'reserved'
           AND expires_at IS NOT NULL
@@ -664,51 +664,35 @@ async fn process_expired_quota_reservations_once(
         let grant_id: Uuid = row.try_get("grant_id")?;
         let entitlement_id: Uuid = row.try_get("entitlement_id")?;
         let entitlement_type: String = row.try_get("entitlement_type")?;
-        let reason: Option<String> = row.try_get("reason")?;
-        let is_pg_fallback = reason
-            .as_deref()
-            .map(|v| v.eq_ignore_ascii_case("postgres_fallback"))
-            .unwrap_or(false);
+        let quota_key: String = row.try_get("quota_key")?;
+        let units: i64 = row.try_get("units")?;
 
-        let (quota_key, redis_key) = if entitlement_type == "download" {
-            if is_pg_fallback {
-                sqlx::query(
-                    "UPDATE download_entitlements SET used_downloads = GREATEST(used_downloads - 1, 0), updated_at=NOW() WHERE id=$1",
-                )
-                .bind(entitlement_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            (
-                "download_count".to_string(),
-                format!("hermes:{env}:quota:download:{grant_id}:{entitlement_id}"),
-            )
+        sqlx::query(
+            "UPDATE access_grant_quotas SET reserved_value = GREATEST(reserved_value - $3, 0), updated_at=NOW() WHERE grant_id=$1 AND quota_key=$2",
+        )
+        .bind(grant_id)
+        .bind(&quota_key)
+        .bind(units)
+        .execute(&mut *tx)
+        .await?;
+
+        let redis_key = if entitlement_type == "download" {
+            format!("hermes:{env}:quota:download:{grant_id}:{entitlement_id}")
         } else {
             let endpoint_id: Option<Uuid> =
                 sqlx::query_scalar("SELECT endpoint_id FROM api_entitlements WHERE id=$1 LIMIT 1")
                     .bind(entitlement_id)
                     .fetch_optional(&mut *tx)
                     .await?;
-            if is_pg_fallback {
-                sqlx::query(
-                    "UPDATE api_entitlements SET used_calls = GREATEST(used_calls - 1, 0), updated_at=NOW() WHERE id=$1",
-                )
-                .bind(entitlement_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            (
-                "api_call".to_string(),
-                endpoint_id
-                    .map(|eid| format!("hermes:{env}:quota:api_call:{grant_id}:{eid}"))
-                    .unwrap_or_else(|| {
-                        format!("hermes:{env}:quota:api_call:{grant_id}:{entitlement_id}")
-                    }),
-            )
+            endpoint_id
+                .map(|eid| format!("hermes:{env}:quota:api_call:{grant_id}:{eid}"))
+                .unwrap_or_else(|| {
+                    format!("hermes:{env}:quota:api_call:{grant_id}:{entitlement_id}")
+                })
         };
 
         sqlx::query(
-            "UPDATE quota_reservations SET status='expired', released_at=NOW(), reason=COALESCE(reason, 'expired_timeout'), updated_at=NOW() WHERE id=$1",
+            "UPDATE quota_reservations SET status='expired', released_at=NOW(), finalized_at=NOW(), reason=COALESCE(reason, 'expired_timeout'), updated_at=NOW() WHERE id=$1",
         )
         .bind(reservation_id)
         .execute(&mut *tx)
@@ -734,9 +718,7 @@ async fn process_expired_quota_reservations_once(
         .execute(&mut *tx)
         .await?;
 
-        if let Some(redis) = redis
-            && !is_pg_fallback
-        {
+        if let Some(redis) = redis {
             let _ = redis.release_quota_floor_zero(&redis_key).await;
         }
         processed += 1;

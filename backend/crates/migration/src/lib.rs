@@ -29,6 +29,7 @@ mod m20260519_000026_enforce_license_issued_at_active;
 mod m20260520_000027_phase8_delivery_access_runtime;
 mod m20260520_000028_fix_download_session_status_check;
 mod m20260520_000029_normalize_license_pending_issue_status;
+mod m20260520_000030_quota_reservation_lifecycle_strict;
 
 pub struct Migrator;
 
@@ -65,6 +66,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260520_000027_phase8_delivery_access_runtime::Migration),
             Box::new(m20260520_000028_fix_download_session_status_check::Migration),
             Box::new(m20260520_000029_normalize_license_pending_issue_status::Migration),
+            Box::new(m20260520_000030_quota_reservation_lifecycle_strict::Migration),
         ]
     }
 }
