@@ -1,9 +1,10 @@
 use app_license::{
-    AccessCheckInput, AccessCheckResult, AccessGrantSummary, ApiAccessKeySummary, AppLicenseError,
-    ApiEndpointSpecSummary, ApiProviderConnectionSummary, CreateApiAccessKeyResponse,
-    CreateApiEndpointSpecInput, CreateApiProviderConnectionInput, CreateTokenResponse,
-    DownloadAccessLogSummary, DownloadEntitlementSummary, DownloadTokenIssueResponse,
-    GatewayInvokeInput, LicenseEventSummary, LicenseSummary, LicenseTokenSummary,
+    AccessCheckInput, AccessCheckResult, AccessGrantSummary, ApiAccessKeySummary,
+    ApiEndpointSpecSummary, ApiProviderConnectionSummary, AppLicenseError,
+    CreateApiAccessKeyResponse, CreateApiEndpointSpecInput, CreateApiProviderConnectionInput,
+    CreateTokenResponse, DownloadAccessLogSummary, DownloadEntitlementSummary,
+    DownloadTokenIssueResponse, GatewayInvokeInput, LicenseEventSummary, LicenseSummary,
+    LicenseTokenSummary,
 };
 use axum::{
     Json, Router,
@@ -244,6 +245,17 @@ fn idempotency_key_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn passthrough_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|vv| (k.as_str().to_string(), vv.to_string()))
+        })
+        .collect()
 }
 
 #[utoipa::path(get, path = "/api/v1/me/licenses", tag = "licenses", security(("bearerAuth" = [])), responses((status=200, body=[LicenseSummary])))]
@@ -503,14 +515,25 @@ pub async fn delivery_download(
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned),
+            headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned),
         )
         .await
         .map_err(map_license_error)?;
     let mut resp = Response::new(Body::from(out.bytes));
-    *resp.status_mut() = StatusCode::OK;
+    *resp.status_mut() = StatusCode::from_u16(out.status_code).unwrap_or(StatusCode::OK);
     if let Ok(v) = HeaderValue::from_str(&out.content_type) {
         resp.headers_mut().insert(header::CONTENT_TYPE, v);
     }
+    if let Some(content_range) = out.content_range
+        && let Ok(v) = HeaderValue::from_str(&content_range)
+    {
+        resp.headers_mut().insert(header::CONTENT_RANGE, v);
+    }
+    resp.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     let mut filename = out.filename.replace('"', "");
     if filename.is_empty() {
         filename = "download.bin".to_string();
@@ -546,6 +569,7 @@ pub async fn gateway_get(
                 method: "GET".to_string(),
                 query: Value::Object(query_map),
                 body: json!({}),
+                request_headers: passthrough_request_headers(&headers),
                 request_ip: extract_request_ip(&headers),
                 user_agent: headers
                     .get(header::USER_AGENT)
@@ -578,6 +602,7 @@ pub async fn gateway_post(
                 method: "POST".to_string(),
                 query: json!({}),
                 body,
+                request_headers: passthrough_request_headers(&headers),
                 request_ip: extract_request_ip(&headers),
                 user_agent: headers
                     .get(header::USER_AGENT)

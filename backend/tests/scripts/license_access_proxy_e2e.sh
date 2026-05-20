@@ -205,7 +205,10 @@ CSV
 
 step "0) environment"
 curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null || fail "api not ready"
-pgrep -af "hermes-backend worker --role all" >/dev/null || fail "worker --role all not running"
+if ! pgrep -af "hermes-backend worker --role all" >/dev/null \
+  && ! pgrep -af "hermes-backend serve --with-workers" >/dev/null; then
+  fail "worker runtime not running (need worker --role all or serve --with-workers)"
+fi
 [[ -n "$SELLER_USERNAME" && -n "$SELLER_PASSWORD" && -n "$SELLER_EMAIL" ]] || fail "missing seller credentials/email"
 [[ -n "$BUYER_USERNAME" && -n "$BUYER_PASSWORD" && -n "$BUYER_EMAIL" ]] || fail "missing buyer credentials/email"
 [[ -n "$ADMIN_USERNAME" && -n "$ADMIN_PASSWORD" && -n "$ADMIN_EMAIL" ]] || fail "missing admin credentials/email"

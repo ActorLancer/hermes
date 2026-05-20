@@ -49,6 +49,7 @@ use crate::{
     audit_handler::AuditAppendHandler,
     authz_handler::AuthzCacheInvalidationHandler,
     license_handler::LicenseIssuerHandler,
+    metering::{MeteringEvent, MeteringExporter, NoopMeteringExporter, OpenMeterExporter},
     review_notification_handler::{
         EmailOutboxDispatcher, EmailSendRequestedHandler, ReviewNotificationHandler,
     },
@@ -81,8 +82,10 @@ use infra_pii::{
 use infra_redis::connect_redis;
 use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
+use sqlx::Row;
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerRole {
@@ -232,6 +235,7 @@ pub async fn run_embedded(
         pool.clone(),
         env.clone(),
         config.license.clone(),
+        config.gateway.clone(),
         storage,
         iceberg,
         query_engine,
@@ -376,6 +380,37 @@ pub async fn run_embedded(
             maintenance_handles.push(tokio::spawn(run_payment_reconcile_scheduler(
                 payment_service.clone(),
                 config.worker.maintenance.payment_reconcile.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
+        if config.gateway.quota_reconcile_interval_ms > 0 {
+            maintenance_handles.push(tokio::spawn(run_quota_reconcile_scheduler(
+                pool.clone(),
+                registry.redis_state.clone(),
+                env.clone(),
+                config.gateway.quota_reconcile_interval_ms,
+                shutdown_rx.clone(),
+            )));
+        }
+        if config.metering.enabled && config.metering.export_interval_ms > 0 {
+            let exporter: Arc<dyn MeteringExporter> =
+                if config.metering.provider.eq_ignore_ascii_case("openmeter")
+                    && config.metering.openmeter.exporter_enabled
+                {
+                    Arc::new(OpenMeterExporter::new(
+                        config.metering.openmeter.endpoint.clone(),
+                        config.metering.openmeter.source.clone(),
+                        config.metering.openmeter.api_token.clone(),
+                        config.metering.openmeter.timeout_ms,
+                    ))
+                } else {
+                    Arc::new(NoopMeteringExporter)
+                };
+            maintenance_handles.push(tokio::spawn(run_metering_export_scheduler(
+                pool.clone(),
+                exporter,
+                config.metering.export_batch_size,
+                config.metering.export_interval_ms,
                 shutdown_rx.clone(),
             )));
         }
@@ -583,6 +618,273 @@ async fn run_payment_reconcile_scheduler(
     }
 }
 
+async fn run_quota_reconcile_scheduler(
+    pool: sqlx::PgPool,
+    redis: Option<Arc<infra_redis::RedisState>>,
+    env: String,
+    interval_ms: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                match process_expired_quota_reservations_once(&pool, redis.as_deref(), &env, 200).await {
+                    Ok(processed) if processed > 0 => info!(processed, "quota reconcile released expired reservations"),
+                    Ok(_) => {}
+                    Err(e) => error!(error=?e, "quota reconcile iteration failed"),
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("quota reconcile scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn process_expired_quota_reservations_once(
+    pool: &sqlx::PgPool,
+    redis: Option<&infra_redis::RedisState>,
+    env: &str,
+    batch_size: i64,
+) -> anyhow::Result<usize> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id, grant_id, entitlement_type::text AS entitlement_type, entitlement_id, reason
+        FROM quota_reservations
+        WHERE status = 'reserved'
+          AND expires_at IS NOT NULL
+          AND expires_at <= NOW()
+        ORDER BY reserved_at ASC
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .bind(batch_size)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut processed = 0usize;
+    for row in rows {
+        let reservation_id: Uuid = row.try_get("id")?;
+        let grant_id: Uuid = row.try_get("grant_id")?;
+        let entitlement_id: Uuid = row.try_get("entitlement_id")?;
+        let entitlement_type: String = row.try_get("entitlement_type")?;
+        let reason: Option<String> = row.try_get("reason")?;
+        let is_pg_fallback = reason
+            .as_deref()
+            .map(|v| v.eq_ignore_ascii_case("postgres_fallback"))
+            .unwrap_or(false);
+
+        let (quota_key, redis_key) = if entitlement_type == "download" {
+            if is_pg_fallback {
+                sqlx::query(
+                    "UPDATE download_entitlements SET used_downloads = GREATEST(used_downloads - 1, 0), updated_at=NOW() WHERE id=$1",
+                )
+                .bind(entitlement_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            (
+                "download_count".to_string(),
+                format!("hermes:{env}:quota:download:{grant_id}:{entitlement_id}"),
+            )
+        } else {
+            let endpoint_id: Option<Uuid> =
+                sqlx::query_scalar("SELECT endpoint_id FROM api_entitlements WHERE id=$1 LIMIT 1")
+                    .bind(entitlement_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if is_pg_fallback {
+                sqlx::query(
+                    "UPDATE api_entitlements SET used_calls = GREATEST(used_calls - 1, 0), updated_at=NOW() WHERE id=$1",
+                )
+                .bind(entitlement_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            (
+                "api_call".to_string(),
+                endpoint_id
+                    .map(|eid| format!("hermes:{env}:quota:api_call:{grant_id}:{eid}"))
+                    .unwrap_or_else(|| {
+                        format!("hermes:{env}:quota:api_call:{grant_id}:{entitlement_id}")
+                    }),
+            )
+        };
+
+        sqlx::query(
+            "UPDATE quota_reservations SET status='expired', released_at=NOW(), reason=COALESCE(reason, 'expired_timeout'), updated_at=NOW() WHERE id=$1",
+        )
+        .bind(reservation_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO quota_reconcile_jobs (
+              id, grant_id, quota_key, redis_key, status,
+              expected_used_value, actual_used_value, delta_value,
+              failure_message, scheduled_at, started_at, completed_at, created_at
+            ) VALUES (
+              $1,$2,$3,$4,'completed',
+              NULL,NULL,NULL,
+              NULL,NOW(),NOW(),NOW(),NOW()
+            )
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(grant_id)
+        .bind(&quota_key)
+        .bind(&redis_key)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(redis) = redis
+            && !is_pg_fallback
+        {
+            let _ = redis.release_quota_floor_zero(&redis_key).await;
+        }
+        processed += 1;
+    }
+
+    tx.commit().await?;
+    Ok(processed)
+}
+
+async fn run_metering_export_scheduler(
+    pool: sqlx::PgPool,
+    exporter: Arc<dyn MeteringExporter>,
+    batch_size: u64,
+    interval_ms: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                match process_metering_export_jobs_once(&pool, exporter.as_ref(), batch_size as i64).await {
+                    Ok(processed) if processed > 0 => info!(processed, provider=%exporter.provider(), "metering export scheduler processed jobs"),
+                    Ok(_) => {}
+                    Err(e) => error!(error=?e, provider=%exporter.provider(), "metering export iteration failed"),
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("metering export scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn process_metering_export_jobs_once(
+    pool: &sqlx::PgPool,
+    exporter: &dyn MeteringExporter,
+    batch_size: i64,
+) -> anyhow::Result<usize> {
+    let provider = exporter.provider();
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          j.id AS job_id,
+          j.usage_event_id,
+          j.attempts,
+          u.event_id,
+          u.event_type,
+          u.subject_type,
+          u.subject_id,
+          u.buyer_id,
+          u.usage_unit,
+          u.usage_value,
+          u.occurred_at,
+          u.payload
+        FROM metering_export_jobs j
+        JOIN usage_events u ON u.id = j.usage_event_id
+        WHERE j.provider = $1
+          AND j.status IN ('pending','failed')
+          AND (j.next_retry_at IS NULL OR j.next_retry_at <= NOW())
+        ORDER BY j.created_at ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(provider)
+    .bind(batch_size)
+    .fetch_all(pool)
+    .await?;
+
+    let mut processed = 0usize;
+    for row in rows {
+        let job_id: Uuid = row.try_get("job_id")?;
+        let usage_event_id: Uuid = row.try_get("usage_event_id")?;
+        let attempts_before: i32 = row.try_get("attempts")?;
+
+        let updated = sqlx::query(
+            "UPDATE metering_export_jobs SET status='running', attempts=attempts+1, updated_at=NOW() WHERE id=$1 AND status IN ('pending','failed') RETURNING attempts",
+        )
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+        if updated.is_none() {
+            continue;
+        }
+
+        let event = MeteringEvent {
+            usage_event_id,
+            event_id: row.try_get("event_id")?,
+            event_type: row.try_get("event_type")?,
+            subject_type: row.try_get("subject_type")?,
+            subject_id: row.try_get("subject_id")?,
+            buyer_id: row.try_get("buyer_id")?,
+            usage_unit: row.try_get("usage_unit")?,
+            usage_value: row.try_get("usage_value")?,
+            occurred_at: row.try_get("occurred_at")?,
+            payload: row.try_get("payload")?,
+        };
+
+        match exporter.export(&event).await {
+            Ok(provider_event_id) => {
+                sqlx::query(
+                    "UPDATE metering_export_jobs SET status='completed', provider_event_id=$2, failure_message=NULL, next_retry_at=NULL, updated_at=NOW() WHERE id=$1",
+                )
+                .bind(job_id)
+                .bind(provider_event_id.as_deref())
+                .execute(pool)
+                .await?;
+                sqlx::query(
+                    "UPDATE usage_events SET exported_to_metering=true, exported_at=NOW() WHERE id=$1",
+                )
+                .bind(usage_event_id)
+                .execute(pool)
+                .await?;
+                processed += 1;
+            }
+            Err(err) => {
+                let retry_in_secs = (i64::from(attempts_before.max(0)) + 1).min(30) * 15;
+                sqlx::query(
+                    "UPDATE metering_export_jobs SET status='failed', failure_message=$2, next_retry_at=NOW() + ($3::text || ' seconds')::interval, updated_at=NOW() WHERE id=$1",
+                )
+                .bind(job_id)
+                .bind(err.to_string())
+                .bind(retry_in_secs.to_string())
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+
+    Ok(processed)
+}
+
 #[derive(Clone)]
 struct HandlerRegistryState {
     registry: HandlerRegistry,
@@ -610,6 +912,7 @@ fn build_handler_registry_state(
     pool: sqlx::PgPool,
     env: String,
     license_config: infra_config::LicenseConfig,
+    gateway_config: infra_config::GatewayConfig,
     storage: Arc<dyn ObjectStorage>,
     iceberg: Arc<dyn IcebergRegistrar>,
     query_engine: Arc<ClickHouseQueryEngine>,
@@ -658,6 +961,7 @@ fn build_handler_registry_state(
             pool.clone(),
             redis_state.clone(),
             env.clone(),
+            &gateway_config,
         )))
         .map_err(anyhow::Error::msg)?;
     registry

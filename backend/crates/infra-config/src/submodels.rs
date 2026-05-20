@@ -325,6 +325,55 @@ pub struct LicenseConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct DeliveryConfig {
+    pub broker_streaming_default: bool,
+    pub default_download_token_ttl_seconds: i64,
+    pub default_presign_ttl_seconds: i64,
+    pub token_replay_guard_ttl_seconds: i64,
+    pub session_lease_ttl_seconds: i64,
+    pub quota_reservation_ttl_seconds: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatewayApisixConfig {
+    pub sync_enabled: bool,
+    pub admin_url: String,
+    pub admin_key: SecretString,
+    pub upstream_url: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatewayConfig {
+    pub enabled: bool,
+    pub provider_timeout_ms_default: i64,
+    pub max_response_bytes_default: i64,
+    pub max_rows_default: i64,
+    pub request_id_header_name: String,
+    pub idempotency_header_name: String,
+    pub quota_reconcile_interval_ms: u64,
+    pub apisix: GatewayApisixConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MeteringOpenMeterConfig {
+    pub exporter_enabled: bool,
+    pub endpoint: String,
+    pub api_token: SecretString,
+    pub source: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MeteringConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub export_batch_size: u64,
+    pub export_interval_ms: u64,
+    pub openmeter: MeteringOpenMeterConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct LakehouseConfig {
     pub enabled: bool,
     pub lakekeeper_catalog_url: String,

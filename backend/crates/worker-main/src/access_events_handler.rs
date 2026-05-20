@@ -1,10 +1,11 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
 use infra_redis::RedisState;
 use reqwest::{Client, Url};
+use secrecy::ExposeSecret;
 use serde_json::json;
 use sqlx::Row;
 use tracing::warn;
@@ -22,21 +23,13 @@ struct ApisixSyncConfig {
 }
 
 impl ApisixSyncConfig {
-    fn from_env() -> Self {
-        let enabled = parse_bool_env("HERMES_APISIX_SYNC_ENABLED").unwrap_or(false);
-        let admin_url = env::var("HERMES_APISIX_ADMIN_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:19180".to_string());
-        let admin_api_key = env::var("HERMES_APISIX_ADMIN_KEY")
-            .ok()
-            .map(|v| v.trim().to_string())
+    fn from_gateway_config(gateway: &infra_config::GatewayConfig) -> Self {
+        let enabled = gateway.apisix.sync_enabled;
+        let admin_url = gateway.apisix.admin_url.clone();
+        let admin_api_key = Some(gateway.apisix.admin_key.expose_secret().trim().to_string())
             .filter(|v| !v.is_empty());
-        let upstream_url = env::var("HERMES_GATEWAY_UPSTREAM_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-        let timeout_ms = env::var("HERMES_APISIX_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(5_000);
+        let upstream_url = gateway.apisix.upstream_url.clone();
+        let timeout_ms = gateway.apisix.timeout_ms;
 
         Self {
             enabled,
@@ -65,8 +58,13 @@ pub struct AccessEventsHandler {
 }
 
 impl AccessEventsHandler {
-    pub fn new(pool: sqlx::PgPool, redis: Option<Arc<RedisState>>, env: String) -> Self {
-        let apisix = ApisixSyncConfig::from_env();
+    pub fn new(
+        pool: sqlx::PgPool,
+        redis: Option<Arc<RedisState>>,
+        env: String,
+        gateway_config: &infra_config::GatewayConfig,
+    ) -> Self {
+        let apisix = ApisixSyncConfig::from_gateway_config(gateway_config);
         let client = Client::builder()
             .timeout(Duration::from_millis(apisix.timeout_ms))
             .build()
@@ -291,12 +289,22 @@ impl AccessEventsHandler {
         let endpoint_count = endpoints.len();
 
         for endpoint in endpoints {
-            self.upsert_binding_status(endpoint.endpoint_id, "pending", None, None, None)
-                .await?;
+            self.upsert_binding_status(
+                endpoint.endpoint_id,
+                &endpoint.endpoint_key,
+                &endpoint.public_path,
+                "pending",
+                None,
+                None,
+                None,
+            )
+            .await?;
 
             if !self.apisix.enabled {
                 self.upsert_binding_status(
                     endpoint.endpoint_id,
+                    &endpoint.endpoint_key,
+                    &endpoint.public_path,
                     "disabled",
                     None,
                     None,
@@ -310,6 +318,8 @@ impl AccessEventsHandler {
                 Ok(route_id) => {
                     self.upsert_binding_status(
                         endpoint.endpoint_id,
+                        &endpoint.endpoint_key,
+                        &endpoint.public_path,
                         "synced",
                         Some(route_id),
                         None,
@@ -320,6 +330,8 @@ impl AccessEventsHandler {
                 Err(err) => {
                     self.upsert_binding_status(
                         endpoint.endpoint_id,
+                        &endpoint.endpoint_key,
+                        &endpoint.public_path,
                         "failed",
                         None,
                         None,
@@ -382,6 +394,8 @@ impl AccessEventsHandler {
     async fn upsert_binding_status(
         &self,
         endpoint_id: Uuid,
+        endpoint_key: &str,
+        public_path: &str,
         status: &str,
         route_id: Option<String>,
         upstream_id: Option<String>,
@@ -391,10 +405,14 @@ impl AccessEventsHandler {
             r#"
             INSERT INTO gateway_route_bindings (
                 id, endpoint_id, provider, route_id, upstream_id, consumer_group_id,
-                status, last_synced_at, last_error, created_at, updated_at
+                status, last_synced_at, last_error, created_at, updated_at,
+                gateway_provider, route_key, public_path, upstream_url,
+                gateway_route_id, gateway_service_id, gateway_consumer_group, last_sync_at, config_snapshot
             ) VALUES (
                 $1, $2, 'apisix', $3, $4, NULL,
-                $5, CASE WHEN $5 = 'synced' THEN NOW() ELSE NULL END, $6, NOW(), NOW()
+                $5, CASE WHEN $5 = 'synced' THEN NOW() ELSE NULL END, $6, NOW(), NOW(),
+                'apisix', $7, $8, $9,
+                $3, $4, NULL, CASE WHEN $5 = 'synced' THEN NOW() ELSE NULL END, $10
             )
             ON CONFLICT (endpoint_id, provider)
             DO UPDATE SET
@@ -403,6 +421,15 @@ impl AccessEventsHandler {
                 status = EXCLUDED.status,
                 last_synced_at = CASE WHEN EXCLUDED.status = 'synced' THEN NOW() ELSE gateway_route_bindings.last_synced_at END,
                 last_error = EXCLUDED.last_error,
+                gateway_provider = EXCLUDED.gateway_provider,
+                route_key = EXCLUDED.route_key,
+                public_path = EXCLUDED.public_path,
+                upstream_url = EXCLUDED.upstream_url,
+                gateway_route_id = EXCLUDED.gateway_route_id,
+                gateway_service_id = EXCLUDED.gateway_service_id,
+                gateway_consumer_group = EXCLUDED.gateway_consumer_group,
+                last_sync_at = CASE WHEN EXCLUDED.status = 'synced' THEN NOW() ELSE gateway_route_bindings.last_sync_at END,
+                config_snapshot = EXCLUDED.config_snapshot,
                 updated_at = NOW()
             "#,
         )
@@ -412,6 +439,16 @@ impl AccessEventsHandler {
         .bind(upstream_id)
         .bind(status)
         .bind(last_error)
+        .bind(format!("apisix:{endpoint_key}"))
+        .bind(public_path)
+        .bind(self.apisix.upstream_url.clone())
+        .bind(json!({
+            "endpoint_id": endpoint_id,
+            "endpoint_key": endpoint_key,
+            "public_path": public_path,
+            "status": status,
+            "provider": "apisix"
+        }))
         .execute(&self.pool)
         .await
         .map_err(|e| HandlerError::Transient(e.to_string()))?;
@@ -424,13 +461,13 @@ impl AccessEventsHandler {
 
         let admin_url = format!("{admin_base}/apisix/admin/routes/{route_id}");
         let parsed_upstream = Url::parse(&self.apisix.upstream_url)
-            .map_err(|e| format!("invalid HERMES_GATEWAY_UPSTREAM_URL: {e}"))?;
+            .map_err(|e| format!("invalid gateway.apisix.upstream_url: {e}"))?;
         let upstream_host = parsed_upstream
             .host_str()
-            .ok_or_else(|| "missing upstream host in HERMES_GATEWAY_UPSTREAM_URL".to_string())?;
+            .ok_or_else(|| "missing upstream host in gateway.apisix.upstream_url".to_string())?;
         let upstream_port = parsed_upstream
             .port_or_known_default()
-            .ok_or_else(|| "missing upstream port in HERMES_GATEWAY_UPSTREAM_URL".to_string())?;
+            .ok_or_else(|| "missing upstream port in gateway.apisix.upstream_url".to_string())?;
         let upstream_node = format!("{upstream_host}:{upstream_port}");
         let mut nodes = serde_json::Map::new();
         nodes.insert(upstream_node, json!(1));
@@ -617,36 +654,14 @@ fn notification_message(event_type: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn parse_bool_env(key: &str) -> Option<bool> {
-    env::var(key).ok().and_then(|v| parse_bool_value(&v))
-}
-
-fn parse_bool_value(v: &str) -> Option<bool> {
-    let normalized = v.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{notification_message, parse_bool_value};
+    use super::notification_message;
 
     #[test]
     fn notification_mapping_works() {
         let (title, body) = notification_message("license.revoked.v1");
         assert_eq!(title, "许可证已撤销");
         assert!(body.contains("撤销"));
-    }
-
-    #[test]
-    fn parse_bool_values() {
-        assert_eq!(parse_bool_value("true"), Some(true));
-        assert_eq!(parse_bool_value("1"), Some(true));
-        assert_eq!(parse_bool_value("off"), Some(false));
-        assert_eq!(parse_bool_value("0"), Some(false));
-        assert_eq!(parse_bool_value("maybe"), None);
     }
 }

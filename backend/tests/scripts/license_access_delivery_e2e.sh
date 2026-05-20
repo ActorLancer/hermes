@@ -90,6 +90,20 @@ login_token() {
   echo "$token"
 }
 
+require_login_token() {
+  local username="$1" password="$2" inbox_id="$3" label="$4"
+  local i token
+  for i in $(seq 1 3); do
+    token="$(login_token "$username" "$password" "$inbox_id" || true)"
+    if [[ -n "${token:-}" ]]; then
+      echo "$token"
+      return 0
+    fi
+    sleep 2
+  done
+  fail "cannot complete ${label} login (captcha/code verify failed)"
+}
+
 wait_for_download_grant() {
   local buyer_token="$1" order_id="$2"
   local i
@@ -209,9 +223,9 @@ ADMIN_INBOX="$(mailbox_target_for_email "$ADMIN_EMAIL")"
 
 echo "=== Phase7.5 License/Access + Delivery Foundation E2E ==="
 
-SELLER_TOKEN="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_INBOX")"
-BUYER_TOKEN="$(login_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_INBOX")"
-ADMIN_TOKEN="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_INBOX")"
+SELLER_TOKEN="$(require_login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_INBOX" "seller")"
+BUYER_TOKEN="$(require_login_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_INBOX" "buyer")"
+ADMIN_TOKEN="$(require_login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_INBOX" "admin")"
 pass "seller/buyer/admin login"
 
 seller_id="$(psql "$PG_URL" -Atc "select id from users where username='${SELLER_USERNAME}' limit 1;")"
@@ -332,6 +346,10 @@ assert_status "$(status_of "$dl_entitlements")" 200 "list download entitlements"
 entitlement_id="$(body_of "$dl_entitlements" | jq -r '.[0].id')"
 entitlement_token_ttl="$(body_of "$dl_entitlements" | jq -r '.[0].token_ttl_seconds // 8')"
 [[ -n "$entitlement_id" && "$entitlement_id" != "null" ]] || fail "download entitlement missing"
+[[ "$entitlement_token_ttl" =~ ^[0-9]+$ ]] || fail "invalid token_ttl_seconds=${entitlement_token_ttl}"
+if (( entitlement_token_ttl > 30 )); then
+  fail "unexpected download token_ttl_seconds=${entitlement_token_ttl}, expected short TTL from plan terms"
+fi
 
 not_owner_token_resp="$(request POST "/api/v1/access/grants/${gr_download_id}/downloads/${entitlement_id}/tokens" "" "$SELLER_TOKEN")"
 [[ "$(status_of "$not_owner_token_resp")" == "403" || "$(status_of "$not_owner_token_resp")" == "404" ]] || fail "non-owner should not create download token"
@@ -450,7 +468,7 @@ key_id="$(body_of "$create_key_resp" | jq -r '.id')"
 
 # valid hosted call
 api_call_1="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":7}' "" "x-api-key: ${api_key}")"
-assert_status "$(status_of "$api_call_1")" 200 "gateway hosted call #1"
+assert_status "$(status_of "$api_call_1")" 200 "gateway hosted call #1" "$(body_of "$api_call_1")"
 
 # invalid key
 api_call_bad="$(request POST "/api/v1/gateway/apis/${endpoint_key}" '{"n":7}' "" "x-api-key: bad_key")"

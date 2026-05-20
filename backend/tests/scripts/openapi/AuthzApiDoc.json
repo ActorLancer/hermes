@@ -1,0 +1,395 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "api-server",
+    "description": "Hermes backend web service skeleton",
+    "license": {
+      "name": ""
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/admin/authz/permissions": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List permission definitions",
+        "description": "Admin read-only endpoint to inspect permission matrix and resource/action mappings used by AuthorizationService.",
+        "operationId": "list_permissions",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PermissionResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/authz/roles": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "List role definitions",
+        "description": "Admin permission catalog endpoint used by backend consoles to render role and assignment capabilities.",
+        "operationId": "list_roles",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoleResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/users/{user_id}/roles": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Get user role",
+        "description": "Admin endpoint to inspect the target user's current active role under single-role model.",
+        "operationId": "get_user_roles",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "description": "Target user id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserRolesResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Assign user role",
+        "description": "Admin-only role mutation endpoint. Writes assignment audit trail and outbox events for cache invalidation.",
+        "operationId": "assign_user_role",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "description": "Target user id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignRoleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserRolesResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/users/{user_id}/roles/{role_code}": {
+      "delete": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Revoke user role",
+        "description": "Admin-only role revoke endpoint. In single-role mode, revoked users fallback to buyer role while preserving audit trail.",
+        "operationId": "revoke_user_role",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "description": "Target user id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "role_code",
+            "in": "path",
+            "description": "Role code to revoke",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserRolesResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/me/permissions": {
+      "get": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Get current user effective permissions",
+        "description": "Returns effective single role, flattened permissions and current authz policy version for the authenticated user.",
+        "operationId": "me_permissions",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MePermissionsResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/me/seller-profile": {
+      "post": {
+        "tags": [
+          "authz"
+        ],
+        "summary": "Apply for seller role",
+        "description": "Placeholder endpoint for seller profile submission. Returns 501 Not Implemented until seller onboarding is built.",
+        "operationId": "seller_profile",
+        "responses": {
+          "401": {
+            "description": "Authentication required"
+          },
+          "501": {
+            "description": "Not implemented yet"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AssignRoleRequest": {
+        "type": "object",
+        "required": [
+          "role_code"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role_code": {
+            "type": "string"
+          }
+        }
+      },
+      "MePermissionsResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "roles",
+          "permissions",
+          "policy_version"
+        ],
+        "properties": {
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "policy_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "PermissionResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "resource_kind",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_kind": {
+            "type": "string"
+          }
+        }
+      },
+      "RoleResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "name",
+          "is_assignable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_assignable": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "SellerProfileRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UserRolesResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "roles"
+        ],
+        "properties": {
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "authz",
+      "description": "Authorization and permission management endpoints"
+    }
+  ]
+}

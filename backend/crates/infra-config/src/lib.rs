@@ -30,6 +30,9 @@ pub struct AppConfig {
     pub authz: AuthzConfig,
     pub payment: PaymentConfig,
     pub license: LicenseConfig,
+    pub delivery: DeliveryConfig,
+    pub gateway: GatewayConfig,
+    pub metering: MeteringConfig,
     pub pii: PiiConfig,
     pub lakehouse: LakehouseConfig,
     pub nats: NatsConfig,
@@ -296,6 +299,60 @@ impl AppConfig {
             .set_default("license.token.hash_algorithm", "HMAC-SHA256")
             .map_err(ConfigError::Build)?
             .set_default("license.token.default_ttl_days", 30)
+            .map_err(ConfigError::Build)?
+            .set_default("delivery.broker_streaming_default", true)
+            .map_err(ConfigError::Build)?
+            .set_default("delivery.default_download_token_ttl_seconds", 600)
+            .map_err(ConfigError::Build)?
+            .set_default("delivery.default_presign_ttl_seconds", 120)
+            .map_err(ConfigError::Build)?
+            .set_default("delivery.token_replay_guard_ttl_seconds", 86400)
+            .map_err(ConfigError::Build)?
+            .set_default("delivery.session_lease_ttl_seconds", 900)
+            .map_err(ConfigError::Build)?
+            .set_default("delivery.quota_reservation_ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.provider_timeout_ms_default", 15000)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.max_response_bytes_default", 10485760)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.max_rows_default", 1000)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.request_id_header_name", "x-request-id")
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.idempotency_header_name", "idempotency-key")
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.quota_reconcile_interval_ms", 60000)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.apisix.sync_enabled", false)
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.apisix.admin_url", "http://127.0.0.1:19180")
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.apisix.admin_key", "hermes-apisix-admin-key")
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.apisix.upstream_url", "http://127.0.0.1:8080")
+            .map_err(ConfigError::Build)?
+            .set_default("gateway.apisix.timeout_ms", 5000)
+            .map_err(ConfigError::Build)?
+            .set_default("metering.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("metering.provider", "noop")
+            .map_err(ConfigError::Build)?
+            .set_default("metering.export_batch_size", 100)
+            .map_err(ConfigError::Build)?
+            .set_default("metering.export_interval_ms", 30000)
+            .map_err(ConfigError::Build)?
+            .set_default("metering.openmeter.exporter_enabled", false)
+            .map_err(ConfigError::Build)?
+            .set_default("metering.openmeter.endpoint", "http://127.0.0.1:8888")
+            .map_err(ConfigError::Build)?
+            .set_default("metering.openmeter.api_token", "")
+            .map_err(ConfigError::Build)?
+            .set_default("metering.openmeter.source", "hermes")
+            .map_err(ConfigError::Build)?
+            .set_default("metering.openmeter.timeout_ms", 5000)
             .map_err(ConfigError::Build)?
             .set_default("pii.enabled", true)
             .map_err(ConfigError::Build)?
@@ -1518,6 +1575,90 @@ impl AppConfig {
                 reason: "must be >= 0".to_string(),
             });
         }
+        if self.delivery.default_download_token_ttl_seconds <= 0 {
+            return Err(ConfigError::Validation {
+                field: "delivery.default_download_token_ttl_seconds",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.delivery.default_presign_ttl_seconds <= 0 {
+            return Err(ConfigError::Validation {
+                field: "delivery.default_presign_ttl_seconds",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.delivery.token_replay_guard_ttl_seconds <= 0 {
+            return Err(ConfigError::Validation {
+                field: "delivery.token_replay_guard_ttl_seconds",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.delivery.session_lease_ttl_seconds <= 0 {
+            return Err(ConfigError::Validation {
+                field: "delivery.session_lease_ttl_seconds",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.delivery.quota_reservation_ttl_seconds <= 0 {
+            return Err(ConfigError::Validation {
+                field: "delivery.quota_reservation_ttl_seconds",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.gateway.provider_timeout_ms_default <= 0 {
+            return Err(ConfigError::Validation {
+                field: "gateway.provider_timeout_ms_default",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.gateway.max_response_bytes_default <= 0 {
+            return Err(ConfigError::Validation {
+                field: "gateway.max_response_bytes_default",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.gateway.max_rows_default <= 0 {
+            return Err(ConfigError::Validation {
+                field: "gateway.max_rows_default",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        require_non_empty(
+            "gateway.request_id_header_name",
+            &self.gateway.request_id_header_name,
+        )?;
+        require_non_empty(
+            "gateway.idempotency_header_name",
+            &self.gateway.idempotency_header_name,
+        )?;
+        require_positive_u64(
+            "gateway.quota_reconcile_interval_ms",
+            self.gateway.quota_reconcile_interval_ms,
+        )?;
+        require_non_empty("gateway.apisix.admin_url", &self.gateway.apisix.admin_url)?;
+        require_non_empty(
+            "gateway.apisix.upstream_url",
+            &self.gateway.apisix.upstream_url,
+        )?;
+        require_positive_u64("gateway.apisix.timeout_ms", self.gateway.apisix.timeout_ms)?;
+        require_non_empty("metering.provider", &self.metering.provider)?;
+        require_positive_u64(
+            "metering.export_batch_size",
+            self.metering.export_batch_size,
+        )?;
+        require_positive_u64(
+            "metering.export_interval_ms",
+            self.metering.export_interval_ms,
+        )?;
+        require_non_empty(
+            "metering.openmeter.endpoint",
+            &self.metering.openmeter.endpoint,
+        )?;
+        require_non_empty("metering.openmeter.source", &self.metering.openmeter.source)?;
+        require_positive_u64(
+            "metering.openmeter.timeout_ms",
+            self.metering.openmeter.timeout_ms,
+        )?;
 
         require_non_empty(
             "lakehouse.lakekeeper_catalog_url",

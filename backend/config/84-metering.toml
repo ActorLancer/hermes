@@ -1,4 +1,12 @@
 [metering]
 enabled = true
-openmeter_exporter_enabled = false
-lago_exporter_enabled = false
+provider = "noop" # noop | openmeter
+export_batch_size = 100
+export_interval_ms = 30000
+
+[metering.openmeter]
+exporter_enabled = false
+endpoint = "http://127.0.0.1:18888"
+api_token = ""
+source = "hermes"
+timeout_ms = 5000

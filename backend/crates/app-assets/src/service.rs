@@ -243,6 +243,10 @@ impl AssetService {
                 sha256: updated.sha256.clone().unwrap_or_default(),
             })
             .await;
+        let _ = self
+            .publisher
+            .publish_file_upload_completed(asset_id, version_id, file_id)
+            .await;
 
         Ok(updated)
     }

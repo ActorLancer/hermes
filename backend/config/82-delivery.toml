@@ -2,3 +2,6 @@
 broker_streaming_default = true
 default_download_token_ttl_seconds = 600
 default_presign_ttl_seconds = 120
+token_replay_guard_ttl_seconds = 86400
+session_lease_ttl_seconds = 900
+quota_reservation_ttl_seconds = 300

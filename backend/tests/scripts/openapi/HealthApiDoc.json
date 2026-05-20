@@ -1,0 +1,137 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "api-server",
+    "description": "Hermes backend web service skeleton",
+    "license": {
+      "name": ""
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/health/live": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "live",
+        "responses": {
+          "200": {
+            "description": "Service process is alive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "ready",
+        "responses": {
+          "200": {
+            "description": "Service readiness state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ReadinessChecks": {
+        "type": "object",
+        "required": [
+          "database",
+          "redis",
+          "minio",
+          "clickhouse",
+          "lakekeeper"
+        ],
+        "properties": {
+          "clickhouse": {
+            "$ref": "#/components/schemas/ServiceCheck"
+          },
+          "database": {
+            "$ref": "#/components/schemas/ServiceCheck"
+          },
+          "lakekeeper": {
+            "$ref": "#/components/schemas/ServiceCheck"
+          },
+          "minio": {
+            "$ref": "#/components/schemas/ServiceCheck"
+          },
+          "redis": {
+            "$ref": "#/components/schemas/ServiceCheck"
+          },
+          "sqlx": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceCheck"
+              }
+            ]
+          }
+        }
+      },
+      "ReadinessResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "$ref": "#/components/schemas/ReadinessChecks"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceCheck": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "system",
+      "description": "System health endpoints"
+    }
+  ]
+}

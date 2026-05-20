@@ -67,8 +67,8 @@ start_services() {
   local hermes_bin="$ROOT_DIR/target/debug/hermes-backend"
   [[ -x "$hermes_bin" ]] || fail "hermes backend binary not found: $hermes_bin"
 
-  pkill -f 'hermes-backend serve' >/dev/null 2>&1 || true
-  pkill -f 'hermes-backend worker --role all' >/dev/null 2>&1 || true
+  pkill -f '[h]ermes-backend serve' >/dev/null 2>&1 || true
+  pkill -f '[h]ermes-backend worker --role all' >/dev/null 2>&1 || true
 
   : > "$API_LOG"
   : > "$WORKER_LOG"
@@ -104,18 +104,37 @@ start_services() {
   fail "api/worker not ready in time"
 }
 
+ensure_runtime_ready() {
+  local api_pid worker_pid
+  api_pid="$(cat "$API_PID_FILE" 2>/dev/null || true)"
+  worker_pid="$(cat "$WORKER_PID_FILE" 2>/dev/null || true)"
+  if [[ -n "$api_pid" && -n "$worker_pid" ]] \
+    && ps -p "$api_pid" >/dev/null 2>&1 \
+    && ps -p "$worker_pid" >/dev/null 2>&1 \
+    && curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1; then
+    return 0
+  fi
+  warn "api/worker not healthy before stage, restarting runtime"
+  start_services
+}
+
 run_script() {
   local script="$1"
   shift
   step "run ${script}"
-  (
+  if ! (
     cd "$SCRIPT_DIR"
     local kv
     for kv in "$@"; do
       export "$kv"
     done
     bash "$script"
-  )
+  ); then
+    warn "${script} failed, dumping api/worker logs tail"
+    tail -n 120 "$API_LOG" >&2 || true
+    tail -n 120 "$WORKER_LOG" >&2 || true
+    fail "${script} failed"
+  fi
   pass "${script} passed"
 }
 
@@ -133,6 +152,7 @@ echo "admin_email=$ADMIN_EMAIL"
 start_services
 
 step "phase7.5 grant e2e"
+ensure_runtime_ready
 run_script "license_access_grant_e2e.sh" \
   "API_BASE=$API_BASE" \
   "PG_URL=$PG_URL" \
@@ -147,6 +167,7 @@ run_script "license_access_grant_e2e.sh" \
   "ADMIN_EMAIL=$ADMIN_EMAIL"
 
 step "phase7.5 delivery e2e"
+ensure_runtime_ready
 run_script "license_access_delivery_e2e.sh" \
   "API_BASE=$API_BASE" \
   "PG_URL=$PG_URL" \
@@ -161,6 +182,7 @@ run_script "license_access_delivery_e2e.sh" \
   "ADMIN_EMAIL=$ADMIN_EMAIL"
 
 step "phase7.5 proxy e2e"
+ensure_runtime_ready
 run_script "license_access_proxy_e2e.sh" \
   "API_BASE=$API_BASE" \
   "PG_URL=$PG_URL" \

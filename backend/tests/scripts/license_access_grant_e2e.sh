@@ -156,7 +156,7 @@ solve_captcha_code() {
 
 email_code_from_tb() {
   local email="$1" pattern="${2:-[0-9][0-9][0-9][0-9][0-9][0-9]}" since_unix="${3:-0}" subject_contains="${4:-}" body_contains="${5:-}"
-  local waited timeout=40 latest created_at created_epoch subject body code
+  local waited timeout=20 latest created_at created_epoch subject body code
   waited=0
   while (( waited < timeout )); do
     latest="$(tb_json email latest "$email" || true)"

@@ -403,6 +403,8 @@ services:
             - "${APISIX_ADMIN_HOST_PORT:-19180}:9180"
         volumes:
             - ./infra/docker/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+        extra_hosts:
+            - "host.docker.internal:host-gateway"
         healthcheck:
             test: ["CMD", "apisix", "healthcheck"]
             interval: 10s

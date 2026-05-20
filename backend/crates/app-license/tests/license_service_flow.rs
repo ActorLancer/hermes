@@ -1061,6 +1061,7 @@ async fn revoked_api_key_cannot_bypass_auth_with_stale_cache_entry() {
                 method: "POST".to_string(),
                 query: serde_json::json!({}),
                 body: serde_json::json!({}),
+                request_headers: vec![],
                 request_ip: None,
                 user_agent: None,
                 request_id: Some(Uuid::now_v7().to_string()),

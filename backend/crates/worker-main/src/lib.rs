@@ -3,6 +3,7 @@ mod assets_handler;
 mod audit_handler;
 mod authz_handler;
 mod license_handler;
+mod metering;
 mod review_notification_handler;
 mod run;
 
