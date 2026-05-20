@@ -73,7 +73,7 @@ tbox_clean_inbox() {
 
 tbox_extract_code() {
   local inbox_id="$1"
-  local timeout="${2:-60}"
+  local timeout="${2:-40}"
   local pattern="${3:-}"
   local subject_contains="${4:-}"
   local since_unix="${5:-0}"
@@ -125,8 +125,8 @@ tbox_extract_code() {
       echo "$code"
       return 0
     fi
-    # Fallback to Mailpit when local SMTP provider is enabled.
-    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-1}" == "1" ]]; then
+    # Optional fallback to Mailpit for local-only debugging. Strict E2E keeps it disabled.
+    if [[ "${TBOX_ALLOW_MAILPIT_FALLBACK:-0}" == "1" ]]; then
       local mid body_txt mcode q created_iso created_unix
       mail_target="$target"
       if [[ "$mail_target" != *"@"* ]]; then
@@ -196,8 +196,6 @@ get_api_captcha_pair() {
   fi
   code="$(tbox_solve_captcha_base64 "$cap_b64" 2>/dev/null || true)"
   code="$(echo "$code" | tr -d '[:space:]')"
-  if [[ -z "$code" || "$code" == "null" ]]; then
-    code="dummy"
-  fi
+  [[ -n "$code" && "$code" != "null" ]] || return 1
   echo "$cap_id|$code"
 }

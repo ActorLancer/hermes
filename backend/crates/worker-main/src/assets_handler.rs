@@ -11,6 +11,7 @@ use infra_ingestion::{
 };
 use infra_lakehouse::{IcebergRegistrar, PartitionStrategy, QueryEngine};
 use infra_pii::{PiiDetector, PiiMode, PiiSignal};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -731,35 +732,6 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     high_risk_columns += 1;
                 }
                 pii_per_column.insert(col.canonical_name.clone(), pii_signal.clone());
-                sqlx::query(
-                    r#"
-                    INSERT INTO data_quality_column_profiles (
-                        id, profile_id, table_id, column_name, arrow_type,
-                        null_count, null_ratio, distinct_estimate, duplicate_ratio,
-                        min_value, max_value, avg_value, stddev_value,
-                        top_values, pattern_summary, pii_signal, created_at
-                    ) VALUES (
-                        $1, $2, $3, $4, $5,
-                        NULL, NULL, NULL, NULL,
-                        NULL, NULL, NULL, NULL,
-                        '[]'::jsonb, '{}'::jsonb, $6::jsonb, NOW()
-                    )
-                    ON CONFLICT (table_id, column_name)
-                    DO UPDATE SET
-                        profile_id = EXCLUDED.profile_id,
-                        arrow_type = EXCLUDED.arrow_type,
-                        pii_signal = EXCLUDED.pii_signal
-                    "#,
-                )
-                .bind(Uuid::now_v7())
-                .bind(quality_profile_id)
-                .bind(table_id)
-                .bind(&col.canonical_name)
-                .bind(&col.arrow_type)
-                .bind(pii_signal)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| HandlerError::Transient(e.to_string()))?;
             }
 
             let profile_json = serde_json::json!({
@@ -775,7 +747,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                 }
             });
 
-            sqlx::query(
+            let persisted_profile_id: Uuid = sqlx::query_scalar(
                 r#"
                 INSERT INTO data_quality_profiles (
                     id, asset_id, version_id, table_id,
@@ -805,6 +777,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     profiling_engine = EXCLUDED.profiling_engine,
                     profile_json = EXCLUDED.profile_json,
                     generated_at = NOW()
+                RETURNING id
                 "#,
             )
             .bind(quality_profile_id)
@@ -822,9 +795,45 @@ impl EventHandler for DataAssetFileUploadedHandler {
             .bind(ingestion.profile.overall_score)
             .bind("clickhouse+ingestion")
             .bind(&profile_json)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
+
+            for col in &table.columns {
+                let pii_signal = pii_per_column
+                    .get(&col.canonical_name)
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                sqlx::query(
+                    r#"
+                    INSERT INTO data_quality_column_profiles (
+                        id, profile_id, table_id, column_name, arrow_type,
+                        null_count, null_ratio, distinct_estimate, duplicate_ratio,
+                        min_value, max_value, avg_value, stddev_value,
+                        top_values, pattern_summary, pii_signal, created_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5,
+                        NULL, NULL, NULL, NULL,
+                        NULL, NULL, NULL, NULL,
+                        '[]'::jsonb, '{}'::jsonb, $6::jsonb, NOW()
+                    )
+                    ON CONFLICT (table_id, column_name)
+                    DO UPDATE SET
+                        profile_id = EXCLUDED.profile_id,
+                        arrow_type = EXCLUDED.arrow_type,
+                        pii_signal = EXCLUDED.pii_signal
+                    "#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(persisted_profile_id)
+                .bind(table_id)
+                .bind(&col.canonical_name)
+                .bind(&col.arrow_type)
+                .bind(pii_signal)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            }
 
             sqlx::query(
                 "UPDATE data_asset_files SET ingestion_status='profiled', detected_format=$2, completed_at=COALESCE(completed_at, NOW()) WHERE id=$1",
@@ -835,11 +844,21 @@ impl EventHandler for DataAssetFileUploadedHandler {
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
+            let content_fingerprint = format!("{:x}", Sha256::digest(&parquet_result.parquet_data));
             sqlx::query(
-                "UPDATE data_asset_versions SET status='profile_ready', row_count=$2, table_count=(SELECT COUNT(*)::int FROM data_asset_tables WHERE version_id=$1), updated_at=NOW() WHERE id=$1",
+                "UPDATE data_asset_versions
+                 SET status='profile_ready',
+                     row_count=$2,
+                     table_count=(SELECT COUNT(*)::int FROM data_asset_tables WHERE version_id=$1),
+                     schema_fingerprint=COALESCE(schema_fingerprint,$3),
+                     content_fingerprint=COALESCE(content_fingerprint,$4),
+                     updated_at=NOW()
+                 WHERE id=$1",
             )
             .bind(version_id)
             .bind(clickhouse_rows)
+            .bind(&table.schema_fingerprint)
+            .bind(content_fingerprint)
             .execute(&mut *tx)
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;

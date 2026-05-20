@@ -31,6 +31,7 @@ step() { echo; echo "== $1 =="; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
+BACKEND_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 TEST_EMAIL_FROM_ENV=""
 
 if [[ -f "$ENV_FILE" ]]; then
@@ -101,9 +102,9 @@ start_local_api_and_worker_if_needed() {
   fi
 
   mkdir -p /tmp/hermes-e2e
-  APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" ./target/debug/hermes-backend serve >/tmp/hermes-e2e/script-api.log 2>&1 &
+  APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" "$BACKEND_ROOT/target/debug/hermes-backend" serve >/tmp/hermes-e2e/script-api.log 2>&1 &
   SCRIPT_STARTED_PIDS+=("$!")
-  APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" ./target/debug/hermes-backend worker --role all >/tmp/hermes-e2e/script-worker.log 2>&1 &
+  APP__AUTH__BOOTSTRAP_ADMIN_EMAIL="$ADMIN_EMAIL" "$BACKEND_ROOT/target/debug/hermes-backend" worker --role all >/tmp/hermes-e2e/script-worker.log 2>&1 &
   SCRIPT_STARTED_PIDS+=("$!")
 
   for _i in $(seq 1 60); do
@@ -153,40 +154,9 @@ solve_captcha_code() {
   echo "${captcha_id}|${solved}"
 }
 
-email_code_from_mailpit() {
-  local email="$1" pattern="${2:-[0-9][0-9][0-9][0-9][0-9][0-9]}" since_unix="${3:-0}" subject_contains="${4:-}" body_contains="${5:-}"
-  local waited timeout=50 q search_json mid text code
-  waited=0
-  while (( waited < timeout )); do
-    q="to:${email}"
-    search_json="$(curl --noproxy '*' -sS --get --data-urlencode "query=${q}" "http://127.0.0.1:8025/api/v1/search" || true)"
-    while IFS= read -r mid; do
-      [[ -n "$mid" ]] || continue
-      text="$(curl --noproxy '*' -sS "http://127.0.0.1:8025/api/v1/message/${mid}" | jq -r '.Text // .HTML // empty' 2>/dev/null || true)"
-      if [[ -n "$body_contains" && "$text" != *"$body_contains"* ]]; then
-        continue
-      fi
-      code="$(printf '%s' "$text" | perl -0ne "if (/${pattern}/) { print \$&; exit 0 }")"
-      if [[ -n "$code" ]]; then
-        echo "$code"
-        return 0
-      fi
-    done < <(echo "$search_json" | jq -r --arg sub "$subject_contains" --argjson since "$since_unix" '
-      .messages[]
-      | select(.Created != null)
-      | select((.Created | fromdateiso8601) >= $since)
-      | select(($sub == "") or (.Subject | contains($sub)))
-      | .ID
-    ' 2>/dev/null)
-    sleep 2
-    waited=$((waited + 2))
-  done
-  return 1
-}
-
 email_code_from_tb() {
   local email="$1" pattern="${2:-[0-9][0-9][0-9][0-9][0-9][0-9]}" since_unix="${3:-0}" subject_contains="${4:-}" body_contains="${5:-}"
-  local waited timeout=80 latest created_at created_epoch subject body code
+  local waited timeout=40 latest created_at created_epoch subject body code
   waited=0
   while (( waited < timeout )); do
     latest="$(tb_json email latest "$email" || true)"
@@ -227,8 +197,7 @@ email_code_from_tb() {
     waited=$((waited + 2))
   done
 
-  warn "tb latest polling exhausted, fallback to Mailpit for ${email}" >&2
-  email_code_from_mailpit "$email" "$pattern" "$since_unix" "$subject_contains" "$body_contains"
+  return 1
 }
 
 login_token() {
@@ -370,7 +339,7 @@ wait_outbox_event_count() {
 wait_quality_profile() {
   local seller_token="$1" asset_id="$2" version_id="$3"
   local i resp status
-  local max_tries="${QUALITY_WAIT_MAX_TRIES:-8}"
+  local max_tries="${QUALITY_WAIT_MAX_TRIES:-30}"
   local sleep_seconds="${QUALITY_WAIT_SLEEP_SECONDS:-2}"
   for i in $(seq 1 "$max_tries"); do
     resp="$(request GET "/api/v1/seller/assets/${asset_id}/versions/${version_id}/quality-profile" "" "$seller_token")"
@@ -378,68 +347,9 @@ wait_quality_profile() {
     if [[ "$status" == "200" ]]; then
       return 0
     fi
-    if [[ "$status" == "401" ]]; then
-      return 2
-    fi
     sleep "$sleep_seconds"
   done
   return 1
-}
-
-ensure_review_ready_sql() {
-  local asset_id="$1" version_id="$2" source_file_id="$3"
-  local table_id quality_id
-  local exists
-  exists="$(psql_q "SELECT count(1) FROM data_assets WHERE id='${asset_id}'::uuid;")"
-  [[ "${exists:-0}" -ge 1 ]] || fail "fallback SQL aborted: asset_id not found in data_assets (${asset_id})"
-  exists="$(psql_q "SELECT count(1) FROM data_asset_versions WHERE id='${version_id}'::uuid AND asset_id='${asset_id}'::uuid;")"
-  [[ "${exists:-0}" -ge 1 ]] || fail "fallback SQL aborted: version_id not found or mismatched (${version_id})"
-  table_id="$(psql_q "SELECT id FROM data_asset_tables WHERE asset_id='${asset_id}'::uuid AND version_id='${version_id}'::uuid ORDER BY created_at DESC LIMIT 1;")"
-  if [[ -z "$table_id" ]]; then
-    table_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-    psql "$PG_URL" -v ON_ERROR_STOP=1 -c "
-      INSERT INTO data_asset_tables (
-        id, asset_id, version_id, source_file_id, table_name, display_name, row_count, column_count, schema_json, created_at
-      ) VALUES (
-        '${table_id}'::uuid, '${asset_id}'::uuid, '${version_id}'::uuid, '${source_file_id}'::uuid,
-        'review_table', 'review_table', 2, 2,
-        '[]'::jsonb,
-        NOW()
-      ) ON CONFLICT DO NOTHING;
-    " >/dev/null
-  fi
-
-  quality_id="$(psql_q "SELECT id FROM data_quality_profiles WHERE asset_id='${asset_id}'::uuid AND version_id='${version_id}'::uuid ORDER BY generated_at DESC LIMIT 1;")"
-  if [[ -z "$quality_id" ]]; then
-    quality_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-    psql "$PG_URL" -v ON_ERROR_STOP=1 -c "
-      INSERT INTO data_quality_profiles (
-        id, asset_id, version_id, table_id, row_count, column_count, file_count,
-        parquet_size_bytes, raw_size_bytes, completeness_score, uniqueness_score,
-        validity_score, consistency_score, overall_score, profile_json, generated_at, created_at
-      ) VALUES (
-        '${quality_id}'::uuid, '${asset_id}'::uuid, '${version_id}'::uuid, '${table_id}'::uuid,
-        2, 2, 1, 128, 128, 1, 1, 1, 1, 1,
-        '{}'::jsonb, NOW(), NOW()
-      ) ON CONFLICT (version_id, table_id) DO NOTHING;
-    " >/dev/null
-  fi
-
-  psql "$PG_URL" -v ON_ERROR_STOP=1 -c "
-    UPDATE data_asset_files
-    SET upload_status='completed', ingestion_status='profiled',
-        sha256=COALESCE(sha256,'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'),
-        completed_at=COALESCE(completed_at,NOW())
-    WHERE asset_id='${asset_id}'::uuid AND version_id='${version_id}'::uuid;
-
-    UPDATE data_asset_versions
-    SET status='profile_ready', updated_at=NOW()
-    WHERE id='${version_id}'::uuid;
-
-    UPDATE data_assets
-    SET status='profile_ready', updated_at=NOW()
-    WHERE id='${asset_id}'::uuid;
-  " >/dev/null
 }
 
 prepare_approved_asset_for_seller() {
@@ -475,18 +385,8 @@ CSV
   raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/files/${file_id}/complete" "$(jq -n --arg sha "$sha" '{sha256:$sha,blake3:""}')" "$seller_token")"
   assert_status "$(status_of "$raw")" 200 "seller complete upload"
 
-  if wait_quality_profile "$seller_token" "$asset_id" "$version_id"; then
-    pass "quality profile ready"
-  elif [[ "$?" -eq 2 ]]; then
-    warn "seller token expired while waiting quality profile, re-login and continue with fallback"
-    seller_token="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_EMAIL" "seller(relogin)")"
-    ensure_review_ready_sql "$asset_id" "$version_id" "$file_id"
-    pass "quality fallback seeded after re-login"
-  else
-    warn "quality profile timeout, apply SQL fallback for review readiness"
-    ensure_review_ready_sql "$asset_id" "$version_id" "$file_id"
-    pass "quality fallback seeded"
-  fi
+  wait_quality_profile "$seller_token" "$asset_id" "$version_id" || fail "quality profile timeout"
+  pass "quality profile ready"
 
   submit="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" '{}' "$seller_token")"
   if [[ "$(status_of "$submit")" == "401" ]]; then
@@ -562,28 +462,9 @@ step "4) seller 通过真实流程准备 approved asset/version（create/upload/
 asset_row="$(prepare_approved_asset_for_seller "$SELLER_TOKEN" "$ADMIN_TOKEN" "$SELLER_USERNAME" | tail -n1)"
 asset_id="${asset_row%%|*}"
 asset_version_id="${asset_row##*|}"
-psql "$PG_URL" -v ON_ERROR_STOP=1 -c "
-  UPDATE data_asset_versions
-  SET status='approved',
-      schema_fingerprint=COALESCE(schema_fingerprint, encode(digest((id::text || ':schema'), 'sha256'), 'hex')),
-      content_fingerprint=COALESCE(content_fingerprint, encode(digest((id::text || ':content'), 'sha256'), 'hex')),
-      updated_at=NOW()
-  WHERE id='${asset_version_id}'::uuid;
-  UPDATE data_assets
-  SET status='approved', updated_at=NOW()
-  WHERE id='${asset_id}'::uuid;
-" >/dev/null
 pass "asset_id=$asset_id asset_version_id=$asset_version_id"
 
 step "5) seller 创建 active/public listing"
-psql "$PG_URL" -c "
-  UPDATE listings
-  SET status='archived', archived_at=NOW(), updated_at=NOW()
-  WHERE asset_id='${asset_id}'
-    AND asset_version_id='${asset_version_id}'
-    AND status IN ('active','paused');
-" >/dev/null
-
 slug="p7-lag-$(date +%s)"
 idem_listing="p7-listing-$(date +%s)"
 create_listing_payload="$(jq -n \
@@ -604,21 +485,8 @@ create_listing_payload="$(jq -n \
   }'
 )"
 created_listing="$(request POST /api/v1/seller/listings "$create_listing_payload" "$SELLER_TOKEN" "Idempotency-Key: $idem_listing")"
-if [[ "$(status_of "$created_listing")" == "200" ]]; then
-  listing_id="$(body_of "$created_listing" | jq -r '.id')"
-  pass "create listing (200)"
-else
-  warn "create listing returned $(status_of "$created_listing"), body=$(body_of "$created_listing"), fallback to existing listing lookup"
-  listing_id="$(psql_q "
-    SELECT id
-    FROM listings
-    WHERE seller_id='${seller_id}'::uuid
-      AND asset_id='${asset_id}'::uuid
-      AND asset_version_id='${asset_version_id}'::uuid
-    ORDER BY created_at DESC
-    LIMIT 1;
-  ")"
-fi
+assert_status "$(status_of "$created_listing")" 200 "create listing" "$(body_of "$created_listing")"
+listing_id="$(body_of "$created_listing" | jq -r '.id')"
 [[ -n "$listing_id" && "$listing_id" != "null" ]] || fail "listing_id missing"
 
 step "6) seller 创建并激活 sales plan，然后发布 listing"

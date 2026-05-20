@@ -273,6 +273,70 @@ pub struct GatewayInvokeInput {
     pub idempotency_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateApiProviderConnectionInput {
+    pub asset_id: Uuid,
+    pub provider_mode: String,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub auth_type: Option<String>,
+    pub credentials: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApiProviderConnectionSummary {
+    pub id: Uuid,
+    pub seller_id: Uuid,
+    pub asset_id: Uuid,
+    pub provider_mode: String,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub auth_type: String,
+    pub status: String,
+    pub health_status: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateApiEndpointSpecInput {
+    pub endpoint_key: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub public_path: String,
+    pub upstream_path: Option<String>,
+    pub method: String,
+    pub request_schema: Value,
+    pub response_schema: Value,
+    pub hosted_query_template: Option<String>,
+    pub hosted_clickhouse_database: Option<String>,
+    pub hosted_clickhouse_view: Option<String>,
+    pub allowed_headers: Option<Vec<String>>,
+    pub blocked_headers: Option<Vec<String>>,
+    pub max_rows_default: Option<i32>,
+    pub max_response_bytes_default: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApiEndpointSpecSummary {
+    pub id: Uuid,
+    pub provider_connection_id: Uuid,
+    pub asset_id: Uuid,
+    pub seller_id: Uuid,
+    pub endpoint_key: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub provider_mode: String,
+    pub public_path: String,
+    pub upstream_path: Option<String>,
+    pub method: String,
+    pub max_rows_default: Option<i32>,
+    pub max_response_bytes_default: Option<i64>,
+    pub status: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone)]
 struct GatewayEntry {
     grant_id: Uuid,
@@ -833,6 +897,7 @@ impl LicenseService {
                     api_rate_limit_per_minute,
                     valid_until,
                     api_provider_mode.as_deref(),
+                    &delivery_terms_snapshot,
                 )
                 .await?;
 
@@ -3191,6 +3256,7 @@ impl LicenseService {
         api_rate_limit_per_minute: Option<i32>,
         valid_until: Option<OffsetDateTime>,
         api_provider_mode: Option<&str>,
+        terms_snapshot: &Value,
     ) -> AppLicenseResult<()> {
         sqlx::query(
             r#"INSERT INTO access_grant_scopes (
@@ -3263,6 +3329,32 @@ impl LicenseService {
                 .map_err(map_sqlx_error)?;
 
                 let entitlement_id = Uuid::now_v7();
+                let presign_ttl_seconds = json_i32_opt(
+                    terms_snapshot,
+                    &["delivery", "presign_ttl_seconds"],
+                )
+                .or_else(|| json_i32_opt(terms_snapshot, &["presign_ttl_seconds"]))
+                .unwrap_or(300)
+                .max(5);
+                let token_ttl_seconds = json_i32_opt(
+                    terms_snapshot,
+                    &["delivery", "token_ttl_seconds"],
+                )
+                .or_else(|| json_i32_opt(terms_snapshot, &["token_ttl_seconds"]))
+                .unwrap_or(600)
+                .max(5);
+                let allow_range = json_bool_opt(terms_snapshot, &["delivery", "allow_range"])
+                    .or_else(|| json_bool_opt(terms_snapshot, &["allow_range"]))
+                    .unwrap_or(true);
+                let force_broker_streaming = json_bool_opt(
+                    terms_snapshot,
+                    &["delivery", "force_broker_streaming"],
+                )
+                .or_else(|| json_bool_opt(terms_snapshot, &["force_broker_streaming"]))
+                .unwrap_or(true);
+                let allowed_ip_cidrs =
+                    json_string_array_opt(terms_snapshot, &["delivery", "allowed_ip_cidrs"])
+                        .or_else(|| json_string_array_opt(terms_snapshot, &["allowed_ip_cidrs"]));
                 sqlx::query(
                     r#"INSERT INTO download_entitlements (
                          id, grant_id, asset_file_id, storage_bucket, storage_object_key, object_hash, object_size_bytes,
@@ -3270,8 +3362,8 @@ impl LicenseService {
                          force_broker_streaming, allowed_ip_cidrs, status, created_at, updated_at
                        ) VALUES (
                          $1,$2,$3,$4,$5,$6,$7,
-                         $8,0,300,600,true,
-                         true,NULL,'active',NOW(),NOW()
+                         $8,0,$9,$10,$11,
+                         $12,$13,'active',NOW(),NOW()
                        )"#,
                 )
                 .bind(entitlement_id)
@@ -3282,6 +3374,11 @@ impl LicenseService {
                 .bind(sha256)
                 .bind(size_bytes)
                 .bind(max_downloads)
+                .bind(presign_ttl_seconds)
+                .bind(token_ttl_seconds)
+                .bind(allow_range)
+                .bind(force_broker_streaming)
+                .bind(allowed_ip_cidrs)
                 .execute(&mut **tx)
                 .await
                 .map_err(map_sqlx_error)?;
@@ -3344,7 +3441,7 @@ impl LicenseService {
                     "hosted"
                 };
                 let endpoint_rows = sqlx::query(
-                    r#"SELECT s.id
+                    r#"SELECT s.id, s.max_rows_default, s.max_response_bytes_default
                        FROM api_endpoint_specs s
                        JOIN api_provider_connections c ON c.id = s.provider_connection_id
                        WHERE s.asset_id=$1
@@ -3365,9 +3462,32 @@ impl LicenseService {
                         "api delivery requires active endpoint specs".to_string(),
                     ));
                 }
+                let rate_limit_per_hour = json_i32_opt(terms_snapshot, &["api_rate_limit_per_hour"])
+                    .or_else(|| json_i32_opt(terms_snapshot, &["api", "rate_limit_per_hour"]));
+                let timeout_ms = json_i32_opt(terms_snapshot, &["timeout_ms"])
+                    .or_else(|| json_i32_opt(terms_snapshot, &["api", "timeout_ms"]))
+                    .unwrap_or(10000)
+                    .max(1000);
+                let charge_policy = json_string_opt(terms_snapshot, &["charge_policy"])
+                    .or_else(|| json_string_opt(terms_snapshot, &["api", "charge_policy"]))
+                    .filter(|v| {
+                        matches!(
+                            v.as_str(),
+                            "on_request_accepted" | "on_success" | "on_provider_response"
+                        )
+                    })
+                    .unwrap_or_else(|| "on_success".to_string());
+                let allowed_ip_cidrs = json_string_array_opt(terms_snapshot, &["allowed_ip_cidrs"])
+                    .or_else(|| json_string_array_opt(terms_snapshot, &["api", "allowed_ip_cidrs"]));
                 for endpoint in endpoint_rows {
                     let endpoint_id: Uuid = endpoint
                         .try_get("id")
+                        .map_err(|_| AppLicenseError::Internal)?;
+                    let max_rows_default: Option<i32> = endpoint
+                        .try_get("max_rows_default")
+                        .map_err(|_| AppLicenseError::Internal)?;
+                    let max_response_bytes_default: Option<i64> = endpoint
+                        .try_get("max_response_bytes_default")
                         .map_err(|_| AppLicenseError::Internal)?;
                     let entitlement_id = Uuid::now_v7();
                     sqlx::query(
@@ -3377,8 +3497,8 @@ impl LicenseService {
                              timeout_ms, charge_policy, allowed_ip_cidrs, status, created_at, updated_at
                            ) VALUES (
                              $1,$2,$3,$4,$5,0,
-                             $6,NULL,1000,10485760,
-                             10000,'on_success',NULL,'active',NOW(),NOW()
+                             $6,$7,$8,$9,
+                             $10,$11,$12,'active',NOW(),NOW()
                            )"#,
                     )
                     .bind(entitlement_id)
@@ -3387,6 +3507,12 @@ impl LicenseService {
                     .bind(endpoint_id)
                     .bind(max_api_calls)
                     .bind(api_rate_limit_per_minute)
+                    .bind(rate_limit_per_hour)
+                    .bind(max_rows_default.unwrap_or(1000))
+                    .bind(max_response_bytes_default.unwrap_or(10 * 1024 * 1024))
+                    .bind(timeout_ms)
+                    .bind(&charge_policy)
+                    .bind(allowed_ip_cidrs.clone())
                     .execute(&mut **tx)
                     .await
                     .map_err(map_sqlx_error)?;
@@ -3721,7 +3847,7 @@ impl LicenseService {
             error!(error = ?e, "hash download token failed");
             e
         })?;
-        let expires_at = now + time::Duration::seconds(i64::from(token_ttl_seconds.max(60)));
+        let expires_at = now + time::Duration::seconds(i64::from(token_ttl_seconds.max(5)));
         let token_id = Uuid::now_v7();
         let token_prefix = raw.chars().take(18).collect::<String>();
         let seller_id: Uuid = row
@@ -3853,7 +3979,7 @@ impl LicenseService {
                 .set_json_ex(
                     &cache_key,
                     &cache_payload,
-                    Duration::from_secs(u64::try_from(token_ttl_seconds.max(60)).unwrap_or(600)),
+                    Duration::from_secs(u64::try_from(token_ttl_seconds.max(5)).unwrap_or(600)),
                 )
                 .await;
         }
@@ -4397,6 +4523,325 @@ impl LicenseService {
                 .await;
         }
         Ok(())
+    }
+
+    pub async fn create_api_provider_connection_for_seller(
+        &self,
+        seller_id: Uuid,
+        input: CreateApiProviderConnectionInput,
+    ) -> AppLicenseResult<ApiProviderConnectionSummary> {
+        let provider_mode = input.provider_mode.trim().to_ascii_lowercase();
+        if provider_mode != "hosted" && provider_mode != "proxy" {
+            return Err(AppLicenseError::InvalidInput(
+                "provider_mode must be hosted or proxy".to_string(),
+            ));
+        }
+        let auth_type = input
+            .auth_type
+            .unwrap_or_else(|| "none".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(auth_type.as_str(), "none" | "bearer" | "basic" | "api_key_header") {
+            return Err(AppLicenseError::InvalidInput(
+                "auth_type must be none/bearer/basic/api_key_header".to_string(),
+            ));
+        }
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(AppLicenseError::InvalidInput(
+                "provider name is required".to_string(),
+            ));
+        }
+        let base_url = input.base_url.as_deref().map(str::trim).and_then(|v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.to_string())
+            }
+        });
+        if provider_mode == "proxy" && base_url.is_none() {
+            return Err(AppLicenseError::InvalidInput(
+                "proxy mode requires base_url".to_string(),
+            ));
+        }
+        if let Some(url) = base_url.as_deref() {
+            Url::parse(url).map_err(|_| {
+                AppLicenseError::InvalidInput("base_url must be a valid url".to_string())
+            })?;
+        }
+
+        let owner = sqlx::query_scalar::<_, Uuid>(
+            "SELECT owner_user_id FROM data_assets WHERE id=$1 AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(input.asset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+        if owner != seller_id {
+            return Err(AppLicenseError::Forbidden);
+        }
+
+        let encrypted_credentials = if auth_type == "none" {
+            None
+        } else {
+            let plain = input.credentials.unwrap_or_else(|| json!({}));
+            if !plain.is_object() {
+                return Err(AppLicenseError::InvalidInput(
+                    "credentials must be a json object".to_string(),
+                ));
+            }
+            Some(encrypt_provider_credentials(&self.config.token.pepper, &plain)?)
+        };
+
+        let row = sqlx::query(
+            r#"INSERT INTO api_provider_connections (
+                 id, seller_id, asset_id, provider_mode, name, base_url, auth_type, encrypted_credentials,
+                 status, health_status, created_at, updated_at
+               ) VALUES (
+                 $1,$2,$3,$4,$5,$6,$7,$8,
+                 'active','healthy',NOW(),NOW()
+               )
+               RETURNING id, seller_id, asset_id, provider_mode, name, base_url, auth_type, status, health_status, created_at, updated_at"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(seller_id)
+        .bind(input.asset_id)
+        .bind(&provider_mode)
+        .bind(name)
+        .bind(base_url)
+        .bind(&auth_type)
+        .bind(encrypted_credentials)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        Ok(ApiProviderConnectionSummary {
+            id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
+            seller_id: row
+                .try_get("seller_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            asset_id: row
+                .try_get("asset_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            provider_mode: row
+                .try_get("provider_mode")
+                .map_err(|_| AppLicenseError::Internal)?,
+            name: row.try_get("name").map_err(|_| AppLicenseError::Internal)?,
+            base_url: row
+                .try_get("base_url")
+                .map_err(|_| AppLicenseError::Internal)?,
+            auth_type: row
+                .try_get("auth_type")
+                .map_err(|_| AppLicenseError::Internal)?,
+            status: row
+                .try_get("status")
+                .map_err(|_| AppLicenseError::Internal)?,
+            health_status: row
+                .try_get("health_status")
+                .map_err(|_| AppLicenseError::Internal)?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|_| AppLicenseError::Internal)?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|_| AppLicenseError::Internal)?,
+        })
+    }
+
+    pub async fn create_api_endpoint_spec_for_seller(
+        &self,
+        seller_id: Uuid,
+        provider_connection_id: Uuid,
+        input: CreateApiEndpointSpecInput,
+    ) -> AppLicenseResult<ApiEndpointSpecSummary> {
+        let provider_row = sqlx::query(
+            r#"SELECT id, seller_id, asset_id, provider_mode, status
+               FROM api_provider_connections
+               WHERE id=$1
+               LIMIT 1"#,
+        )
+        .bind(provider_connection_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AppLicenseError::Internal)?
+        .ok_or(AppLicenseError::NotFound)?;
+        let provider_seller_id: Uuid = provider_row
+            .try_get("seller_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if provider_seller_id != seller_id {
+            return Err(AppLicenseError::Forbidden);
+        }
+        let provider_status: String = provider_row
+            .try_get("status")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if provider_status != "active" {
+            return Err(AppLicenseError::Unprocessable(
+                "provider connection is not active".to_string(),
+            ));
+        }
+        let asset_id: Uuid = provider_row
+            .try_get("asset_id")
+            .map_err(|_| AppLicenseError::Internal)?;
+        let provider_mode: String = provider_row
+            .try_get("provider_mode")
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        let endpoint_key = input.endpoint_key.trim();
+        if endpoint_key.is_empty() {
+            return Err(AppLicenseError::InvalidInput(
+                "endpoint_key is required".to_string(),
+            ));
+        }
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(AppLicenseError::InvalidInput("title is required".to_string()));
+        }
+        let public_path = input.public_path.trim();
+        if public_path.is_empty() || !public_path.starts_with('/') {
+            return Err(AppLicenseError::InvalidInput(
+                "public_path must start with '/'".to_string(),
+            ));
+        }
+        let method = input.method.trim().to_ascii_uppercase();
+        if method != "GET" && method != "POST" {
+            return Err(AppLicenseError::InvalidInput(
+                "method must be GET or POST".to_string(),
+            ));
+        }
+        let description = input.description.as_deref().map(str::trim).and_then(|v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.to_string())
+            }
+        });
+        let upstream_path = input.upstream_path.as_deref().map(str::trim).and_then(|v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.to_string())
+            }
+        });
+        let hosted_query_template = input
+            .hosted_query_template
+            .as_deref()
+            .map(str::trim)
+            .and_then(|v| if v.is_empty() { None } else { Some(v.to_string()) });
+        if provider_mode == "proxy" {
+            if upstream_path.is_none() {
+                return Err(AppLicenseError::InvalidInput(
+                    "proxy endpoint requires upstream_path".to_string(),
+                ));
+            }
+        } else if hosted_query_template.is_none() {
+            return Err(AppLicenseError::InvalidInput(
+                "hosted endpoint requires hosted_query_template".to_string(),
+            ));
+        }
+        if input.max_rows_default.is_some_and(|v| v <= 0) {
+            return Err(AppLicenseError::InvalidInput(
+                "max_rows_default must be > 0".to_string(),
+            ));
+        }
+        if input.max_response_bytes_default.is_some_and(|v| v <= 0) {
+            return Err(AppLicenseError::InvalidInput(
+                "max_response_bytes_default must be > 0".to_string(),
+            ));
+        }
+        let allowed_headers = input.allowed_headers.unwrap_or_default();
+        let blocked_headers = if let Some(v) = input.blocked_headers {
+            v
+        } else {
+            vec![
+                "host".to_string(),
+                "authorization".to_string(),
+                "x-forwarded-for".to_string(),
+                "x-real-ip".to_string(),
+            ]
+        };
+
+        let row = sqlx::query(
+            r#"INSERT INTO api_endpoint_specs (
+                 id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description, provider_mode,
+                 public_path, upstream_path, method, request_schema, response_schema,
+                 hosted_query_template, hosted_clickhouse_database, hosted_clickhouse_view,
+                 allowed_headers, blocked_headers, max_rows_default, max_response_bytes_default, status, created_at, updated_at
+               ) VALUES (
+                 $1,$2,$3,$4,$5,$6,$7,$8,
+                 $9,$10,$11,$12,$13,
+                 $14,$15,$16,
+                 $17,$18,$19,$20,'active',NOW(),NOW()
+               )
+               RETURNING id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description, provider_mode,
+                         public_path, upstream_path, method, max_rows_default, max_response_bytes_default, status, created_at, updated_at"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(provider_connection_id)
+        .bind(asset_id)
+        .bind(seller_id)
+        .bind(endpoint_key)
+        .bind(title)
+        .bind(description)
+        .bind(&provider_mode)
+        .bind(public_path)
+        .bind(upstream_path)
+        .bind(&method)
+        .bind(input.request_schema)
+        .bind(input.response_schema)
+        .bind(hosted_query_template)
+        .bind(input.hosted_clickhouse_database)
+        .bind(input.hosted_clickhouse_view)
+        .bind(allowed_headers)
+        .bind(blocked_headers)
+        .bind(input.max_rows_default)
+        .bind(input.max_response_bytes_default)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        Ok(ApiEndpointSpecSummary {
+            id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
+            provider_connection_id: row
+                .try_get("provider_connection_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            asset_id: row
+                .try_get("asset_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            seller_id: row
+                .try_get("seller_id")
+                .map_err(|_| AppLicenseError::Internal)?,
+            endpoint_key: row
+                .try_get("endpoint_key")
+                .map_err(|_| AppLicenseError::Internal)?,
+            title: row.try_get("title").map_err(|_| AppLicenseError::Internal)?,
+            description: row
+                .try_get("description")
+                .map_err(|_| AppLicenseError::Internal)?,
+            provider_mode: row
+                .try_get("provider_mode")
+                .map_err(|_| AppLicenseError::Internal)?,
+            public_path: row
+                .try_get("public_path")
+                .map_err(|_| AppLicenseError::Internal)?,
+            upstream_path: row
+                .try_get("upstream_path")
+                .map_err(|_| AppLicenseError::Internal)?,
+            method: row.try_get("method").map_err(|_| AppLicenseError::Internal)?,
+            max_rows_default: row
+                .try_get("max_rows_default")
+                .map_err(|_| AppLicenseError::Internal)?,
+            max_response_bytes_default: row
+                .try_get("max_response_bytes_default")
+                .map_err(|_| AppLicenseError::Internal)?,
+            status: row.try_get("status").map_err(|_| AppLicenseError::Internal)?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|_| AppLicenseError::Internal)?,
+            updated_at: row
+                .try_get("updated_at")
+                .map_err(|_| AppLicenseError::Internal)?,
+        })
     }
 
     pub async fn check_access(
@@ -5835,6 +6280,44 @@ fn json_value_to_string(v: &Value) -> String {
     }
 }
 
+fn json_at_path<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(root, |curr, key| curr.get(*key))
+}
+
+fn json_i32_opt(root: &Value, path: &[&str]) -> Option<i32> {
+    json_at_path(root, path)
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+}
+
+fn json_bool_opt(root: &Value, path: &[&str]) -> Option<bool> {
+    json_at_path(root, path).and_then(Value::as_bool)
+}
+
+fn json_string_opt(root: &Value, path: &[&str]) -> Option<String> {
+    json_at_path(root, path)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn json_string_array_opt(root: &Value, path: &[&str]) -> Option<Vec<String>> {
+    let arr = json_at_path(root, path)?.as_array()?;
+    let out: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn is_blocked_proxy_header(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
@@ -5850,6 +6333,22 @@ fn is_blocked_proxy_header(name: &str) -> bool {
 fn hash_json_value(v: &Value) -> String {
     let canonical = serde_json::to_vec(v).unwrap_or_default();
     format!("{:x}", Sha256::digest(canonical))
+}
+
+fn encrypt_provider_credentials(pepper: &SecretString, plain: &Value) -> AppLicenseResult<Value> {
+    let key_bytes = Sha256::digest(pepper.expose_secret().as_bytes());
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|_| AppLicenseError::Internal)?;
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
+    let plain_bytes = serde_json::to_vec(plain).map_err(|_| AppLicenseError::Internal)?;
+    let data = cipher
+        .encrypt(&nonce, plain_bytes.as_ref())
+        .map_err(|_| AppLicenseError::Internal)?;
+    Ok(json!({
+        "nonce": Base64UrlUnpadded::encode_string(&nonce_bytes),
+        "data": Base64UrlUnpadded::encode_string(&data)
+    }))
 }
 
 fn decrypt_provider_credentials(

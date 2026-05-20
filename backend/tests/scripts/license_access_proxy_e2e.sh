@@ -89,7 +89,7 @@ login_token() {
     challenge="$(body_of "$start" | jq -r '.challenge_id // empty')"
     [[ -n "$challenge" ]] || { sleep 1; continue; }
     sleep 2
-    code="$(tbox_extract_code "$email" 90 "[0-9]{6}" "登录" "$since" || true)"
+    code="$(tbox_extract_code "$email" 40 "[0-9]{6}" "登录" "$since" || true)"
     [[ -n "$code" ]] || { sleep 2; continue; }
     verify="$(request POST /api/v1/auth/login/verify "$(jq -n --arg c "$challenge" --arg ec "$code" '{challenge_id:$c,email_code:$ec}')")"
     [[ "$(status_of "$verify")" == "200" ]] || { sleep 1; continue; }
@@ -125,7 +125,7 @@ ensure_registered_user() {
     fi
     [[ "$(status_of "$send")" == "200" ]] || { sleep 1; continue; }
     sleep 2
-    reg_code="$(tbox_extract_code "$email" 90 "[0-9]{6}" "注册" "$since" || true)"
+    reg_code="$(tbox_extract_code "$email" 40 "[0-9]{6}" "注册" "$since" || true)"
     [[ -n "$reg_code" ]] || { sleep 2; continue; }
     reg="$(request POST /api/v1/auth/register "$(jq -n --arg u "$username" --arg e "$email" --arg p "$password" --arg d "$display_name" --arg r "$role" --arg ec "$reg_code" '{username:$u,email:$e,display_name:$d,password:$p,role:$r,email_code:$ec}')")"
     [[ "$(status_of "$reg")" == "200" ]] || { sleep 2; continue; }
@@ -155,87 +155,53 @@ wait_for_api_grant() {
   return 1
 }
 
-start_mock_provider() {
-  MOCK_PORT="${MOCK_PORT:-18081}"
-  MOCK_LOG="/tmp/p75_proxy_mock_provider.log"
-  MOCK_PID_FILE="/tmp/p75_proxy_mock_provider.pid"
-
-  cat > /tmp/p75_proxy_mock_provider.py <<'PY'
-import json
-import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlparse
-
-class Handler(BaseHTTPRequestHandler):
-    def _write(self, code, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        query = {k: v[0] if v else "" for k, v in parse_qs(parsed.query).items()}
-        headers = {k.lower(): v for k, v in self.headers.items()}
-        if parsed.path == "/up/get":
-            self._write(200, {"ok": True, "method": "GET", "query": query, "headers": headers})
-            return
-        if parsed.path == "/up/error":
-            self._write(500, {"ok": False, "code": "provider_error"})
-            return
-        if parsed.path == "/up/big":
-            self._write(200, {"ok": True, "blob": "x" * 4096})
-            return
-        self._write(404, {"ok": False, "code": "not_found"})
-
-    def do_POST(self):
-        parsed = urlparse(self.path)
-        headers = {k.lower(): v for k, v in self.headers.items()}
-        n = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(n) if n > 0 else b"{}"
-        try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
-        except Exception:
-            payload = {"raw": raw.decode("utf-8", errors="ignore")}
-        if parsed.path == "/up/post":
-            self._write(200, {"ok": True, "method": "POST", "payload": payload, "headers": headers})
-            return
-        if parsed.path == "/up/slow":
-            time.sleep(3)
-            self._write(200, {"ok": True, "slow": True})
-            return
-        self._write(404, {"ok": False, "code": "not_found"})
-
-    def log_message(self, fmt, *args):
-        return
-
-if __name__ == "__main__":
-    server = HTTPServer(("127.0.0.1", 18081), Handler)
-    server.serve_forever()
-PY
-
-  python3 /tmp/p75_proxy_mock_provider.py >"$MOCK_LOG" 2>&1 &
-  echo $! > "$MOCK_PID_FILE"
-  sleep 1
-  curl --noproxy '*' -sS "http://127.0.0.1:${MOCK_PORT}/up/get?probe=1" >/dev/null || fail "mock provider not reachable"
-  pass "mock provider started on 127.0.0.1:${MOCK_PORT}"
-}
-
-cleanup_mock_provider() {
-  if [[ -f /tmp/p75_proxy_mock_provider.pid ]]; then
-    local pid
-    pid="$(cat /tmp/p75_proxy_mock_provider.pid || true)"
-    if [[ -n "$pid" ]]; then
-      kill "$pid" >/dev/null 2>&1 || true
+wait_quality_profile() {
+  local seller_token="$1" asset_id="$2" version_id="$3"
+  local i resp status
+  for i in $(seq 1 30); do
+    resp="$(request GET "/api/v1/seller/assets/${asset_id}/versions/${version_id}/quality-profile" "" "$seller_token")"
+    status="$(status_of "$resp")"
+    if [[ "$status" == "200" ]]; then
+      return 0
     fi
-    rm -f /tmp/p75_proxy_mock_provider.pid
-  fi
-  rm -f /tmp/p75_proxy_mock_provider.py
+    sleep 2
+  done
+  return 1
 }
 
-trap cleanup_mock_provider EXIT
+prepare_approved_asset_for_seller() {
+  local seller_token="$1" admin_token="$2" seller_username="$3"
+  local raw asset_id version_id file_id upload_url csv_path sha submit approve
+  raw="$(request POST /api/v1/seller/assets "$(jq -n --arg slug "p75-proxy-asset-$(date +%s)-$(cat /proc/sys/kernel/random/uuid | cut -c1-8)" --arg title "P75 Proxy Asset ${seller_username}" '{title:$title,slug:$slug,description:"phase7.5 proxy e2e asset",category:"finance",tags:["phase75","proxy","e2e"]}')" "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller create asset"
+  asset_id="$(body_of "$raw" | jq -r '.id')"
+
+  raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions" '{"version_label":"v1"}' "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller create asset version"
+  version_id="$(body_of "$raw" | jq -r '.id')"
+
+  raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/files/upload-url" '{"original_filename":"phase75_proxy.csv","declared_mime":"text/csv","file_role":"source"}' "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller create upload url"
+  file_id="$(body_of "$raw" | jq -r '.file_id')"
+  upload_url="$(body_of "$raw" | jq -r '.upload_url')"
+
+  csv_path="/tmp/p75_proxy_asset_${asset_id}.csv"
+  cat >"$csv_path" <<'CSV'
+id,name,email,city
+1,Alpha,alpha@example.com,Shanghai
+2,Beta,beta@example.com,Hangzhou
+CSV
+  [[ "$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X PUT "$upload_url" -H 'Content-Type: text/csv' --data-binary @"$csv_path")" == "200" ]] || fail "upload source csv failed"
+  sha="$(sha256sum "$csv_path" | awk '{print $1}')"
+  raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/files/${file_id}/complete" "$(jq -n --arg sha "$sha" '{sha256:$sha,blake3:""}')" "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller complete upload"
+  wait_quality_profile "$seller_token" "$asset_id" "$version_id" || fail "quality profile not ready in time"
+  submit="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" '{}' "$seller_token")"
+  assert_status "$(status_of "$submit")" 200 "seller submit review"
+  approve="$(request POST "/api/v1/admin/assets/${asset_id}/versions/${version_id}/approve" '{"comment":"phase75 proxy approve"}' "$admin_token")"
+  assert_status "$(status_of "$approve")" 200 "admin approve asset review"
+  echo "${asset_id}|${version_id}"
+}
 
 step "0) environment"
 curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null || fail "api not ready"
@@ -270,32 +236,13 @@ SELLER_TOKEN="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_EMAIL
 BUYER_TOKEN="$(login_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_EMAIL" "buyer")"
 
 step "3) prepare approved asset/version"
-asset_row="$(psql "$PG_URL" -Atc "
-  SELECT a.id, v.id
-  FROM data_assets a
-  JOIN data_asset_versions v ON v.asset_id = a.id
-  JOIN data_asset_files f ON f.version_id = v.id
-  WHERE a.owner_user_id='${seller_id}'
-    AND a.status='approved'
-    AND v.status='approved'
-    AND f.upload_status='completed'
-  ORDER BY f.completed_at DESC NULLS LAST, v.updated_at DESC
-  LIMIT 1;
-")"
+asset_row="$(prepare_approved_asset_for_seller "$SELLER_TOKEN" "$ADMIN_TOKEN" "$SELLER_USERNAME" | tail -n1)"
 asset_id="${asset_row%%|*}"
 asset_version_id="${asset_row##*|}"
-[[ -n "$asset_id" && -n "$asset_version_id" && "$asset_id" != "$asset_version_id" ]] || fail "no approved asset/version for seller"
+[[ -n "$asset_id" && -n "$asset_version_id" && "$asset_id" != "$asset_version_id" ]] || fail "approved asset/version creation failed"
 pass "approved asset/version selected"
 
 step "4) create listing + proxy plan"
-psql "$PG_URL" -c "
-  UPDATE listings
-  SET status='archived', archived_at=NOW(), updated_at=NOW()
-  WHERE asset_id='${asset_id}'
-    AND asset_version_id='${asset_version_id}'
-    AND status IN ('active','paused');
-" >/dev/null
-
 slug="p75-proxy-$(date +%s)"
 listing_payload="$(jq -n --arg aid "$asset_id" --arg avid "$asset_version_id" --arg slug "$slug" '{
   asset_id:$aid,
@@ -327,14 +274,17 @@ plan_payload='{
   "api_rate_limit_per_minute":120,
   "min_purchase_quantity":1,
   "max_purchase_quantity":1,
-  "terms":{"license":"api","api_provider_mode":"proxy"}
+  "terms":{
+    "license":"api",
+    "api_provider_mode":"proxy",
+    "api":{"charge_policy":"on_success"}
+  }
 }'
 create_plan="$(request POST "/api/v1/seller/listings/${listing_id}/sales-plans" "$plan_payload" "$SELLER_TOKEN" "Idempotency-Key: p75-proxy-plan-$(date +%s)")"
 assert_status "$(status_of "$create_plan")" 200 "create proxy sales plan" "$(body_of "$create_plan")"
 sales_plan_id="$(body_of "$create_plan" | jq -r '.id')"
 
-step "5) seed proxy provider/endpoints + activate/publish"
-start_mock_provider
+step "5) configure proxy provider/endpoints + activate/publish"
 
 ek_get="p75_proxy_get_$(date +%s)"
 ek_post="p75_proxy_post_$(date +%s)"
@@ -342,58 +292,50 @@ ek_err="p75_proxy_err_$(date +%s)"
 ek_slow="p75_proxy_slow_$(date +%s)"
 ek_big="p75_proxy_big_$(date +%s)"
 
-psql "$PG_URL" -v ON_ERROR_STOP=1 >/dev/null <<SQL
-WITH pc AS (
-  INSERT INTO api_provider_connections (
-    id, seller_id, asset_id, provider_mode, name, base_url, auth_type, encrypted_credentials,
-    status, health_status, created_at, updated_at
-  ) VALUES (
-    gen_random_uuid(), '${seller_id}'::uuid, '${asset_id}'::uuid, 'proxy', 'p75-proxy-provider',
-    'http://127.0.0.1:18081', 'none', NULL, 'active', 'healthy', NOW(), NOW()
-  ) RETURNING id
-)
-INSERT INTO api_endpoint_specs (
-  id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description, provider_mode,
-  public_path, upstream_path, method, request_schema, response_schema,
-  hosted_query_template, hosted_clickhouse_database, hosted_clickhouse_view,
-  allowed_headers, blocked_headers, max_rows_default, max_response_bytes_default, status, created_at, updated_at
-)
-SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_get}', 'proxy get', 'proxy get', 'proxy',
-       '/proxy/get', '/up/get', 'GET',
-       '{"type":"object","properties":{"q":{"type":"string"}}}'::jsonb, '{}'::jsonb,
-       NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
-FROM pc
-UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_post}', 'proxy post', 'proxy post', 'proxy',
-       '/proxy/post', '/up/post', 'POST',
-       '{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}'::jsonb, '{}'::jsonb,
-       NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
-FROM pc
-UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_err}', 'proxy err', 'proxy err', 'proxy',
-       '/proxy/error', '/up/error', 'GET',
-       '{"type":"object","properties":{}}'::jsonb, '{}'::jsonb,
-       NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
-FROM pc
-UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_slow}', 'proxy slow', 'proxy slow', 'proxy',
-       '/proxy/slow', '/up/slow', 'POST',
-       '{"type":"object","properties":{"n":{"type":"integer"}}}'::jsonb, '{}'::jsonb,
-       NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL::integer, 1048576::bigint, 'active', NOW(), NOW()
-FROM pc
-UNION ALL
-SELECT gen_random_uuid(), pc.id, '${asset_id}'::uuid, '${seller_id}'::uuid, '${ek_big}', 'proxy big', 'proxy big', 'proxy',
-       '/proxy/big', '/up/big', 'GET',
-       '{"type":"object","properties":{}}'::jsonb, '{}'::jsonb,
-       NULL,NULL,NULL, ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-       NULL::integer, 200::bigint, 'active', NOW(), NOW()
-FROM pc;
-SQL
-pass "proxy provider + endpoint specs seeded"
+provider_resp="$(request POST /api/v1/seller/access/providers "$(jq -n --arg aid "$asset_id" '{asset_id:$aid,provider_mode:"proxy",name:"p75-proxy-provider",base_url:"https://httpbin.org",auth_type:"none"}')" "$SELLER_TOKEN")"
+assert_status "$(status_of "$provider_resp")" 200 "create proxy provider connection" "$(body_of "$provider_resp")"
+provider_id="$(body_of "$provider_resp" | jq -r '.id')"
+
+endpoint_create() {
+  local endpoint_key="$1" title="$2" public_path="$3" upstream_path="$4" method="$5" req_schema="$6" max_bytes="$7"
+  local payload
+  payload="$(jq -n \
+    --arg ek "$endpoint_key" \
+    --arg title "$title" \
+    --arg pp "$public_path" \
+    --arg up "$upstream_path" \
+    --arg method "$method" \
+    --argjson req "$req_schema" \
+    --argjson max_bytes "$max_bytes" \
+    '{
+      endpoint_key:$ek,
+      title:$title,
+      description:$title,
+      public_path:$pp,
+      upstream_path:$up,
+      method:$method,
+      request_schema:$req,
+      response_schema:{},
+      hosted_query_template:null,
+      hosted_clickhouse_database:null,
+      hosted_clickhouse_view:null,
+      allowed_headers:[],
+      blocked_headers:["host","authorization","x-forwarded-for","x-real-ip"],
+      max_rows_default:null,
+      max_response_bytes_default:$max_bytes
+    }'
+  )"
+  local resp
+  resp="$(request POST "/api/v1/seller/access/providers/${provider_id}/endpoints" "$payload" "$SELLER_TOKEN")"
+  assert_status "$(status_of "$resp")" 200 "create endpoint ${endpoint_key}" "$(body_of "$resp")"
+}
+
+endpoint_create "$ek_get" "proxy get" "/proxy/get" "/anything/get" "GET" '{"type":"object","properties":{"q":{"type":"string"}}}' 1048576
+endpoint_create "$ek_post" "proxy post" "/proxy/post" "/anything/post" "POST" '{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}' 1048576
+endpoint_create "$ek_err" "proxy err" "/proxy/error" "/status/500" "GET" '{"type":"object","properties":{}}' 1048576
+endpoint_create "$ek_slow" "proxy slow" "/proxy/slow" "/delay/12" "POST" '{"type":"object","properties":{"n":{"type":"integer"}}}' 1048576
+endpoint_create "$ek_big" "proxy big" "/proxy/big" "/bytes/4096" "GET" '{"type":"object","properties":{}}' 200
+pass "proxy provider + endpoint specs configured"
 
 activate_plan="$(request POST "/api/v1/seller/sales-plans/${sales_plan_id}/activate" "" "$SELLER_TOKEN")"
 assert_status "$(status_of "$activate_plan")" 200 "activate proxy plan"
@@ -420,32 +362,13 @@ assert_status "$(status_of "$key_resp")" 200 "create proxy api key"
 api_key="$(body_of "$key_resp" | jq -r '.key')"
 [[ -n "$api_key" && "$api_key" != "null" ]] || fail "proxy api key missing"
 
-# Tighten slow/big endpoint runtime guards at entitlement layer to make assertions deterministic.
-psql "$PG_URL" -v ON_ERROR_STOP=1 >/dev/null <<SQL
-UPDATE api_entitlements e
-SET timeout_ms = 1000,
-    updated_at = NOW()
-FROM api_endpoint_specs s
-WHERE e.grant_id='${proxy_grant_id}'::uuid
-  AND e.endpoint_id = s.id
-  AND s.endpoint_key='${ek_slow}';
-
-UPDATE api_entitlements e
-SET max_response_bytes = 200,
-    updated_at = NOW()
-FROM api_endpoint_specs s
-WHERE e.grant_id='${proxy_grant_id}'::uuid
-  AND e.endpoint_id = s.id
-  AND s.endpoint_key='${ek_big}';
-SQL
-
 call_get="$(request GET "/api/v1/gateway/apis/${ek_get}?q=hello_proxy" "" "" "x-api-key: ${api_key}")"
 assert_status "$(status_of "$call_get")" 200 "proxy GET success" "$(body_of "$call_get")"
-echo "$(body_of "$call_get")" | jq -e '.ok == true and .query.q == "hello_proxy"' >/dev/null || fail "proxy GET body mismatch"
+echo "$(body_of "$call_get")" | jq -e '.args.q == "hello_proxy"' >/dev/null || fail "proxy GET body mismatch"
 
 call_post="$(request POST "/api/v1/gateway/apis/${ek_post}" '{"n":7}' "" "x-api-key: ${api_key}")"
 assert_status "$(status_of "$call_post")" 200 "proxy POST success" "$(body_of "$call_post")"
-echo "$(body_of "$call_post")" | jq -e '.ok == true and .payload.n == 7' >/dev/null || fail "proxy POST body mismatch"
+echo "$(body_of "$call_post")" | jq -e '.json.n == 7' >/dev/null || fail "proxy POST body mismatch"
 
 call_bad_key="$(request POST "/api/v1/gateway/apis/${ek_post}" '{"n":7}' "" "x-api-key: bad_proxy_key")"
 assert_status "$(status_of "$call_bad_key")" 401 "proxy bad api key rejected"
@@ -462,7 +385,7 @@ assert_status "$(status_of "$call_provider_big")" 502 "proxy max response bytes 
 
 call_danger_headers="$(request POST "/api/v1/gateway/apis/${ek_post}" '{"n":9}' "" "x-api-key: ${api_key}" "Authorization: Bearer evil")"
 assert_status "$(status_of "$call_danger_headers")" 200 "proxy call with dangerous buyer header"
-echo "$(body_of "$call_danger_headers")" | jq -e '.headers.authorization == null or (.headers.authorization | contains("evil") | not)' >/dev/null || fail "dangerous authorization header leaked upstream"
+echo "$(body_of "$call_danger_headers")" | jq -e '(.headers.Authorization // "") | contains("evil") | not' >/dev/null || fail "dangerous authorization header leaked upstream"
 pass "dangerous authorization header filtered"
 
 step "8) db assertions"

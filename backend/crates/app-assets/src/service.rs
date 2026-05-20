@@ -6,10 +6,10 @@ use crate::{
     AdminReviewRecordSummary, AppAssetError, AppAssetResult, ApproveReviewRequest,
     AssetEventPublisher, AssetFileSummary, AssetRepository, AssetSummary, AssetVersionSummary,
     CompleteAssetFileInput, CompleteUploadRequest, CreateAssetRequest, CreateAssetVersionRequest,
-    CreateUploadUrlRequest, IngestionJobSummary, NewAssetFileInput, NewAssetInput,
-    NewAssetVersionInput, ObjectStorage, PiiMode, PublicAssetSummary, QualityProfileSummary,
-    RejectReviewRequest, RequestChangesReviewRequest, ReviewHistoryResponse, ReviewRecordSummary,
-    ReviewStatusSummary, TableSummary, UpdateAssetRequest, UploadUrlResponse,
+    CreateUploadUrlRequest, FileUploadedEventInput, IngestionJobSummary, NewAssetFileInput,
+    NewAssetInput, NewAssetVersionInput, ObjectStorage, PiiMode, PublicAssetSummary,
+    QualityProfileSummary, RejectReviewRequest, RequestChangesReviewRequest, ReviewHistoryResponse,
+    ReviewRecordSummary, ReviewStatusSummary, TableSummary, UpdateAssetRequest, UploadUrlResponse,
 };
 
 #[derive(Clone)]
@@ -232,7 +232,16 @@ impl AssetService {
 
         let _ = self
             .publisher
-            .publish_file_upload_completed(asset_id, version_id, file_id)
+            .publish_file_uploaded(FileUploadedEventInput {
+                file_id: updated.id,
+                asset_id,
+                version_id,
+                owner_user_id,
+                minio_bucket: updated.minio_bucket.clone(),
+                minio_object_key: updated.minio_object_key.clone(),
+                minio_etag: updated.minio_etag.clone(),
+                sha256: updated.sha256.clone().unwrap_or_default(),
+            })
             .await;
 
         Ok(updated)

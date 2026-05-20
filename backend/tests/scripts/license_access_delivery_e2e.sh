@@ -18,34 +18,6 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; NC='\033[0m'
 pass() { echo -e "${GREEN}[OK]${NC}   $1"; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
 psql_q() { psql "$PG_URL" -Atc "$1"; }
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-mint_dev_token() {
-  local user_id="$1" username="$2" role="$3"
-  local secret="${JWT_SECRET:-LunaTrade2026_SecureKey_A1x9}"
-  local issuer="${JWT_ISSUER:-data-trading-platform}"
-  local audience="${JWT_AUDIENCE:-data-trading-platform-api}"
-  local now exp sid jti header payload header_b64 payload_b64 sig
-  now="$(date +%s)"
-  exp="$((now + 900))"
-  sid="$(cat /proc/sys/kernel/random/uuid)"
-  jti="$(cat /proc/sys/kernel/random/uuid)"
-  header='{"typ":"JWT","alg":"HS256"}'
-  payload="$(jq -nc \
-    --arg sub "$user_id" \
-    --arg username "$username" \
-    --arg role "$role" \
-    --arg sid "$sid" \
-    --arg jti "$jti" \
-    --arg iss "$issuer" \
-    --arg aud "$audience" \
-    --argjson iat "$now" \
-    --argjson exp "$exp" \
-    '{sub:$sub,username:$username,role:$role,sid:$sid,jti:$jti,iss:$iss,aud:$aud,iat:$iat,exp:$exp,status:"active",email_verified:true}')"
-  header_b64="$(printf '%s' "$header" | b64url)"
-  payload_b64="$(printf '%s' "$payload" | b64url)"
-  sig="$(printf '%s.%s' "$header_b64" "$payload_b64" | openssl dgst -sha256 -hmac "$secret" -binary | b64url)"
-  printf '%s.%s.%s\n' "$header_b64" "$payload_b64" "$sig"
-}
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
@@ -118,19 +90,6 @@ login_token() {
   echo "$token"
 }
 
-login_or_dev_token() {
-  local username="$1" password="$2" inbox_id="$3" role="$4"
-  local token user_id
-  if token="$(login_token "$username" "$password" "$inbox_id")"; then
-    echo "$token"
-    return 0
-  fi
-  user_id="$(psql_q "SELECT id FROM users WHERE username='${username}' LIMIT 1;")"
-  [[ -n "$user_id" ]] || fail "cannot mint fallback token: user not found for ${username}"
-  token="$(mint_dev_token "$user_id" "$username" "$role")"
-  echo "$token"
-}
-
 wait_for_download_grant() {
   local buyer_token="$1" order_id="$2"
   local i
@@ -189,6 +148,58 @@ wait_for_api_grant() {
   return 1
 }
 
+wait_quality_profile() {
+  local seller_token="$1" asset_id="$2" version_id="$3"
+  local i resp status
+  for i in $(seq 1 30); do
+    resp="$(request GET "/api/v1/seller/assets/${asset_id}/versions/${version_id}/quality-profile" "" "$seller_token")"
+    status="$(status_of "$resp")"
+    if [[ "$status" == "200" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+prepare_approved_asset_for_seller() {
+  local seller_token="$1" admin_token="$2" seller_username="$3"
+  local raw asset_id version_id file_id upload_url csv_path sha submit approve
+
+  raw="$(request POST /api/v1/seller/assets "$(jq -n --arg slug "p75-asset-$(date +%s)-$(cat /proc/sys/kernel/random/uuid | cut -c1-8)" --arg title "P75 Asset ${seller_username}" '{title:$title,slug:$slug,description:"phase7.5 e2e asset",category:"finance",tags:["phase75","e2e"]}')" "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller create asset"
+  asset_id="$(body_of "$raw" | jq -r '.id')"
+
+  raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions" '{"version_label":"v1"}' "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller create asset version"
+  version_id="$(body_of "$raw" | jq -r '.id')"
+
+  raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/files/upload-url" '{"original_filename":"phase75.csv","declared_mime":"text/csv","file_role":"source"}' "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller create upload url"
+  file_id="$(body_of "$raw" | jq -r '.file_id')"
+  upload_url="$(body_of "$raw" | jq -r '.upload_url')"
+
+  csv_path="/tmp/p75_asset_${asset_id}.csv"
+  cat >"$csv_path" <<'CSV'
+id,name,email,city
+1,Alice,alice@example.com,Shanghai
+2,Bob,bob@example.com,Hangzhou
+CSV
+  [[ "$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X PUT "$upload_url" -H 'Content-Type: text/csv' --data-binary @"$csv_path")" == "200" ]] || fail "upload source csv failed"
+  sha="$(sha256sum "$csv_path" | awk '{print $1}')"
+
+  raw="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/files/${file_id}/complete" "$(jq -n --arg sha "$sha" '{sha256:$sha,blake3:""}')" "$seller_token")"
+  assert_status "$(status_of "$raw")" 200 "seller complete upload"
+
+  wait_quality_profile "$seller_token" "$asset_id" "$version_id" || fail "quality profile not ready in time"
+  submit="$(request POST "/api/v1/seller/assets/${asset_id}/versions/${version_id}/submit-review" '{}' "$seller_token")"
+  assert_status "$(status_of "$submit")" 200 "seller submit review"
+
+  approve="$(request POST "/api/v1/admin/assets/${asset_id}/versions/${version_id}/approve" '{"comment":"phase75 e2e approve"}' "$admin_token")"
+  assert_status "$(status_of "$approve")" 200 "admin approve asset review"
+  echo "${asset_id}|${version_id}"
+}
+
 [[ -n "$SELLER_USERNAME" && -n "$SELLER_PASSWORD" && -n "$BUYER_USERNAME" && -n "$BUYER_PASSWORD" && -n "$ADMIN_USERNAME" && -n "$ADMIN_PASSWORD" ]] \
   || fail "missing SELLER/BUYER/ADMIN credentials"
 
@@ -198,40 +209,28 @@ ADMIN_INBOX="$(mailbox_target_for_email "$ADMIN_EMAIL")"
 
 echo "=== Phase7.5 License/Access + Delivery Foundation E2E ==="
 
-SELLER_TOKEN="$(login_or_dev_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_INBOX" "seller")"
-BUYER_TOKEN="$(login_or_dev_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_INBOX" "buyer")"
-ADMIN_TOKEN="$(login_or_dev_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_INBOX" "admin")"
+SELLER_TOKEN="$(login_token "$SELLER_USERNAME" "$SELLER_PASSWORD" "$SELLER_INBOX")"
+BUYER_TOKEN="$(login_token "$BUYER_USERNAME" "$BUYER_PASSWORD" "$BUYER_INBOX")"
+ADMIN_TOKEN="$(login_token "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$ADMIN_INBOX")"
 pass "seller/buyer/admin login"
 
 seller_id="$(psql "$PG_URL" -Atc "select id from users where username='${SELLER_USERNAME}' limit 1;")"
 buyer_id="$(psql "$PG_URL" -Atc "select id from users where username='${BUYER_USERNAME}' limit 1;")"
 [[ -n "$seller_id" && -n "$buyer_id" ]] || fail "seller/buyer id not found"
+seller_role="$(psql "$PG_URL" -Atc "select role from users where id='${seller_id}' limit 1;")"
+if [[ "$seller_role" != "seller" ]]; then
+  grant_seller_resp="$(request POST "/api/v1/admin/users/${seller_id}/roles" '{"role_code":"seller","reason":"phase7.5 delivery e2e promote seller"}' "$ADMIN_TOKEN")"
+  grant_status="$(status_of "$grant_seller_resp")"
+  if [[ "$grant_status" != "200" && "$grant_status" != "409" && "$grant_status" != "422" ]]; then
+    fail "grant seller role failed status=${grant_status} body=$(body_of "$grant_seller_resp")"
+  fi
+fi
 
-asset_row="$(psql "$PG_URL" -Atc "
-  SELECT a.id, v.id
-  FROM data_assets a
-  JOIN data_asset_versions v ON v.asset_id = a.id
-  JOIN data_asset_files f ON f.version_id = v.id
-  WHERE a.owner_user_id='${seller_id}'
-    AND a.status='approved'
-    AND v.status='approved'
-    AND f.upload_status='completed'
-  ORDER BY f.completed_at DESC NULLS LAST, v.updated_at DESC
-  LIMIT 1;
-")"
+asset_row="$(prepare_approved_asset_for_seller "$SELLER_TOKEN" "$ADMIN_TOKEN" "$SELLER_USERNAME" | tail -n1)"
 asset_id="${asset_row%%|*}"
 asset_version_id="${asset_row##*|}"
-[[ -n "$asset_id" && -n "$asset_version_id" && "$asset_id" != "$asset_version_id" ]] || fail "no approved asset/version with completed file for seller"
+[[ -n "$asset_id" && -n "$asset_version_id" && "$asset_id" != "$asset_version_id" ]] || fail "approved asset/version creation failed"
 pass "approved asset/version with completed file prepared"
-
-# ensure the selected asset/version can be published in this run
-psql "$PG_URL" -c "
-  UPDATE listings
-  SET status='archived', archived_at=NOW(), updated_at=NOW()
-  WHERE asset_id='${asset_id}'
-    AND asset_version_id='${asset_version_id}'
-    AND status IN ('active','paused');
-" >/dev/null
 
 slug="p75-access-$(date +%s)"
 idem_listing="p75-listing-$(date +%s)"
@@ -272,7 +271,16 @@ create_plan_dl_payload='{
   "api_rate_limit_per_minute":0,
   "min_purchase_quantity":1,
   "max_purchase_quantity":1,
-  "terms":{"license":"standard","delivery":{"mode":"download"}}
+  "terms":{
+    "license":"standard",
+    "delivery":{
+      "mode":"download",
+      "token_ttl_seconds":8,
+      "presign_ttl_seconds":8,
+      "allow_range":true,
+      "force_broker_streaming":true
+    }
+  }
 }'
 created_plan_dl="$(request POST "/api/v1/seller/listings/${listing_id}/sales-plans" "$create_plan_dl_payload" "$SELLER_TOKEN" "Idempotency-Key: $idem_plan_dl")"
 assert_status "$(status_of "$created_plan_dl")" 200 "create download sales plan"
@@ -322,6 +330,7 @@ echo "$(body_of "$check_access_resp")" | jq -e '.allowed == true' >/dev/null || 
 dl_entitlements="$(request GET "/api/v1/access/grants/${gr_download_id}/downloads" "" "$BUYER_TOKEN")"
 assert_status "$(status_of "$dl_entitlements")" 200 "list download entitlements"
 entitlement_id="$(body_of "$dl_entitlements" | jq -r '.[0].id')"
+entitlement_token_ttl="$(body_of "$dl_entitlements" | jq -r '.[0].token_ttl_seconds // 8')"
 [[ -n "$entitlement_id" && "$entitlement_id" != "null" ]] || fail "download entitlement missing"
 
 not_owner_token_resp="$(request POST "/api/v1/access/grants/${gr_download_id}/downloads/${entitlement_id}/tokens" "" "$SELLER_TOKEN")"
@@ -348,9 +357,8 @@ pass "download token replay rejected"
 issue_token_exp="$(request POST "/api/v1/access/grants/${gr_download_id}/downloads/${entitlement_id}/tokens" "" "$BUYER_TOKEN")"
 assert_status "$(status_of "$issue_token_exp")" 200 "create second download token"
 download_token_exp="$(body_of "$issue_token_exp" | jq -r '.download_token')"
-psql "$PG_URL" -c "UPDATE delivery_download_sessions SET expires_at = NOW() - interval '1 second' WHERE token_hash = encode(hmac('${download_token_exp}', '${LICENSE_TOKEN_PEPPER:-}', 'sha256'), 'hex');" >/dev/null 2>&1 || true
-# fallback by forcing all latest issued token of entitlement expired
-psql "$PG_URL" -c "UPDATE delivery_download_sessions SET expires_at = NOW() - interval '1 second' WHERE entitlement_id='${entitlement_id}' AND status='issued';" >/dev/null
+sleep_seconds="$((entitlement_token_ttl + 2))"
+sleep "$sleep_seconds"
 http_exp="$(curl --noproxy '*' -sS -o /tmp/p75_dl_exp.bin -w '%{http_code}' "$API_BASE/api/v1/delivery/downloads/${download_token_exp}")"
 [[ "$http_exp" == "401" || "$http_exp" == "403" ]] || fail "expired download token should fail, got $http_exp"
 pass "expired download token rejected"
@@ -385,36 +393,31 @@ assert_status "$(status_of "$created_plan_api")" 200 "create api sales plan"
 sales_plan_api_id="$(body_of "$created_plan_api" | jq -r '.id')"
 
 endpoint_key="p75_hosted_$(date +%s)"
-psql "$PG_URL" -v ON_ERROR_STOP=1 >/dev/null <<SQL
-WITH pc AS (
-  INSERT INTO api_provider_connections (
-    id, seller_id, asset_id, name, provider_mode, base_url, auth_type, encrypted_credentials,
-    status, health_status, created_at, updated_at
-  ) VALUES (
-    gen_random_uuid(), '${seller_id}', '${asset_id}', 'p75-hosted', 'hosted', NULL, 'none', NULL,
-    'active', 'healthy', NOW(), NOW()
-  ) RETURNING id
-)
-INSERT INTO api_endpoint_specs (
-  id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description,
-  provider_mode, public_path, upstream_path, method,
-  request_schema, response_schema, hosted_query_template,
-  hosted_clickhouse_database, hosted_clickhouse_view,
-  allowed_headers, blocked_headers,
-  max_rows_default, max_response_bytes_default, status, created_at, updated_at
-)
-SELECT
-  gen_random_uuid(), pc.id, '${asset_id}', '${seller_id}', '${endpoint_key}', 'P75 Hosted Echo', 'e2e hosted endpoint',
-  'hosted', '/p75/hosted', NULL, 'POST',
-  '{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}'::jsonb,
-  '{}'::jsonb,
-  'SELECT {n} AS n FORMAT JSON',
-  NULL, NULL,
-  ARRAY[]::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-  1000, 1048576, 'active', NOW(), NOW()
-FROM pc;
-SQL
-pass "seed hosted provider connection + endpoint spec"
+provider_resp="$(request POST /api/v1/seller/access/providers "$(jq -n --arg aid "$asset_id" '{asset_id:$aid,provider_mode:"hosted",name:"p75-hosted",auth_type:"none"}')" "$SELLER_TOKEN")"
+assert_status "$(status_of "$provider_resp")" 200 "create hosted provider connection" "$(body_of "$provider_resp")"
+provider_id="$(body_of "$provider_resp" | jq -r '.id')"
+create_endpoint_payload="$(jq -n \
+  --arg ek "$endpoint_key" \
+  '{
+    endpoint_key:$ek,
+    title:"P75 Hosted Echo",
+    description:"e2e hosted endpoint",
+    public_path:"/p75/hosted",
+    method:"POST",
+    request_schema:{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}},
+    response_schema:{},
+    hosted_query_template:"SELECT {n} AS n FORMAT JSON",
+    hosted_clickhouse_database:null,
+    hosted_clickhouse_view:null,
+    allowed_headers:[],
+    blocked_headers:["host","authorization","x-forwarded-for","x-real-ip"],
+    max_rows_default:1000,
+    max_response_bytes_default:1048576
+  }'
+)"
+endpoint_resp="$(request POST "/api/v1/seller/access/providers/${provider_id}/endpoints" "$create_endpoint_payload" "$SELLER_TOKEN")"
+assert_status "$(status_of "$endpoint_resp")" 200 "create hosted endpoint spec" "$(body_of "$endpoint_resp")"
+pass "hosted provider connection + endpoint spec ready"
 
 activate_plan_api="$(request POST "/api/v1/seller/sales-plans/${sales_plan_api_id}/activate" "" "$SELLER_TOKEN")"
 assert_status "$(status_of "$activate_plan_api")" 200 "activate api sales plan"

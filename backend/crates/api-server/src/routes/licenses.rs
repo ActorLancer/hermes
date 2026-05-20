@@ -1,8 +1,9 @@
 use app_license::{
     AccessCheckInput, AccessCheckResult, AccessGrantSummary, ApiAccessKeySummary, AppLicenseError,
-    CreateApiAccessKeyResponse, CreateTokenResponse, DownloadAccessLogSummary,
-    DownloadEntitlementSummary, DownloadTokenIssueResponse, GatewayInvokeInput,
-    LicenseEventSummary, LicenseSummary, LicenseTokenSummary,
+    ApiEndpointSpecSummary, ApiProviderConnectionSummary, CreateApiAccessKeyResponse,
+    CreateApiEndpointSpecInput, CreateApiProviderConnectionInput, CreateTokenResponse,
+    DownloadAccessLogSummary, DownloadEntitlementSummary, DownloadTokenIssueResponse,
+    GatewayInvokeInput, LicenseEventSummary, LicenseSummary, LicenseTokenSummary,
 };
 use axum::{
     Json, Router,
@@ -156,6 +157,11 @@ pub fn seller_license_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/licenses", get(list_seller_licenses))
         .route("/licenses/{license_id}", get(get_seller_license))
+        .route("/access/providers", post(create_seller_provider_connection))
+        .route(
+            "/access/providers/{provider_id}/endpoints",
+            post(create_seller_endpoint_spec),
+        )
         .with_state(state)
 }
 
@@ -791,6 +797,64 @@ pub async fn get_seller_license(
     .await?;
     let out = license_service(&state)?
         .get_license_for_seller(user.user_id, license_id)
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/seller/access/providers",
+    tag = "seller-licenses",
+    security(("bearerAuth" = [])),
+    request_body = CreateApiProviderConnectionInput,
+    responses((status=200, body=ApiProviderConnectionSummary))
+)]
+pub async fn create_seller_provider_connection(
+    State(state): State<AppState>,
+    SellerUser(user): SellerUser,
+    Json(req): Json<CreateApiProviderConnectionInput>,
+) -> Result<Json<ApiProviderConnectionSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "asset:update_own",
+        ResourceKind::Asset,
+        Some(req.asset_id),
+    )
+    .await?;
+    let out = license_service(&state)?
+        .create_api_provider_connection_for_seller(user.user_id, req)
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/seller/access/providers/{provider_id}/endpoints",
+    tag = "seller-licenses",
+    security(("bearerAuth" = [])),
+    params(("provider_id"=Uuid, Path)),
+    request_body = CreateApiEndpointSpecInput,
+    responses((status=200, body=ApiEndpointSpecSummary))
+)]
+pub async fn create_seller_endpoint_spec(
+    State(state): State<AppState>,
+    SellerUser(user): SellerUser,
+    Path(provider_id): Path<Uuid>,
+    Json(req): Json<CreateApiEndpointSpecInput>,
+) -> Result<Json<ApiEndpointSpecSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "seller:license:read_related",
+        ResourceKind::License,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .create_api_endpoint_spec_for_seller(user.user_id, provider_id, req)
         .await
         .map_err(map_license_error)?;
     Ok(Json(out))

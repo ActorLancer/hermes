@@ -75,18 +75,24 @@ start_services() {
   rm -f "$API_PID_FILE" "$WORKER_PID_FILE"
   (
     cd "$ROOT_DIR"
-    nohup env APP__CAPTCHA__ENABLED=true "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
+    nohup env APP__CAPTCHA__ENABLED=true LAKEHOUSE_ENABLED=false "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
     echo $! >"$API_PID_FILE"
   )
   (
     cd "$ROOT_DIR"
-    nohup env APP__WORKER__HEALTH_ENABLED=false DLQ_WATCHER_ENABLED=true OUTBOX_RELAY_POLL_INTERVAL_MS=500 "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
+    nohup env APP__WORKER__HEALTH_ENABLED=false DLQ_WATCHER_ENABLED=true OUTBOX_RELAY_POLL_INTERVAL_MS=500 LAKEHOUSE_ENABLED=false "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
     echo $! >"$WORKER_PID_FILE"
   )
 
+  local api_pid worker_pid
+  api_pid="$(cat "$API_PID_FILE" 2>/dev/null || true)"
+  worker_pid="$(cat "$WORKER_PID_FILE" 2>/dev/null || true)"
   local i
   for i in $(seq 1 80); do
-    if curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1 && pgrep -af 'hermes-backend worker --role all' >/dev/null; then
+    if [[ -n "$api_pid" && -n "$worker_pid" ]] \
+      && ps -p "$api_pid" >/dev/null 2>&1 \
+      && ps -p "$worker_pid" >/dev/null 2>&1 \
+      && curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1; then
       pass "api ready"
       return 0
     fi
