@@ -4,49 +4,28 @@ impl LicenseService {
         buyer_id: Uuid,
         grant_id: Uuid,
     ) -> AppLicenseResult<Vec<ApiAccessKeySummary>> {
-        let rows = sqlx::query(
-            r#"SELECT id, grant_id, buyer_id, key_prefix, name, status, expires_at, last_used_at, created_at, revoked_at
-               FROM api_access_keys
-               WHERE grant_id=$1 AND buyer_id=$2
-               ORDER BY created_at DESC"#,
-        )
-        .bind(grant_id)
-        .bind(buyer_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(ApiAccessKeySummary {
-                id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
-                grant_id: row
-                    .try_get("grant_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                buyer_id: row
-                    .try_get("buyer_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                key_prefix: row
-                    .try_get("key_prefix")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                name: row.try_get("name").map_err(|_| AppLicenseError::Internal)?,
-                status: row
-                    .try_get("status")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                expires_at: row
-                    .try_get("expires_at")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                last_used_at: row
-                    .try_get("last_used_at")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                created_at: row
-                    .try_get("created_at")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                revoked_at: row
-                    .try_get("revoked_at")
-                    .map_err(|_| AppLicenseError::Internal)?,
-            });
-        }
-        Ok(out)
+        let models = ents::api_access_keys::Entity::find()
+            .filter(ents::api_access_keys::Column::GrantId.eq(grant_id))
+            .filter(ents::api_access_keys::Column::BuyerId.eq(buyer_id))
+            .order_by_desc(ents::api_access_keys::Column::CreatedAt)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        Ok(models
+            .into_iter()
+            .map(|m| ApiAccessKeySummary {
+                id: m.id,
+                grant_id: m.grant_id,
+                buyer_id: m.buyer_id,
+                key_prefix: m.key_prefix,
+                name: m.name,
+                status: m.status,
+                expires_at: m.expires_at,
+                last_used_at: m.last_used_at,
+                created_at: m.created_at,
+                revoked_at: m.revoked_at,
+            })
+            .collect())
     }
 
     pub async fn create_api_access_key(
@@ -56,31 +35,21 @@ impl LicenseService {
         name: String,
         expires_at: Option<OffsetDateTime>,
     ) -> AppLicenseResult<CreateApiAccessKeyResponse> {
-        let row = sqlx::query(
-            r#"SELECT g.id, g.buyer_id, g.status::text AS grant_status, l.status::text AS license_status
-               FROM access_grants g
-               JOIN licenses l ON l.id = g.license_id
-               WHERE g.id=$1
-               LIMIT 1"#,
-        )
-        .bind(grant_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?
-        .ok_or(AppLicenseError::NotFound)?;
-        let owner: Uuid = row
-            .try_get("buyer_id")
-            .map_err(|_| AppLicenseError::Internal)?;
-        if owner != buyer_id {
+        let grant = ents::access_grants::Entity::find_by_id(grant_id)
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .ok_or(AppLicenseError::NotFound)?;
+        if grant.buyer_id != buyer_id {
             return Err(AppLicenseError::Forbidden);
         }
-        let grant_status: String = row
-            .try_get("grant_status")
-            .map_err(|_| AppLicenseError::Internal)?;
-        let license_status: String = row
-            .try_get("license_status")
-            .map_err(|_| AppLicenseError::Internal)?;
-        if grant_status != "active" || license_status != "active" {
+        let license = ents::licenses::Entity::find_by_id(grant.license_id)
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .ok_or(AppLicenseError::NotFound)?;
+        if grant.status != DbAccessGrantStatus::Active || license.status != DbLicenseStatus::Active
+        {
             return Err(AppLicenseError::Unprocessable(
                 "grant/license not active".to_string(),
             ));
@@ -90,21 +59,22 @@ impl LicenseService {
         let key_hash = self.hash_token(&raw)?;
         let prefix = raw.split('.').next().unwrap_or_default().to_string();
         let key_id = Uuid::now_v7();
-        sqlx::query(
-            r#"INSERT INTO api_access_keys (
-                 id, grant_id, buyer_id, key_prefix, key_hash, name, status, expires_at, created_at
-               ) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,NOW())"#,
-        )
-        .bind(key_id)
-        .bind(grant_id)
-        .bind(buyer_id)
-        .bind(&prefix)
-        .bind(&key_hash)
-        .bind(&name)
-        .bind(expires_at)
-        .execute(&self.pool)
+        ents::api_access_keys::ActiveModel {
+            id: Set(key_id),
+            grant_id: Set(grant_id),
+            buyer_id: Set(buyer_id),
+            key_prefix: Set(prefix.clone()),
+            key_hash: Set(key_hash),
+            name: Set(name.clone()),
+            status: Set("active".to_string()),
+            expires_at: Set(expires_at),
+            last_used_at: Set(None),
+            created_at: Set(OffsetDateTime::now_utc()),
+            revoked_at: Set(None),
+        }
+        .insert(&self.orm)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_sea_error)?;
 
         if let Some(redis) = &self.redis {
             let _ = redis
@@ -131,25 +101,22 @@ impl LicenseService {
         grant_id: Uuid,
         key_id: Uuid,
     ) -> AppLicenseResult<()> {
-        let updated = sqlx::query(
-            "UPDATE api_access_keys SET status='revoked', revoked_at=NOW() WHERE id=$1 AND grant_id=$2 AND buyer_id=$3 AND status='active' RETURNING key_hash, key_prefix",
-        )
-        .bind(key_id)
-        .bind(grant_id)
-        .bind(buyer_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?;
-        let row = if let Some(row) = updated {
-            row
-        } else {
-            return Err(AppLicenseError::NotFound);
-        };
-        let key_hash: String = row
-            .try_get("key_hash")
-            .map_err(|_| AppLicenseError::Internal)?;
-        let key_prefix: String = row
-            .try_get("key_prefix")
+        let model = ents::api_access_keys::Entity::find()
+            .filter(ents::api_access_keys::Column::Id.eq(key_id))
+            .filter(ents::api_access_keys::Column::GrantId.eq(grant_id))
+            .filter(ents::api_access_keys::Column::BuyerId.eq(buyer_id))
+            .filter(ents::api_access_keys::Column::Status.eq("active"))
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .ok_or(AppLicenseError::NotFound)?;
+        let key_hash = model.key_hash.clone();
+        let key_prefix = model.key_prefix.clone();
+        let mut am: ents::api_access_keys::ActiveModel = model.into();
+        am.status = Set("revoked".to_string());
+        am.revoked_at = Set(Some(OffsetDateTime::now_utc()));
+        am.update(&self.orm)
+            .await
             .map_err(|_| AppLicenseError::Internal)?;
         self.bump_api_access_key_revocation_version_cache(key_id)
             .await;
@@ -210,14 +177,13 @@ impl LicenseService {
             })?;
         }
 
-        let owner = sqlx::query_scalar::<_, Uuid>(
-            "SELECT owner_user_id FROM data_assets WHERE id=$1 AND deleted_at IS NULL LIMIT 1",
-        )
-        .bind(input.asset_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?
-        .ok_or(AppLicenseError::NotFound)?;
+        let owner = ents::data_assets::Entity::find_by_id(input.asset_id)
+            .filter(ents::data_assets::Column::DeletedAt.is_null())
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .map(|m| m.owner_user_id)
+            .ok_or(AppLicenseError::NotFound)?;
         if owner != seller_id {
             return Err(AppLicenseError::Forbidden);
         }
@@ -237,58 +203,37 @@ impl LicenseService {
             )?)
         };
 
-        let row = sqlx::query(
-            r#"INSERT INTO api_provider_connections (
-                 id, seller_id, asset_id, provider_mode, name, base_url, auth_type, encrypted_credentials,
-                 status, health_status, created_at, updated_at
-               ) VALUES (
-                 $1,$2,$3,$4,$5,$6,$7,$8,
-                 'active','healthy',NOW(),NOW()
-               )
-               RETURNING id, seller_id, asset_id, provider_mode, name, base_url, auth_type, status, health_status, created_at, updated_at"#,
-        )
-        .bind(Uuid::now_v7())
-        .bind(seller_id)
-        .bind(input.asset_id)
-        .bind(&provider_mode)
-        .bind(name)
-        .bind(base_url)
-        .bind(&auth_type)
-        .bind(encrypted_credentials)
-        .fetch_one(&self.pool)
+        let provider_id = Uuid::now_v7();
+        let now = OffsetDateTime::now_utc();
+        let row = ents::api_provider_connections::ActiveModel {
+            id: Set(provider_id),
+            seller_id: Set(seller_id),
+            asset_id: Set(input.asset_id),
+            provider_mode: Set(provider_mode),
+            name: Set(name.to_string()),
+            base_url: Set(base_url),
+            auth_type: Set(auth_type),
+            encrypted_credentials: Set(encrypted_credentials),
+            status: Set("active".to_string()),
+            health_status: Set("healthy".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&self.orm)
         .await
-        .map_err(map_sqlx_error)?;
-
+        .map_err(map_sea_error)?;
         Ok(ApiProviderConnectionSummary {
-            id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
-            seller_id: row
-                .try_get("seller_id")
-                .map_err(|_| AppLicenseError::Internal)?,
-            asset_id: row
-                .try_get("asset_id")
-                .map_err(|_| AppLicenseError::Internal)?,
-            provider_mode: row
-                .try_get("provider_mode")
-                .map_err(|_| AppLicenseError::Internal)?,
-            name: row.try_get("name").map_err(|_| AppLicenseError::Internal)?,
-            base_url: row
-                .try_get("base_url")
-                .map_err(|_| AppLicenseError::Internal)?,
-            auth_type: row
-                .try_get("auth_type")
-                .map_err(|_| AppLicenseError::Internal)?,
-            status: row
-                .try_get("status")
-                .map_err(|_| AppLicenseError::Internal)?,
-            health_status: row
-                .try_get("health_status")
-                .map_err(|_| AppLicenseError::Internal)?,
-            created_at: row
-                .try_get("created_at")
-                .map_err(|_| AppLicenseError::Internal)?,
-            updated_at: row
-                .try_get("updated_at")
-                .map_err(|_| AppLicenseError::Internal)?,
+            id: row.id,
+            seller_id: row.seller_id,
+            asset_id: row.asset_id,
+            provider_mode: row.provider_mode,
+            name: row.name,
+            base_url: row.base_url,
+            auth_type: row.auth_type,
+            status: row.status,
+            health_status: row.health_status,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
         })
     }
 
@@ -298,37 +243,21 @@ impl LicenseService {
         provider_connection_id: Uuid,
         input: CreateApiEndpointSpecInput,
     ) -> AppLicenseResult<ApiEndpointSpecSummary> {
-        let provider_row = sqlx::query(
-            r#"SELECT id, seller_id, asset_id, provider_mode, status
-               FROM api_provider_connections
-               WHERE id=$1
-               LIMIT 1"#,
-        )
-        .bind(provider_connection_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?
-        .ok_or(AppLicenseError::NotFound)?;
-        let provider_seller_id: Uuid = provider_row
-            .try_get("seller_id")
-            .map_err(|_| AppLicenseError::Internal)?;
-        if provider_seller_id != seller_id {
+        let provider = ents::api_provider_connections::Entity::find_by_id(provider_connection_id)
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .ok_or(AppLicenseError::NotFound)?;
+        if provider.seller_id != seller_id {
             return Err(AppLicenseError::Forbidden);
         }
-        let provider_status: String = provider_row
-            .try_get("status")
-            .map_err(|_| AppLicenseError::Internal)?;
-        if provider_status != "active" {
+        if provider.status != "active" {
             return Err(AppLicenseError::Unprocessable(
                 "provider connection is not active".to_string(),
             ));
         }
-        let asset_id: Uuid = provider_row
-            .try_get("asset_id")
-            .map_err(|_| AppLicenseError::Internal)?;
-        let provider_mode: String = provider_row
-            .try_get("provider_mode")
-            .map_err(|_| AppLicenseError::Internal)?;
+        let asset_id = provider.asset_id;
+        let provider_mode = provider.provider_mode.clone();
 
         let endpoint_key = input.endpoint_key.trim();
         if endpoint_key.is_empty() {
@@ -441,52 +370,37 @@ impl LicenseService {
             ]
         };
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| AppLicenseError::Internal)?;
-
-        let row = sqlx::query(
-            r#"INSERT INTO api_endpoint_specs (
-                 id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description, provider_mode,
-                 public_path, upstream_path, method, request_schema, response_schema,
-                 hosted_query_template, hosted_clickhouse_database, hosted_clickhouse_view,
-                 allowed_headers, blocked_headers, max_rows_default, max_response_bytes_default, status, created_at, updated_at
-               ) VALUES (
-                 $1,$2,$3,$4,$5,$6,$7,$8,
-                 $9,$10,$11,$12,$13,
-                 $14,$15,$16,
-                 $17,$18,$19,$20,'active',NOW(),NOW()
-               )
-               RETURNING id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description, provider_mode,
-                         public_path, upstream_path, method, max_rows_default, max_response_bytes_default, status, created_at, updated_at"#,
-        )
-        .bind(Uuid::now_v7())
-        .bind(provider_connection_id)
-        .bind(asset_id)
-        .bind(seller_id)
-        .bind(endpoint_key)
-        .bind(title)
-        .bind(description)
-        .bind(&provider_mode)
-        .bind(public_path)
-        .bind(upstream_path)
-        .bind(&method)
-        .bind(request_schema.clone())
-        .bind(response_schema.clone())
-        .bind(hosted_query_template)
-        .bind(hosted_clickhouse_database.clone())
-        .bind(hosted_clickhouse_view.clone())
-        .bind(allowed_headers.clone())
-        .bind(blocked_headers.clone())
-        .bind(input.max_rows_default)
-        .bind(input.max_response_bytes_default)
-        .fetch_one(&mut *tx)
+        let tx = self.orm.begin().await.map_err(|_| AppLicenseError::Internal)?;
+        let now = OffsetDateTime::now_utc();
+        let endpoint_id = Uuid::now_v7();
+        let endpoint = ents::api_endpoint_specs::ActiveModel {
+            id: Set(endpoint_id),
+            provider_connection_id: Set(provider_connection_id),
+            asset_id: Set(asset_id),
+            seller_id: Set(seller_id),
+            endpoint_key: Set(endpoint_key.to_string()),
+            title: Set(title.to_string()),
+            description: Set(description),
+            provider_mode: Set(provider_mode.clone()),
+            public_path: Set(public_path.to_string()),
+            upstream_path: Set(upstream_path.clone()),
+            method: Set(method.clone()),
+            request_schema: Set(request_schema.clone()),
+            response_schema: Set(response_schema.clone()),
+            hosted_query_template: Set(hosted_query_template),
+            hosted_clickhouse_database: Set(hosted_clickhouse_database.clone()),
+            hosted_clickhouse_view: Set(hosted_clickhouse_view.clone()),
+            allowed_headers: Set(allowed_headers.clone()),
+            blocked_headers: Set(blocked_headers.clone()),
+            max_rows_default: Set(input.max_rows_default),
+            max_response_bytes_default: Set(input.max_response_bytes_default),
+            status: Set("active".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&tx)
         .await
-        .map_err(map_sqlx_error)?;
-
-        let endpoint_id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
+        .map_err(map_sea_error)?;
         if provider_mode == "hosted" {
             let sql_template = input.hosted_query_template.clone().ok_or_else(|| {
                 AppLicenseError::InvalidInput("missing hosted_query_template".to_string())
@@ -497,129 +411,102 @@ impl LicenseService {
             let clickhouse_view = hosted_clickhouse_view.clone().ok_or_else(|| {
                 AppLicenseError::InvalidInput("missing hosted_clickhouse_view".to_string())
             })?;
-            sqlx::query(
-                r#"INSERT INTO api_hosted_query_templates (
-                     id, endpoint_id, template_version, sql_template,
-                     clickhouse_database, clickhouse_view,
-                     parameter_schema, response_schema, max_rows, max_response_bytes, max_execution_time_ms,
-                     status, created_by, reviewed_by, reviewed_at, created_at, updated_at
-                   ) VALUES (
-                     $1,$2,1,$3,
-                     $4,$5,
-                     $6,$7,$8,$9,$10,
-                     'active',$11,$11,NOW(),NOW(),NOW()
-                   )
-                   ON CONFLICT (endpoint_id, template_version) DO NOTHING"#,
+            ents::api_hosted_query_templates::Entity::insert(ents::api_hosted_query_templates::ActiveModel {
+                id: Set(Uuid::now_v7()),
+                endpoint_id: Set(endpoint_id),
+                template_version: Set(1),
+                clickhouse_database: Set(clickhouse_database),
+                clickhouse_view: Set(clickhouse_view),
+                sql_template: Set(sql_template),
+                parameter_schema: Set(request_schema.clone()),
+                response_schema: Set(response_schema.clone()),
+                allowed_columns: Set(Vec::new()),
+                required_filters: Set(json!({})),
+                max_rows: Set(input.max_rows_default.unwrap_or(1000)),
+                max_response_bytes: Set(input.max_response_bytes_default.unwrap_or(10 * 1024 * 1024)),
+                max_execution_time_ms: Set(10_000_i32),
+                status: Set("active".to_string()),
+                created_by: Set(seller_id),
+                reviewed_by: Set(Some(seller_id)),
+                reviewed_at: Set(Some(now)),
+                created_at: Set(now),
+                updated_at: Set(now),
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    ents::api_hosted_query_templates::Column::EndpointId,
+                    ents::api_hosted_query_templates::Column::TemplateVersion,
+                ])
+                .do_nothing()
+                .to_owned(),
             )
-            .bind(Uuid::now_v7())
-            .bind(endpoint_id)
-            .bind(sql_template)
-            .bind(clickhouse_database)
-            .bind(clickhouse_view)
-            .bind(request_schema.clone())
-            .bind(response_schema.clone())
-            .bind(input.max_rows_default.unwrap_or(1000))
-            .bind(input.max_response_bytes_default.unwrap_or(10 * 1024 * 1024))
-            .bind(10_000_i32)
-            .bind(seller_id)
-            .execute(&mut *tx)
+            .exec(&tx)
             .await
-            .map_err(map_sqlx_error)?;
+            .map_err(map_sea_error)?;
         } else if provider_mode == "proxy" {
-            sqlx::query(
-                r#"INSERT INTO api_proxy_policies (
-                     id, endpoint_id, provider_connection_id, upstream_method, upstream_path,
-                     request_schema, response_schema, allowed_query_params, allowed_request_headers, blocked_request_headers,
-                     timeout_ms, max_request_bytes, max_response_bytes,
-                     retry_policy, circuit_breaker_policy, status, created_at, updated_at
-                   ) VALUES (
-                     $1,$2,$3,$4,$5,
-                     $6,$7,$8,$9,$10,
-                     $11,$12,$13,
-                     '{"enabled":false}'::jsonb,'{"enabled":false}'::jsonb,'active',NOW(),NOW()
-                   )
-                   ON CONFLICT (endpoint_id) DO UPDATE SET
-                     provider_connection_id=EXCLUDED.provider_connection_id,
-                     upstream_method=EXCLUDED.upstream_method,
-                     upstream_path=EXCLUDED.upstream_path,
-                     request_schema=EXCLUDED.request_schema,
-                     response_schema=EXCLUDED.response_schema,
-                     allowed_query_params=EXCLUDED.allowed_query_params,
-                     allowed_request_headers=EXCLUDED.allowed_request_headers,
-                     blocked_request_headers=EXCLUDED.blocked_request_headers,
-                     timeout_ms=EXCLUDED.timeout_ms,
-                     max_request_bytes=EXCLUDED.max_request_bytes,
-                     max_response_bytes=EXCLUDED.max_response_bytes,
-                     status='active',
-                     updated_at=NOW()"#,
+            ents::api_proxy_policies::Entity::insert(ents::api_proxy_policies::ActiveModel {
+                id: Set(Uuid::now_v7()),
+                endpoint_id: Set(endpoint_id),
+                provider_connection_id: Set(provider_connection_id),
+                upstream_method: Set(method),
+                upstream_path: Set(input.upstream_path.clone().unwrap_or_default()),
+                request_schema: Set(request_schema),
+                response_schema: Set(response_schema),
+                allowed_query_params: Set(Vec::new()),
+                allowed_request_headers: Set(allowed_headers),
+                blocked_request_headers: Set(blocked_headers),
+                timeout_ms: Set(10_000_i32),
+                max_request_bytes: Set(1_048_576_i64),
+                max_response_bytes: Set(input.max_response_bytes_default.unwrap_or(10 * 1024 * 1024)),
+                retry_policy: Set(json!({"enabled": false})),
+                circuit_breaker_policy: Set(json!({"enabled": false})),
+                status: Set("active".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+            })
+            .on_conflict(
+                OnConflict::column(ents::api_proxy_policies::Column::EndpointId)
+                    .update_columns([
+                        ents::api_proxy_policies::Column::ProviderConnectionId,
+                        ents::api_proxy_policies::Column::UpstreamMethod,
+                        ents::api_proxy_policies::Column::UpstreamPath,
+                        ents::api_proxy_policies::Column::RequestSchema,
+                        ents::api_proxy_policies::Column::ResponseSchema,
+                        ents::api_proxy_policies::Column::AllowedQueryParams,
+                        ents::api_proxy_policies::Column::AllowedRequestHeaders,
+                        ents::api_proxy_policies::Column::BlockedRequestHeaders,
+                        ents::api_proxy_policies::Column::TimeoutMs,
+                        ents::api_proxy_policies::Column::MaxRequestBytes,
+                        ents::api_proxy_policies::Column::MaxResponseBytes,
+                        ents::api_proxy_policies::Column::Status,
+                        ents::api_proxy_policies::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
             )
-            .bind(Uuid::now_v7())
-            .bind(endpoint_id)
-            .bind(provider_connection_id)
-            .bind(method)
-            .bind(input.upstream_path.clone().unwrap_or_default())
-            .bind(request_schema)
-            .bind(response_schema)
-            .bind(Vec::<String>::new())
-            .bind(allowed_headers.clone())
-            .bind(blocked_headers.clone())
-            .bind(10_000_i32)
-            .bind(1_048_576_i64)
-            .bind(input.max_response_bytes_default.unwrap_or(10 * 1024 * 1024))
-            .execute(&mut *tx)
+            .exec(&tx)
             .await
-            .map_err(map_sqlx_error)?;
+            .map_err(map_sea_error)?;
         }
 
         tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
 
         Ok(ApiEndpointSpecSummary {
-            id: endpoint_id,
-            provider_connection_id: row
-                .try_get("provider_connection_id")
-                .map_err(|_| AppLicenseError::Internal)?,
-            asset_id: row
-                .try_get("asset_id")
-                .map_err(|_| AppLicenseError::Internal)?,
-            seller_id: row
-                .try_get("seller_id")
-                .map_err(|_| AppLicenseError::Internal)?,
-            endpoint_key: row
-                .try_get("endpoint_key")
-                .map_err(|_| AppLicenseError::Internal)?,
-            title: row
-                .try_get("title")
-                .map_err(|_| AppLicenseError::Internal)?,
-            description: row
-                .try_get("description")
-                .map_err(|_| AppLicenseError::Internal)?,
-            provider_mode: row
-                .try_get("provider_mode")
-                .map_err(|_| AppLicenseError::Internal)?,
-            public_path: row
-                .try_get("public_path")
-                .map_err(|_| AppLicenseError::Internal)?,
-            upstream_path: row
-                .try_get("upstream_path")
-                .map_err(|_| AppLicenseError::Internal)?,
-            method: row
-                .try_get("method")
-                .map_err(|_| AppLicenseError::Internal)?,
-            max_rows_default: row
-                .try_get("max_rows_default")
-                .map_err(|_| AppLicenseError::Internal)?,
-            max_response_bytes_default: row
-                .try_get("max_response_bytes_default")
-                .map_err(|_| AppLicenseError::Internal)?,
-            status: row
-                .try_get("status")
-                .map_err(|_| AppLicenseError::Internal)?,
-            created_at: row
-                .try_get("created_at")
-                .map_err(|_| AppLicenseError::Internal)?,
-            updated_at: row
-                .try_get("updated_at")
-                .map_err(|_| AppLicenseError::Internal)?,
+            id: endpoint.id,
+            provider_connection_id: endpoint.provider_connection_id,
+            asset_id: endpoint.asset_id,
+            seller_id: endpoint.seller_id,
+            endpoint_key: endpoint.endpoint_key,
+            title: endpoint.title,
+            description: endpoint.description,
+            provider_mode: endpoint.provider_mode,
+            public_path: endpoint.public_path,
+            upstream_path: endpoint.upstream_path,
+            method: endpoint.method,
+            max_rows_default: endpoint.max_rows_default,
+            max_response_bytes_default: endpoint.max_response_bytes_default,
+            status: endpoint.status,
+            created_at: endpoint.created_at,
+            updated_at: endpoint.updated_at,
         })
     }
 
@@ -1316,29 +1203,17 @@ impl LicenseService {
             .next()
             .ok_or(AppLicenseError::Unauthorized)?
             .to_string();
-        let rows = sqlx::query(
-            r#"SELECT k.id, k.grant_id, k.buyer_id, k.key_hash, k.status, k.expires_at, g.license_id
-               FROM api_access_keys k
-               JOIN access_grants g ON g.id = k.grant_id
-               WHERE k.key_prefix = $1
-               ORDER BY k.created_at DESC"#,
-        )
-        .bind(&prefix)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?;
+        let rows = ents::api_access_keys::Entity::find()
+            .filter(ents::api_access_keys::Column::KeyPrefix.eq(prefix.clone()))
+            .order_by_desc(ents::api_access_keys::Column::CreatedAt)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
         let now = OffsetDateTime::now_utc();
         for row in rows {
-            let stored_hash: String = row
-                .try_get("key_hash")
-                .map_err(|_| AppLicenseError::Internal)?;
-            let status: String = row
-                .try_get("status")
-                .map_err(|_| AppLicenseError::Internal)?;
-            let expires_at: Option<OffsetDateTime> = row
-                .try_get("expires_at")
-                .map_err(|_| AppLicenseError::Internal)?;
-            if status != "active" {
+            let stored_hash = row.key_hash.clone();
+            let expires_at = row.expires_at;
+            if row.status != "active" {
                 continue;
             }
             if expires_at.is_some_and(|v| now >= v) {
@@ -1350,16 +1225,15 @@ impl LicenseService {
                 .unwrap_u8()
                 == 1
             {
-                let id: Uuid = row.try_get("id").map_err(|_| AppLicenseError::Internal)?;
-                let grant_id: Uuid = row
-                    .try_get("grant_id")
-                    .map_err(|_| AppLicenseError::Internal)?;
-                let buyer_id: Uuid = row
-                    .try_get("buyer_id")
-                    .map_err(|_| AppLicenseError::Internal)?;
-                let license_id: Uuid = row
-                    .try_get("license_id")
-                    .map_err(|_| AppLicenseError::Internal)?;
+                let id = row.id;
+                let grant_id = row.grant_id;
+                let buyer_id = row.buyer_id;
+                let grant = ents::access_grants::Entity::find_by_id(grant_id)
+                    .one(&self.orm)
+                    .await
+                    .map_err(|_| AppLicenseError::Internal)?
+                    .ok_or(AppLicenseError::Unauthorized)?;
+                let license_id = grant.license_id;
                 if let Some(redis) = &self.redis {
                     let license_revocation_version = self
                         .read_cache_version(redis, &self.revocation_version_key(license_id))
@@ -2393,4 +2267,3 @@ impl LicenseService {
         format!("{env_prefix}_{body}")
     }
 }
-

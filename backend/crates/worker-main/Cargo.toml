@@ -40,6 +40,7 @@ sha2.workspace = true
 chrono.workspace = true
 secrecy.workspace = true
 reqwest.workspace = true
+redis.workspace = true
 
 [lib]
 name = "worker_main"

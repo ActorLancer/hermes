@@ -16,6 +16,10 @@ use domain_license::{
 };
 use hmac::{Hmac, Mac};
 use infra_config::{AppConfig, LicenseConfig, S3ProxyMode};
+use infra_persistence::entities_gen as ents;
+use infra_persistence::entities_gen::sea_orm_active_enums::{
+    AccessGrantStatus as DbAccessGrantStatus, LicenseStatus as DbLicenseStatus,
+};
 use infra_redis::RedisState;
 use ipnet::IpNet;
 use jsonschema::JSONSchema;
@@ -23,6 +27,11 @@ use rand_core::{OsRng, RngCore};
 use reqwest::{
     Method, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
+};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -391,6 +400,7 @@ struct ApiKeyAuthCacheEntry {
 #[derive(Clone)]
 pub struct LicenseService {
     pub pool: PgPool,
+    pub orm: DatabaseConnection,
     pub redis: Option<RedisState>,
     pub env: String,
     pub config: LicenseConfig,

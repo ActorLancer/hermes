@@ -40,6 +40,25 @@ fn map_sqlx_error(err: sqlx::Error) -> AppLicenseError {
     AppLicenseError::Internal
 }
 
+fn map_sea_error(err: sea_orm::DbErr) -> AppLicenseError {
+    let msg = err.to_string();
+    if msg.contains("uq_licenses_order_item")
+        || msg.contains("uq_access_grants_license_type")
+        || msg.contains("uq_license_tokens_hash")
+        || msg.contains("uq_access_grants_idempotency")
+        || msg.contains("download_tokens_token_hash_key")
+        || msg.contains("uq_delivery_download_sessions_token_hash")
+        || msg.contains("uq_delivery_download_sessions_idempotency_key")
+        || msg.contains("api_access_keys_key_hash_key")
+        || msg.contains("api_gateway_requests_request_id_key")
+        || msg.contains("api_gateway_requests_idempotency_key_key")
+        || msg.contains("quota_reservations_request_id_key")
+    {
+        return AppLicenseError::Conflict(msg);
+    }
+    AppLicenseError::Internal
+}
+
 fn generate_license_no() -> String {
     format!(
         "LIC{}{}",

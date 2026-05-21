@@ -4,6 +4,7 @@ mod audit_handler;
 mod authz_handler;
 mod license_handler;
 mod metering;
+mod quota_reconcile;
 mod review_notification_handler;
 mod run;
 

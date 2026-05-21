@@ -7,6 +7,7 @@ edition.workspace = true
 domain-license = { path = "../domain-license" }
 infra-config = { path = "../infra-config" }
 infra-redis = { path = "../infra-redis" }
+infra-persistence = { path = "../infra-persistence" }
 anyhow.workspace = true
 base64ct.workspace = true
 hmac.workspace = true
@@ -16,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+sea-orm.workspace = true
 subtle = "2"
 thiserror.workspace = true
 time.workspace = true

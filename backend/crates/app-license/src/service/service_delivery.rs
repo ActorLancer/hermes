@@ -4,55 +4,46 @@ impl LicenseService {
         buyer_id: Uuid,
         grant_id: Uuid,
     ) -> AppLicenseResult<Vec<DownloadEntitlementSummary>> {
-        let rows = sqlx::query(
-            r#"SELECT e.id, e.grant_id, e.status,
-                      COALESCE(q.limit_value, e.max_downloads) AS max_downloads,
-                      COALESCE(q.used_value, e.used_downloads) AS used_downloads,
-                      e.presign_ttl_seconds, e.token_ttl_seconds, e.allow_range, e.force_broker_streaming
-               FROM download_entitlements e
-               JOIN access_grants g ON g.id = e.grant_id
-               LEFT JOIN access_grant_quotas q
-                 ON q.grant_id = e.grant_id
-                AND q.quota_key = 'download_count'
-               WHERE e.grant_id = $1 AND g.buyer_id = $2
-               ORDER BY e.created_at ASC"#,
-        )
-        .bind(grant_id)
-        .bind(buyer_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(DownloadEntitlementSummary {
-                id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
-                grant_id: row
-                    .try_get("grant_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                status: row
-                    .try_get("status")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                max_downloads: row
-                    .try_get("max_downloads")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                used_downloads: row
-                    .try_get("used_downloads")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                presign_ttl_seconds: row
-                    .try_get("presign_ttl_seconds")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                token_ttl_seconds: row
-                    .try_get("token_ttl_seconds")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                allow_range: row
-                    .try_get("allow_range")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                force_broker_streaming: row
-                    .try_get("force_broker_streaming")
-                    .map_err(|_| AppLicenseError::Internal)?,
-            });
+        let grant_owned = ents::access_grants::Entity::find_by_id(grant_id)
+            .filter(ents::access_grants::Column::BuyerId.eq(buyer_id))
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .is_some();
+        if !grant_owned {
+            return Ok(Vec::new());
         }
-        Ok(out)
+
+        let quota = ents::access_grant_quotas::Entity::find()
+            .filter(ents::access_grant_quotas::Column::GrantId.eq(grant_id))
+            .filter(ents::access_grant_quotas::Column::QuotaKey.eq("download_count"))
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        let entitlements = ents::download_entitlements::Entity::find()
+            .filter(ents::download_entitlements::Column::GrantId.eq(grant_id))
+            .order_by_asc(ents::download_entitlements::Column::CreatedAt)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        Ok(entitlements
+            .into_iter()
+            .map(|e| DownloadEntitlementSummary {
+                id: e.id,
+                grant_id: e.grant_id,
+                status: e.status,
+                max_downloads: quota
+                    .as_ref()
+                    .and_then(|q| q.limit_value)
+                    .or(e.max_downloads),
+                used_downloads: quota.as_ref().map(|q| q.used_value).unwrap_or(e.used_downloads),
+                presign_ttl_seconds: e.presign_ttl_seconds,
+                token_ttl_seconds: e.token_ttl_seconds,
+                allow_range: e.allow_range,
+                force_broker_streaming: e.force_broker_streaming,
+            })
+            .collect())
     }
 
     pub async fn list_download_access_logs_for_buyer(
@@ -64,72 +55,35 @@ impl LicenseService {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1) * page_size;
-        let rows = sqlx::query(
-            r#"SELECT
-                  id, session_id, grant_id, entitlement_id, asset_id, asset_version_id,
-                  request_id, status, http_status, bytes_sent, deny_reason, failure_code, failure_message,
-                  created_at, completed_at
-               FROM delivery_download_access_logs
-               WHERE buyer_id = $1
-               ORDER BY created_at DESC
-               LIMIT $2 OFFSET $3"#,
-        )
-        .bind(buyer_id)
-        .bind(page_size)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| AppLicenseError::Internal)?;
+        let models = ents::delivery_download_access_logs::Entity::find()
+            .filter(ents::delivery_download_access_logs::Column::BuyerId.eq(buyer_id))
+            .order_by_desc(ents::delivery_download_access_logs::Column::CreatedAt)
+            .limit(page_size as u64)
+            .offset(offset as u64)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(DownloadAccessLogSummary {
-                id: row.try_get("id").map_err(|_| AppLicenseError::Internal)?,
-                session_id: row
-                    .try_get("session_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                grant_id: row
-                    .try_get("grant_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                entitlement_id: row
-                    .try_get("entitlement_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                asset_id: row
-                    .try_get("asset_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                asset_version_id: row
-                    .try_get("asset_version_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                request_id: row
-                    .try_get("request_id")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                status: row
-                    .try_get("status")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                http_status: row
-                    .try_get("http_status")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                bytes_sent: row
-                    .try_get("bytes_sent")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                deny_reason: row
-                    .try_get("deny_reason")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                failure_code: row
-                    .try_get("failure_code")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                failure_message: row
-                    .try_get("failure_message")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                created_at: row
-                    .try_get("created_at")
-                    .map_err(|_| AppLicenseError::Internal)?,
-                completed_at: row
-                    .try_get("completed_at")
-                    .map_err(|_| AppLicenseError::Internal)?,
-            });
-        }
-        Ok(out)
+        Ok(models
+            .into_iter()
+            .map(|m| DownloadAccessLogSummary {
+                id: m.id,
+                session_id: m.session_id,
+                grant_id: m.grant_id,
+                entitlement_id: m.entitlement_id,
+                asset_id: m.asset_id,
+                asset_version_id: m.asset_version_id,
+                request_id: m.request_id,
+                status: m.status,
+                http_status: m.http_status,
+                bytes_sent: m.bytes_sent,
+                deny_reason: m.deny_reason,
+                failure_code: m.failure_code,
+                failure_message: m.failure_message,
+                created_at: m.created_at,
+                completed_at: m.completed_at,
+            })
+            .collect())
     }
 
     pub async fn issue_download_token(

@@ -337,7 +337,7 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("gateway.idempotency_header_name", "idempotency-key")
             .map_err(ConfigError::Build)?
-            .set_default("gateway.quota_reconcile_interval_ms", 60000)
+            .set_default("gateway.quota_reconcile_interval_ms", 300000)
             .map_err(ConfigError::Build)?
             .set_default("gateway.apisix.sync_enabled", false)
             .map_err(ConfigError::Build)?

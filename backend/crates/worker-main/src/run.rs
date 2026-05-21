@@ -50,6 +50,7 @@ use crate::{
     authz_handler::AuthzCacheInvalidationHandler,
     license_handler::LicenseIssuerHandler,
     metering::{MeteringEvent, MeteringExporter, NoopMeteringExporter, OpenMeterExporter},
+    quota_reconcile::run_quota_reconcile_scheduler,
     review_notification_handler::{
         EmailOutboxDispatcher, EmailSendRequestedHandler, ReviewNotificationHandler,
     },
@@ -604,128 +605,6 @@ async fn run_payment_reconcile_scheduler(
             }
         }
     }
-}
-
-async fn run_quota_reconcile_scheduler(
-    pool: sqlx::PgPool,
-    redis: Option<Arc<infra_redis::RedisState>>,
-    env: String,
-    interval_ms: u64,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
-    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                match process_expired_quota_reservations_once(&pool, redis.as_deref(), &env, 200).await {
-                    Ok(processed) if processed > 0 => info!(processed, "quota reconcile released expired reservations"),
-                    Ok(_) => {}
-                    Err(e) => error!(error=?e, "quota reconcile iteration failed"),
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    info!("quota reconcile scheduler stopping");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn process_expired_quota_reservations_once(
-    pool: &sqlx::PgPool,
-    redis: Option<&infra_redis::RedisState>,
-    env: &str,
-    batch_size: i64,
-) -> anyhow::Result<usize> {
-    let mut tx = pool.begin().await?;
-    let rows = sqlx::query(
-        r#"
-        SELECT id, grant_id, entitlement_type::text AS entitlement_type, entitlement_id, quota_key, units
-        FROM quota_reservations
-        WHERE status = 'reserved'
-          AND expires_at IS NOT NULL
-          AND expires_at <= NOW()
-        ORDER BY reserved_at ASC
-        LIMIT $1
-        FOR UPDATE SKIP LOCKED
-        "#,
-    )
-    .bind(batch_size)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    let mut processed = 0usize;
-    for row in rows {
-        let reservation_id: Uuid = row.try_get("id")?;
-        let grant_id: Uuid = row.try_get("grant_id")?;
-        let entitlement_id: Uuid = row.try_get("entitlement_id")?;
-        let entitlement_type: String = row.try_get("entitlement_type")?;
-        let quota_key: String = row.try_get("quota_key")?;
-        let units: i64 = row.try_get("units")?;
-
-        sqlx::query(
-            "UPDATE access_grant_quotas SET reserved_value = GREATEST(reserved_value - $3, 0), updated_at=NOW() WHERE grant_id=$1 AND quota_key=$2",
-        )
-        .bind(grant_id)
-        .bind(&quota_key)
-        .bind(units)
-        .execute(&mut *tx)
-        .await?;
-
-        let redis_key = if entitlement_type == "download" {
-            format!("hermes:{env}:quota:download:{grant_id}:{entitlement_id}")
-        } else {
-            let endpoint_id: Option<Uuid> =
-                sqlx::query_scalar("SELECT endpoint_id FROM api_entitlements WHERE id=$1 LIMIT 1")
-                    .bind(entitlement_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            endpoint_id
-                .map(|eid| format!("hermes:{env}:quota:api_call:{grant_id}:{eid}"))
-                .unwrap_or_else(|| {
-                    format!("hermes:{env}:quota:api_call:{grant_id}:{entitlement_id}")
-                })
-        };
-
-        sqlx::query(
-            "UPDATE quota_reservations SET status='expired', released_at=NOW(), finalized_at=NOW(), reason=COALESCE(reason, 'expired_timeout'), updated_at=NOW() WHERE id=$1",
-        )
-        .bind(reservation_id)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO quota_reconcile_jobs (
-              id, grant_id, quota_key, redis_key, status,
-              expected_used_value, actual_used_value, delta_value,
-              failure_message, scheduled_at, started_at, completed_at, created_at
-            ) VALUES (
-              $1,$2,$3,$4,'completed',
-              NULL,NULL,NULL,
-              NULL,NOW(),NOW(),NOW(),NOW()
-            )
-            "#,
-        )
-        .bind(Uuid::now_v7())
-        .bind(grant_id)
-        .bind(&quota_key)
-        .bind(&redis_key)
-        .execute(&mut *tx)
-        .await?;
-
-        if let Some(redis) = redis {
-            let _ = redis.release_quota_floor_zero(&redis_key).await;
-        }
-        processed += 1;
-    }
-
-    tx.commit().await?;
-    Ok(processed)
 }
 
 async fn run_metering_export_scheduler(
