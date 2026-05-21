@@ -31,6 +31,7 @@ mod m20260520_000028_fix_download_session_status_check;
 mod m20260520_000029_normalize_license_pending_issue_status;
 mod m20260520_000030_quota_reservation_lifecycle_strict;
 mod m20260521_000031_quota_reconcile_job_v2;
+mod m20260521_000032_gateway_policy_template_hard_cut;
 
 pub struct Migrator;
 
@@ -69,6 +70,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260520_000029_normalize_license_pending_issue_status::Migration),
             Box::new(m20260520_000030_quota_reservation_lifecycle_strict::Migration),
             Box::new(m20260521_000031_quota_reconcile_job_v2::Migration),
+            Box::new(m20260521_000032_gateway_policy_template_hard_cut::Migration),
         ]
     }
 }

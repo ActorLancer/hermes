@@ -297,32 +297,47 @@ async fn seed_order(
         .await
         .expect("insert api provider connection");
 
+        let endpoint_id = Uuid::now_v7();
         sqlx::query(
             r#"
             INSERT INTO api_endpoint_specs (
                 id, provider_connection_id, asset_id, seller_id, endpoint_key, title, description,
-                provider_mode, public_path, upstream_path, method,
-                request_schema, response_schema, hosted_query_template,
-                hosted_clickhouse_database, hosted_clickhouse_view,
-                allowed_headers, blocked_headers,
-                max_rows_default, max_response_bytes_default, status, created_at, updated_at
+                provider_mode, public_path, method, status, created_at, updated_at
             ) VALUES (
                 $1,$2,$3,$4,'test_hosted','test hosted','test hosted endpoint',
-                'hosted','/test/hosted',NULL,'POST',
-                '{}'::jsonb,'{}'::jsonb,'SELECT 1 FORMAT JSON',
-                NULL,NULL,
-                ARRAY[]::text[],ARRAY['host','authorization','x-forwarded-for','x-real-ip']::text[],
-                1000,1048576,'active',NOW(),NOW()
+                'hosted','/test/hosted','POST','active',NOW(),NOW()
             )
             "#,
         )
-        .bind(Uuid::now_v7())
+        .bind(endpoint_id)
         .bind(provider_connection_id)
         .bind(asset_id)
         .bind(seller_id)
         .execute(pool)
         .await
         .expect("insert api endpoint spec");
+
+        sqlx::query(
+            r#"
+            INSERT INTO api_hosted_query_templates (
+                id, endpoint_id, template_version, clickhouse_database, clickhouse_view,
+                sql_template, parameter_schema, response_schema, allowed_columns, required_filters,
+                max_rows, max_response_bytes, max_execution_time_ms,
+                status, created_by, reviewed_by, reviewed_at, created_at, updated_at
+            ) VALUES (
+                $1,$2,1,'default','test_hosted_view',
+                'SELECT 1 FORMAT JSON','{}'::jsonb,'{}'::jsonb,'{}'::text[],'{}'::jsonb,
+                1000,1048576,5000,
+                'active',$3,$3,NOW(),NOW(),NOW()
+            )
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(endpoint_id)
+        .bind(seller_id)
+        .execute(pool)
+        .await
+        .expect("insert hosted query template");
     }
 
     let delivery_terms = if matches!(delivery_mode, "api" | "download_and_api") {
@@ -1077,4 +1092,221 @@ async fn revoked_api_key_cannot_bypass_auth_with_stale_cache_entry() {
         .await
         .expect("read cache after auth");
     assert!(cached.is_none(), "stale cache should be evicted");
+}
+
+#[tokio::test]
+#[serial]
+async fn hosted_gateway_rejects_when_no_active_template() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(100)).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let grant_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM access_grants WHERE order_item_id = $1 AND grant_type = 'api'::access_grant_type LIMIT 1",
+    )
+    .bind(seeded.order_item_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch api grant");
+
+    let created = service
+        .create_api_access_key(seeded.buyer_id, grant_id, "k-hosted".to_string(), None)
+        .await
+        .expect("create api key");
+
+    let endpoint_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM api_endpoint_specs WHERE seller_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(seeded.seller_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch hosted endpoint");
+
+    sqlx::query(
+        r#"
+        UPDATE api_hosted_query_templates
+        SET status = 'suspended', updated_at = NOW()
+        WHERE endpoint_id = $1
+        "#,
+    )
+    .bind(endpoint_id)
+    .execute(&pool)
+    .await
+    .expect("suspend hosted template");
+
+    let err = service
+        .invoke_gateway(
+            &created.key,
+            app_license::GatewayInvokeInput {
+                endpoint_key: "test_hosted".to_string(),
+                method: "POST".to_string(),
+                query: serde_json::json!({}),
+                body: serde_json::json!({}),
+                request_headers: vec![],
+                request_ip: None,
+                user_agent: None,
+                request_id: Some(Uuid::now_v7().to_string()),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("missing active template must be rejected");
+
+    assert!(
+        matches!(err, AppLicenseError::Unprocessable(msg) if msg.contains("hosted template is not active"))
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn proxy_gateway_rejects_when_no_active_policy() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(100)).await;
+
+    let (endpoint_id, provider_connection_id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT id, provider_connection_id FROM api_endpoint_specs WHERE seller_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(seeded.seller_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch seeded endpoint");
+
+    sqlx::query(
+        r#"
+        UPDATE api_provider_connections
+        SET provider_mode = 'proxy', base_url = 'http://127.0.0.1:18081', updated_at = NOW()
+        WHERE id = $1
+        "#,
+    )
+    .bind(provider_connection_id)
+    .execute(&pool)
+    .await
+    .expect("switch provider mode");
+
+    sqlx::query(
+        r#"
+        UPDATE api_endpoint_specs
+        SET endpoint_key = 'test_proxy',
+            provider_mode = 'proxy',
+            public_path = '/test/proxy',
+            method = 'GET',
+            updated_at = NOW()
+        WHERE id = $1
+        "#,
+    )
+    .bind(endpoint_id)
+    .execute(&pool)
+    .await
+    .expect("switch endpoint mode");
+
+    sqlx::query(
+        r#"
+        INSERT INTO api_proxy_policies (
+            id, endpoint_id, policy_version, provider_connection_id,
+            upstream_method, upstream_path, request_schema, response_schema,
+            allowed_query_params, allowed_request_headers, blocked_request_headers,
+            timeout_ms, max_request_bytes, max_response_bytes,
+            retry_policy, circuit_breaker_policy,
+            status, created_by, reviewed_by, reviewed_at, created_at, updated_at
+        ) VALUES (
+            $1, $2, 1, $3,
+            'GET', '/proxy/echo', '{}'::jsonb, '{}'::jsonb,
+            '{}'::text[], '{}'::text[], ARRAY['host','authorization','x-forwarded-for','x-real-ip'],
+            500, 10240, 10240,
+            '{"enabled":false}'::jsonb, '{"enabled":false}'::jsonb,
+            'active', $4, $4, NOW(), NOW(), NOW()
+        )
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(endpoint_id)
+    .bind(provider_connection_id)
+    .bind(seeded.seller_id)
+    .execute(&pool)
+    .await
+    .expect("insert proxy policy");
+
+    sqlx::query("UPDATE api_hosted_query_templates SET status='suspended', updated_at=NOW() WHERE endpoint_id=$1")
+        .bind(endpoint_id)
+        .execute(&pool)
+        .await
+        .expect("suspend hosted template");
+
+    sqlx::query(
+        "UPDATE orders SET delivery_terms_snapshot = $2::jsonb, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(seeded.order_id)
+    .bind(serde_json::json!({
+        "delivery_mode": "api",
+        "api_provider_mode": "proxy"
+    }))
+    .execute(&pool)
+    .await
+    .expect("switch order delivery terms to proxy");
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let grant_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM access_grants WHERE order_item_id = $1 AND grant_type = 'api'::access_grant_type LIMIT 1",
+    )
+    .bind(seeded.order_item_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch api grant");
+
+    let created = service
+        .create_api_access_key(seeded.buyer_id, grant_id, "k-proxy".to_string(), None)
+        .await
+        .expect("create api key");
+
+    sqlx::query(
+        "UPDATE api_proxy_policies SET status='suspended', updated_at=NOW() WHERE endpoint_id=$1",
+    )
+    .bind(endpoint_id)
+    .execute(&pool)
+    .await
+    .expect("suspend active policy");
+
+    let err = service
+        .invoke_gateway(
+            &created.key,
+            app_license::GatewayInvokeInput {
+                endpoint_key: "test_proxy".to_string(),
+                method: "GET".to_string(),
+                query: serde_json::json!({}),
+                body: serde_json::json!({}),
+                request_headers: vec![],
+                request_ip: None,
+                user_agent: None,
+                request_id: Some(Uuid::now_v7().to_string()),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("missing active proxy policy must be rejected");
+
+    assert!(
+        matches!(err, AppLicenseError::Unprocessable(msg) if msg.contains("proxy policy is not active"))
+    );
 }

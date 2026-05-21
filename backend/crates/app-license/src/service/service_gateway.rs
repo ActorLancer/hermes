@@ -297,6 +297,7 @@ impl LicenseService {
                 Some(v.to_string())
             }
         });
+        let allowed_query_params = input.allowed_query_params.clone().unwrap_or_default();
         let hosted_query_template = input
             .hosted_query_template
             .as_deref()
@@ -356,6 +357,16 @@ impl LicenseService {
                 "max_response_bytes_default must be > 0".to_string(),
             ));
         }
+        if input.timeout_ms.is_some_and(|v| v <= 0) {
+            return Err(AppLicenseError::InvalidInput(
+                "timeout_ms must be > 0".to_string(),
+            ));
+        }
+        if input.max_request_bytes.is_some_and(|v| v <= 0) {
+            return Err(AppLicenseError::InvalidInput(
+                "max_request_bytes must be > 0".to_string(),
+            ));
+        }
         let request_schema = input.request_schema.clone();
         let response_schema = input.response_schema.clone();
         let allowed_headers = input.allowed_headers.clone().unwrap_or_default();
@@ -373,27 +384,17 @@ impl LicenseService {
         let tx = self.orm.begin().await.map_err(|_| AppLicenseError::Internal)?;
         let now = OffsetDateTime::now_utc();
         let endpoint_id = Uuid::now_v7();
-        let endpoint = ents::api_endpoint_specs::ActiveModel {
+        ents::api_endpoint_specs::ActiveModel {
             id: Set(endpoint_id),
             provider_connection_id: Set(provider_connection_id),
             asset_id: Set(asset_id),
             seller_id: Set(seller_id),
             endpoint_key: Set(endpoint_key.to_string()),
             title: Set(title.to_string()),
-            description: Set(description),
+            description: Set(description.clone()),
             provider_mode: Set(provider_mode.clone()),
             public_path: Set(public_path.to_string()),
-            upstream_path: Set(upstream_path.clone()),
             method: Set(method.clone()),
-            request_schema: Set(request_schema.clone()),
-            response_schema: Set(response_schema.clone()),
-            hosted_query_template: Set(hosted_query_template),
-            hosted_clickhouse_database: Set(hosted_clickhouse_database.clone()),
-            hosted_clickhouse_view: Set(hosted_clickhouse_view.clone()),
-            allowed_headers: Set(allowed_headers.clone()),
-            blocked_headers: Set(blocked_headers.clone()),
-            max_rows_default: Set(input.max_rows_default),
-            max_response_bytes_default: Set(input.max_response_bytes_default),
             status: Set("active".to_string()),
             created_at: Set(now),
             updated_at: Set(now),
@@ -401,6 +402,11 @@ impl LicenseService {
         .insert(&tx)
         .await
         .map_err(map_sea_error)?;
+
+        let mut active_template_id: Option<Uuid> = None;
+        let mut active_template_version: Option<i32> = None;
+        let mut active_policy_id: Option<Uuid> = None;
+        let mut active_policy_version: Option<i32> = None;
         if provider_mode == "hosted" {
             let sql_template = input.hosted_query_template.clone().ok_or_else(|| {
                 AppLicenseError::InvalidInput("missing hosted_query_template".to_string())
@@ -411,102 +417,96 @@ impl LicenseService {
             let clickhouse_view = hosted_clickhouse_view.clone().ok_or_else(|| {
                 AppLicenseError::InvalidInput("missing hosted_clickhouse_view".to_string())
             })?;
-            ents::api_hosted_query_templates::Entity::insert(ents::api_hosted_query_templates::ActiveModel {
-                id: Set(Uuid::now_v7()),
+            let template_id = Uuid::now_v7();
+            let template_version = 1_i32;
+            ents::api_hosted_query_templates::ActiveModel {
+                id: Set(template_id),
                 endpoint_id: Set(endpoint_id),
-                template_version: Set(1),
+                template_version: Set(template_version),
                 clickhouse_database: Set(clickhouse_database),
                 clickhouse_view: Set(clickhouse_view),
                 sql_template: Set(sql_template),
                 parameter_schema: Set(request_schema.clone()),
                 response_schema: Set(response_schema.clone()),
-                allowed_columns: Set(Vec::new()),
+                allowed_columns: Set(Vec::<String>::new()),
                 required_filters: Set(json!({})),
                 max_rows: Set(input.max_rows_default.unwrap_or(1000)),
                 max_response_bytes: Set(input.max_response_bytes_default.unwrap_or(10 * 1024 * 1024)),
-                max_execution_time_ms: Set(10_000_i32),
+                max_execution_time_ms: Set(input.timeout_ms.unwrap_or(10_000)),
                 status: Set("active".to_string()),
                 created_by: Set(seller_id),
                 reviewed_by: Set(Some(seller_id)),
                 reviewed_at: Set(Some(now)),
                 created_at: Set(now),
                 updated_at: Set(now),
-            })
-            .on_conflict(
-                OnConflict::columns([
-                    ents::api_hosted_query_templates::Column::EndpointId,
-                    ents::api_hosted_query_templates::Column::TemplateVersion,
-                ])
-                .do_nothing()
-                .to_owned(),
-            )
-            .exec(&tx)
+            }
+            .insert(&tx)
             .await
             .map_err(map_sea_error)?;
+            active_template_id = Some(template_id);
+            active_template_version = Some(template_version);
         } else if provider_mode == "proxy" {
-            ents::api_proxy_policies::Entity::insert(ents::api_proxy_policies::ActiveModel {
-                id: Set(Uuid::now_v7()),
+            let policy_id = Uuid::now_v7();
+            let policy_version = 1_i32;
+            let retry_policy = input
+                .retry_policy
+                .clone()
+                .unwrap_or_else(|| json!({"enabled": false}));
+            let circuit_breaker_policy = input
+                .circuit_breaker_policy
+                .clone()
+                .unwrap_or_else(|| json!({"enabled": false}));
+            ents::api_proxy_policies::ActiveModel {
+                id: Set(policy_id),
                 endpoint_id: Set(endpoint_id),
+                policy_version: Set(policy_version),
                 provider_connection_id: Set(provider_connection_id),
-                upstream_method: Set(method),
+                upstream_method: Set(method.clone()),
                 upstream_path: Set(input.upstream_path.clone().unwrap_or_default()),
                 request_schema: Set(request_schema),
                 response_schema: Set(response_schema),
-                allowed_query_params: Set(Vec::new()),
+                allowed_query_params: Set(allowed_query_params),
                 allowed_request_headers: Set(allowed_headers),
                 blocked_request_headers: Set(blocked_headers),
-                timeout_ms: Set(10_000_i32),
-                max_request_bytes: Set(1_048_576_i64),
+                timeout_ms: Set(input.timeout_ms.unwrap_or(10_000)),
+                max_request_bytes: Set(input.max_request_bytes.unwrap_or(1_048_576)),
                 max_response_bytes: Set(input.max_response_bytes_default.unwrap_or(10 * 1024 * 1024)),
-                retry_policy: Set(json!({"enabled": false})),
-                circuit_breaker_policy: Set(json!({"enabled": false})),
+                retry_policy: Set(retry_policy),
+                circuit_breaker_policy: Set(circuit_breaker_policy),
                 status: Set("active".to_string()),
+                created_by: Set(seller_id),
+                reviewed_by: Set(Some(seller_id)),
+                reviewed_at: Set(Some(now)),
                 created_at: Set(now),
                 updated_at: Set(now),
-            })
-            .on_conflict(
-                OnConflict::column(ents::api_proxy_policies::Column::EndpointId)
-                    .update_columns([
-                        ents::api_proxy_policies::Column::ProviderConnectionId,
-                        ents::api_proxy_policies::Column::UpstreamMethod,
-                        ents::api_proxy_policies::Column::UpstreamPath,
-                        ents::api_proxy_policies::Column::RequestSchema,
-                        ents::api_proxy_policies::Column::ResponseSchema,
-                        ents::api_proxy_policies::Column::AllowedQueryParams,
-                        ents::api_proxy_policies::Column::AllowedRequestHeaders,
-                        ents::api_proxy_policies::Column::BlockedRequestHeaders,
-                        ents::api_proxy_policies::Column::TimeoutMs,
-                        ents::api_proxy_policies::Column::MaxRequestBytes,
-                        ents::api_proxy_policies::Column::MaxResponseBytes,
-                        ents::api_proxy_policies::Column::Status,
-                        ents::api_proxy_policies::Column::UpdatedAt,
-                    ])
-                    .to_owned(),
-            )
-            .exec(&tx)
+            }
+            .insert(&tx)
             .await
             .map_err(map_sea_error)?;
+            active_policy_id = Some(policy_id);
+            active_policy_version = Some(policy_version);
         }
 
         tx.commit().await.map_err(|_| AppLicenseError::Internal)?;
 
         Ok(ApiEndpointSpecSummary {
-            id: endpoint.id,
-            provider_connection_id: endpoint.provider_connection_id,
-            asset_id: endpoint.asset_id,
-            seller_id: endpoint.seller_id,
-            endpoint_key: endpoint.endpoint_key,
-            title: endpoint.title,
-            description: endpoint.description,
-            provider_mode: endpoint.provider_mode,
-            public_path: endpoint.public_path,
-            upstream_path: endpoint.upstream_path,
-            method: endpoint.method,
-            max_rows_default: endpoint.max_rows_default,
-            max_response_bytes_default: endpoint.max_response_bytes_default,
-            status: endpoint.status,
-            created_at: endpoint.created_at,
-            updated_at: endpoint.updated_at,
+            id: endpoint_id,
+            provider_connection_id,
+            asset_id,
+            seller_id,
+            endpoint_key: endpoint_key.to_string(),
+            title: title.to_string(),
+            description,
+            provider_mode,
+            public_path: public_path.to_string(),
+            method,
+            active_template_id,
+            active_template_version,
+            active_policy_id,
+            active_policy_version,
+            status: "active".to_string(),
+            created_at: now,
+            updated_at: now,
         })
     }
 
@@ -1292,13 +1292,7 @@ impl LicenseService {
                   e.status AS entitlement_status,
                   s.endpoint_key,
                   s.public_path,
-                  s.upstream_path,
                   s.method,
-                  s.request_schema,
-                  s.response_schema,
-                  s.hosted_query_template,
-                  s.hosted_clickhouse_database,
-                  s.hosted_clickhouse_view,
                   s.provider_mode AS endpoint_provider_mode,
                   s.status AS endpoint_status,
                   c.base_url,
@@ -1315,6 +1309,7 @@ impl LicenseService {
                   ht.max_response_bytes AS hosted_max_response_bytes,
                   ht.max_execution_time_ms AS hosted_max_execution_time_ms,
                   pp.id AS proxy_policy_id,
+                  pp.policy_version AS proxy_policy_version,
                   pp.upstream_method,
                   pp.upstream_path AS policy_upstream_path,
                   pp.request_schema AS proxy_request_schema,
@@ -1325,6 +1320,8 @@ impl LicenseService {
                   pp.timeout_ms AS proxy_timeout_ms,
                   pp.max_request_bytes,
                   pp.max_response_bytes AS proxy_max_response_bytes,
+                  pp.retry_policy,
+                  pp.circuit_breaker_policy,
                   g.seller_id,
                   g.asset_id,
                   g.asset_version_id,
@@ -1338,6 +1335,7 @@ impl LicenseService {
                LEFT JOIN LATERAL (
                  SELECT
                    t.id,
+                   t.template_version,
                    t.sql_template,
                    t.clickhouse_database,
                    t.clickhouse_view,
@@ -1398,19 +1396,13 @@ impl LicenseService {
         let hosted_template_id: Option<Uuid> = row
             .try_get("hosted_template_id")
             .map_err(|_| AppLicenseError::Internal)?;
-        let endpoint_hosted_template: Option<String> = row
-            .try_get("hosted_query_template")
-            .map_err(|_| AppLicenseError::Internal)?;
         let proxy_policy_id: Option<Uuid> = row
             .try_get("proxy_policy_id")
             .map_err(|_| AppLicenseError::Internal)?;
-        if provider_mode == "hosted"
-            && hosted_template_id.is_none()
-            && endpoint_hosted_template
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-        {
+        let proxy_policy_version: Option<i32> = row
+            .try_get("proxy_policy_version")
+            .map_err(|_| AppLicenseError::Internal)?;
+        if provider_mode == "hosted" && hosted_template_id.is_none() {
             return Err(AppLicenseError::Unprocessable(
                 "hosted template is not active".to_string(),
             ));
@@ -1424,24 +1416,19 @@ impl LicenseService {
         let request_schema = if provider_mode == "hosted" {
             row.try_get("hosted_parameter_schema")
                 .map_err(|_| AppLicenseError::Internal)?
-        } else if provider_mode == "proxy" {
-            row.try_get("proxy_request_schema")
-                .map_err(|_| AppLicenseError::Internal)?
         } else {
-            row.try_get("request_schema")
+            row.try_get("proxy_request_schema")
                 .map_err(|_| AppLicenseError::Internal)?
         };
         let response_schema = if provider_mode == "hosted" {
             row.try_get("hosted_response_schema")
                 .map_err(|_| AppLicenseError::Internal)?
-        } else if provider_mode == "proxy" {
-            row.try_get("proxy_response_schema")
-                .map_err(|_| AppLicenseError::Internal)?
         } else {
-            row.try_get("response_schema")
+            row.try_get("proxy_response_schema")
                 .map_err(|_| AppLicenseError::Internal)?
         };
 
+        let is_proxy_mode = provider_mode == "proxy";
         let entry = GatewayEntry {
             grant_id,
             entitlement_id: row
@@ -1474,37 +1461,22 @@ impl LicenseService {
                 .map_err(|_| AppLicenseError::Internal)?,
             request_schema,
             response_schema,
-            hosted_query_template: if hosted_template_id.is_some() {
-                row.try_get("hosted_sql_template")
-                    .map_err(|_| AppLicenseError::Internal)?
-            } else {
-                row.try_get("hosted_query_template")
-                    .map_err(|_| AppLicenseError::Internal)?
-            },
-            hosted_clickhouse_database: if hosted_template_id.is_some() {
-                row.try_get("hosted_database")
-                    .map_err(|_| AppLicenseError::Internal)?
-            } else {
-                row.try_get("hosted_clickhouse_database")
-                    .map_err(|_| AppLicenseError::Internal)?
-            },
-            hosted_clickhouse_view: if hosted_template_id.is_some() {
-                row.try_get("hosted_view")
-                    .map_err(|_| AppLicenseError::Internal)?
-            } else {
-                row.try_get("hosted_clickhouse_view")
-                    .map_err(|_| AppLicenseError::Internal)?
-            },
+            hosted_query_template: row
+                .try_get("hosted_sql_template")
+                .map_err(|_| AppLicenseError::Internal)?,
+            hosted_clickhouse_database: row
+                .try_get("hosted_database")
+                .map_err(|_| AppLicenseError::Internal)?,
+            hosted_clickhouse_view: row
+                .try_get("hosted_view")
+                .map_err(|_| AppLicenseError::Internal)?,
             base_url: row
                 .try_get("base_url")
                 .map_err(|_| AppLicenseError::Internal)?,
-            upstream_path: if proxy_policy_id.is_some() {
-                row.try_get("policy_upstream_path")
-                    .map_err(|_| AppLicenseError::Internal)?
-            } else {
-                row.try_get("upstream_path")
-                    .map_err(|_| AppLicenseError::Internal)?
-            },
+            proxy_policy_version,
+            upstream_path: row
+                .try_get("policy_upstream_path")
+                .map_err(|_| AppLicenseError::Internal)?,
             upstream_method: row
                 .try_get("upstream_method")
                 .map_err(|_| AppLicenseError::Internal)?,
@@ -1520,20 +1492,23 @@ impl LicenseService {
             max_request_bytes: row
                 .try_get("max_request_bytes")
                 .map_err(|_| AppLicenseError::Internal)?,
+            retry_policy: row
+                .try_get("retry_policy")
+                .map_err(|_| AppLicenseError::Internal)?,
+            circuit_breaker_policy: row
+                .try_get("circuit_breaker_policy")
+                .map_err(|_| AppLicenseError::Internal)?,
             auth_type: row
                 .try_get("auth_type")
                 .map_err(|_| AppLicenseError::Internal)?,
             encrypted_credentials: row
                 .try_get("encrypted_credentials")
                 .map_err(|_| AppLicenseError::Internal)?,
-            timeout_ms: if proxy_policy_id.is_some() {
+            timeout_ms: if is_proxy_mode {
                 row.try_get("proxy_timeout_ms")
                     .map_err(|_| AppLicenseError::Internal)?
-            } else if hosted_template_id.is_some() {
-                row.try_get("hosted_max_execution_time_ms")
-                    .map_err(|_| AppLicenseError::Internal)?
             } else {
-                row.try_get("timeout_ms")
+                row.try_get("hosted_max_execution_time_ms")
                     .map_err(|_| AppLicenseError::Internal)?
             },
             rate_limit_per_minute: row
@@ -1550,17 +1525,12 @@ impl LicenseService {
                         .ok()
                         .flatten()
                 }),
-            max_response_bytes: if proxy_policy_id.is_some() {
+            max_response_bytes: if is_proxy_mode {
                 row.try_get("proxy_max_response_bytes")
                     .map_err(|_| AppLicenseError::Internal)?
             } else {
-                row.try_get::<Option<i64>, _>("max_response_bytes")
+                row.try_get::<Option<i64>, _>("hosted_max_response_bytes")
                     .map_err(|_| AppLicenseError::Internal)?
-                    .or_else(|| {
-                        row.try_get::<Option<i64>, _>("hosted_max_response_bytes")
-                            .ok()
-                            .flatten()
-                    })
             },
             allowed_ip_cidrs: row
                 .try_get("allowed_ip_cidrs")
@@ -1940,7 +1910,7 @@ impl LicenseService {
         &self,
         entry: &GatewayEntry,
         input: &GatewayInvokeInput,
-        _request_id: &str,
+        request_id: &str,
     ) -> AppLicenseResult<(u16, Value, String, bool)> {
         let body_or_query = if input.method.eq_ignore_ascii_case("GET") {
             input.query.clone()
@@ -1966,9 +1936,37 @@ impl LicenseService {
             .no_proxy()
             .build()
             .map_err(|_| AppLicenseError::Internal)?;
-        let mut req = http_client
-            .request(method, url)
-            .timeout(Duration::from_millis(entry.timeout_ms.max(1000) as u64));
+
+        let retry_cfg = ProxyRetryPolicy::from_json(entry.retry_policy.as_ref());
+        let circuit_cfg = ProxyCircuitBreakerPolicy::from_json(entry.circuit_breaker_policy.as_ref());
+        let circuit_key = if circuit_cfg.enabled {
+            Some(
+                self.proxy_circuit_key(
+                    entry.endpoint_id,
+                    entry.proxy_policy_version.unwrap_or(1),
+                ),
+            )
+        } else {
+            None
+        };
+
+        if let (Some(redis), Some(key)) = (&self.redis, circuit_key.as_ref())
+            && circuit_cfg.enabled
+        {
+            let is_open = redis
+                .get_string(key)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?
+                .is_some();
+            if is_open {
+                return Err(AppLicenseError::Conflict(
+                    "proxy circuit breaker is open".to_string(),
+                ));
+            }
+        }
+
+        let mut query_pairs: Vec<(String, String)> = Vec::new();
+        let mut encoded_body: Option<Vec<u8>> = None;
         if method_raw.eq_ignore_ascii_case("GET") {
             if let Some(map) = body_or_query.as_object() {
                 let allowlist = entry.allowed_query_params.as_ref().and_then(|list| {
@@ -1982,7 +1980,7 @@ impl LicenseService {
                         )
                     }
                 });
-                let mut query_pairs: Vec<(String, String)> = Vec::with_capacity(map.len());
+                query_pairs = Vec::with_capacity(map.len());
                 for (k, v) in map {
                     if let Some(allow) = &allowlist
                         && !allow.contains(&k.to_ascii_lowercase())
@@ -1991,7 +1989,6 @@ impl LicenseService {
                     }
                     query_pairs.push((k.to_string(), json_value_to_string(v)));
                 }
-                req = req.query(&query_pairs);
             }
         } else {
             let encoded =
@@ -2003,7 +2000,7 @@ impl LicenseService {
                     "proxy request body too large".to_string(),
                 ));
             }
-            req = req.header("content-type", "application/json").body(encoded);
+            encoded_body = Some(encoded);
         }
 
         let mut blocked_headers: std::collections::HashSet<String> = [
@@ -2052,74 +2049,212 @@ impl LicenseService {
                 proxy_headers.append(name, value);
             }
         }
-        if !proxy_headers.is_empty() {
-            req = req.headers(proxy_headers);
-        }
+        let auth = if let Some(creds) = &entry.encrypted_credentials {
+            Some(decrypt_provider_credentials(&self.config.token.pepper, creds)?)
+        } else {
+            None
+        };
 
-        if let Some(creds) = &entry.encrypted_credentials {
-            let decrypted = decrypt_provider_credentials(&self.config.token.pepper, creds)?;
-            if entry.auth_type == "bearer" {
-                if let Some(token) = decrypted.get("token").and_then(|v| v.as_str()) {
-                    req = req.bearer_auth(token);
+        let attempts = retry_cfg.max_attempts.max(1);
+        let method_for_retry = method.clone();
+        let can_retry_method = method_for_retry == Method::GET || retry_cfg.retry_non_idempotent;
+        let mut last_err: Option<String> = None;
+
+        for attempt in 1..=attempts {
+            let mut req = http_client
+                .request(method.clone(), &url)
+                .timeout(Duration::from_millis(entry.timeout_ms.max(1000) as u64));
+
+            if method_raw.eq_ignore_ascii_case("GET") {
+                if !query_pairs.is_empty() {
+                    req = req.query(&query_pairs);
                 }
-            } else if entry.auth_type == "basic" {
-                let username = decrypted
-                    .get("username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let password = decrypted
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                req = req.basic_auth(username, Some(password));
-            } else if entry.auth_type == "api_key_header" {
-                let header_name = decrypted
-                    .get("header")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("X-API-Key");
-                let header_value = decrypted
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if is_blocked_proxy_header(header_name) {
-                    return Err(AppLicenseError::InvalidInput(
-                        "provider auth header is blocked".to_string(),
-                    ));
+            } else if let Some(body) = &encoded_body {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(body.clone());
+            }
+
+            if !proxy_headers.is_empty() {
+                req = req.headers(proxy_headers.clone());
+            }
+
+            if let Some(decrypted) = auth.as_ref() {
+                if entry.auth_type == "bearer" {
+                    if let Some(token) = decrypted.get("token").and_then(|v| v.as_str()) {
+                        req = req.bearer_auth(token);
+                    }
+                } else if entry.auth_type == "basic" {
+                    let username = decrypted
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let password = decrypted
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    req = req.basic_auth(username, Some(password));
+                } else if entry.auth_type == "api_key_header" {
+                    let header_name = decrypted
+                        .get("header")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("X-API-Key");
+                    let header_value = decrypted
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if is_blocked_proxy_header(header_name) {
+                        return Err(AppLicenseError::InvalidInput(
+                            "provider auth header is blocked".to_string(),
+                        ));
+                    }
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(header_name.as_bytes()),
+                        HeaderValue::from_str(header_value),
+                    ) {
+                        req = req.header(name, value);
+                    }
                 }
-                if let (Ok(name), Ok(value)) = (
-                    HeaderName::from_bytes(header_name.as_bytes()),
-                    HeaderValue::from_str(header_value),
-                ) {
-                    req = req.header(name, value);
+            }
+
+            req = req.header("x-hermes-request-id", request_id);
+
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let content_type = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
+                    let bytes = resp.bytes().await.map_err(|_| AppLicenseError::Internal)?;
+
+                    if let Some(max_bytes) = entry.max_response_bytes
+                        && i64::try_from(bytes.len()).unwrap_or(i64::MAX) > max_bytes
+                    {
+                        return Err(AppLicenseError::Unprocessable(
+                            "proxy response too large".to_string(),
+                        ));
+                    }
+
+                    let retryable_status = retry_cfg.retry_statuses.contains(&status);
+                    if retry_cfg.enabled
+                        && can_retry_method
+                        && attempt < attempts
+                        && retryable_status
+                    {
+                        let sleep_ms = retry_cfg.backoff_ms.saturating_mul(u64::from(attempt));
+                        if sleep_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        }
+                        continue;
+                    }
+
+                    if status >= 500 {
+                        self.proxy_circuit_record_failure(
+                            circuit_cfg,
+                            circuit_key.as_deref(),
+                            entry,
+                        )
+                        .await;
+                    } else {
+                        self.proxy_circuit_record_success(circuit_key.as_deref()).await;
+                    }
+
+                    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+                        json!({
+                            "raw": String::from_utf8_lossy(&bytes).to_string()
+                        })
+                    });
+                    validate_json_schema(&entry.response_schema, &body)?;
+                    return Ok((status, body, content_type, true));
+                }
+                Err(err) => {
+                    let timeout_retry = err.is_timeout() && retry_cfg.retry_on_timeout;
+                    if retry_cfg.enabled
+                        && can_retry_method
+                        && attempt < attempts
+                        && timeout_retry
+                    {
+                        let sleep_ms = retry_cfg.backoff_ms.saturating_mul(u64::from(attempt));
+                        if sleep_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        }
+                        last_err = Some(err.to_string());
+                        continue;
+                    }
+
+                    self.proxy_circuit_record_failure(circuit_cfg, circuit_key.as_deref(), entry)
+                        .await;
+                    last_err = Some(err.to_string());
+                    break;
                 }
             }
         }
 
-        let resp = req.send().await.map_err(|_| AppLicenseError::Internal)?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        let bytes = resp.bytes().await.map_err(|_| AppLicenseError::Internal)?;
-        if let Some(max_bytes) = entry.max_response_bytes
-            && i64::try_from(bytes.len()).unwrap_or(i64::MAX) > max_bytes
-        {
-            return Err(AppLicenseError::Unprocessable(
-                "proxy response too large".to_string(),
-            ));
+        Err(AppLicenseError::Unprocessable(format!(
+            "proxy provider request failed: {}",
+            last_err.unwrap_or_else(|| "unknown".to_string())
+        )))
+    }
+
+    fn proxy_circuit_key(&self, endpoint_id: Uuid, policy_version: i32) -> String {
+        format!(
+            "hermes:{}:gateway:circuit:{}:{}",
+            self.env,
+            endpoint_id,
+            policy_version.max(1)
+        )
+    }
+
+    async fn proxy_circuit_record_success(&self, circuit_key: Option<&str>) {
+        let Some(redis) = &self.redis else {
+            return;
+        };
+        let Some(key) = circuit_key else {
+            return;
+        };
+        let _ = redis.del(key).await;
+        let _ = redis.del(&format!("{key}:fail")).await;
+    }
+
+    async fn proxy_circuit_record_failure(
+        &self,
+        cfg: ProxyCircuitBreakerPolicy,
+        circuit_key: Option<&str>,
+        _entry: &GatewayEntry,
+    ) {
+        if !cfg.enabled {
+            return;
         }
-        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
-            json!({
-                "raw": String::from_utf8_lossy(&bytes).to_string()
-            })
-        });
-        validate_json_schema(&entry.response_schema, &body)?;
-        Ok((status, body, content_type, true))
+        let Some(redis) = &self.redis else {
+            return;
+        };
+        let Some(base_key) = circuit_key else {
+            return;
+        };
+
+        let fail_key = format!("{base_key}:fail");
+        let ttl_secs = u64::from(cfg.window_seconds.max(5));
+        let failures = match redis
+            .incr_with_ttl(&fail_key, Duration::from_secs(ttl_secs))
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if failures >= i64::from(cfg.failure_threshold.max(1)) {
+            let _ = redis
+                .set_string_ex(
+                    base_key,
+                    "open",
+                    Duration::from_secs(u64::from(cfg.open_seconds.max(1))),
+                )
+                .await;
+        }
     }
 
     async fn redis_incr_with_ttl(&self, key: &str, ttl: Duration) -> AppLicenseResult<i64> {
@@ -2265,5 +2400,107 @@ impl LicenseService {
         OsRng.fill_bytes(&mut bytes);
         let body = Base64UrlUnpadded::encode_string(&bytes);
         format!("{env_prefix}_{body}")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProxyRetryPolicy {
+    enabled: bool,
+    max_attempts: u32,
+    backoff_ms: u64,
+    retry_on_timeout: bool,
+    retry_non_idempotent: bool,
+    retry_statuses: [u16; 5],
+}
+
+impl ProxyRetryPolicy {
+    fn from_json(value: Option<&Value>) -> Self {
+        let mut out = Self {
+            enabled: false,
+            max_attempts: 1,
+            backoff_ms: 0,
+            retry_on_timeout: true,
+            retry_non_idempotent: false,
+            retry_statuses: [429, 500, 502, 503, 504],
+        };
+        let Some(v) = value else {
+            return out;
+        };
+        out.enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        out.max_attempts = v
+            .get("max_attempts")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1)
+            .clamp(1, 5);
+        out.backoff_ms = v
+            .get("backoff_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(10_000);
+        out.retry_on_timeout = v
+            .get("retry_on_timeout")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.retry_non_idempotent = v
+            .get("retry_non_idempotent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(arr) = v.get("retry_statuses").and_then(Value::as_array) {
+            let mut statuses = Vec::new();
+            for item in arr {
+                if let Some(n) = item.as_u64().and_then(|m| u16::try_from(m).ok()) {
+                    statuses.push(n);
+                }
+            }
+            if !statuses.is_empty() {
+                for (idx, val) in statuses.into_iter().take(5).enumerate() {
+                    out.retry_statuses[idx] = val;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProxyCircuitBreakerPolicy {
+    enabled: bool,
+    failure_threshold: u32,
+    window_seconds: u32,
+    open_seconds: u32,
+}
+
+impl ProxyCircuitBreakerPolicy {
+    fn from_json(value: Option<&Value>) -> Self {
+        let Some(v) = value else {
+            return Self {
+                enabled: false,
+                failure_threshold: 5,
+                window_seconds: 60,
+                open_seconds: 30,
+            };
+        };
+        Self {
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            failure_threshold: v
+                .get("failure_threshold")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(5)
+                .clamp(1, 100),
+            window_seconds: v
+                .get("window_seconds")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(60)
+                .clamp(5, 3600),
+            open_seconds: v
+                .get("open_seconds")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(30)
+                .clamp(1, 3600),
+        }
     }
 }

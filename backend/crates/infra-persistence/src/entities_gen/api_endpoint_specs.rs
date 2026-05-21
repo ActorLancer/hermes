@@ -21,24 +21,8 @@ pub struct Model {
     pub provider_mode: String,
     #[sea_orm(column_type = "Text")]
     pub public_path: String,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub upstream_path: Option<String>,
     #[sea_orm(column_type = "Text")]
     pub method: String,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub request_schema: Json,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub response_schema: Json,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub hosted_query_template: Option<String>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub hosted_clickhouse_database: Option<String>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub hosted_clickhouse_view: Option<String>,
-    pub allowed_headers: Vec<String>,
-    pub blocked_headers: Vec<String>,
-    pub max_rows_default: Option<i32>,
-    pub max_response_bytes_default: Option<i64>,
     #[sea_orm(column_type = "Text")]
     pub status: String,
     pub created_at: TimeDateTimeWithTimeZone,

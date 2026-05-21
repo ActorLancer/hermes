@@ -3096,14 +3096,42 @@ impl LicenseService {
                     "hosted"
                 };
                 let endpoint_rows = sqlx::query(
-                    r#"SELECT s.id, s.max_rows_default, s.max_response_bytes_default
+                    r#"SELECT
+                         s.id,
+                         CASE
+                           WHEN c.provider_mode='hosted' THEN ht.max_rows
+                           ELSE NULL
+                         END AS max_rows_default,
+                         CASE
+                           WHEN c.provider_mode='hosted' THEN ht.max_response_bytes
+                           ELSE pp.max_response_bytes
+                         END AS max_response_bytes_default
                        FROM api_endpoint_specs s
                        JOIN api_provider_connections c ON c.id = s.provider_connection_id
+                       LEFT JOIN LATERAL (
+                         SELECT t.max_rows, t.max_response_bytes
+                         FROM api_hosted_query_templates t
+                         WHERE t.endpoint_id = s.id AND t.status='active'
+                         ORDER BY t.template_version DESC, t.updated_at DESC
+                         LIMIT 1
+                       ) ht ON TRUE
+                       LEFT JOIN LATERAL (
+                         SELECT p.max_response_bytes
+                         FROM api_proxy_policies p
+                         WHERE p.endpoint_id = s.id AND p.status='active'
+                         ORDER BY p.policy_version DESC, p.updated_at DESC
+                         LIMIT 1
+                       ) pp ON TRUE
                        WHERE s.asset_id=$1
                          AND s.seller_id=$2
                          AND s.status='active'
                          AND c.status='active'
                          AND c.provider_mode=$3
+                         AND (
+                           (c.provider_mode='hosted' AND ht.max_rows IS NOT NULL)
+                           OR
+                           (c.provider_mode='proxy' AND pp.max_response_bytes IS NOT NULL)
+                         )
                        ORDER BY s.created_at ASC"#,
                 )
                 .bind(asset_id)

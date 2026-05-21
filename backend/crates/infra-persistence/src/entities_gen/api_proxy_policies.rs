@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    #[sea_orm(unique)]
     pub endpoint_id: Uuid,
+    pub policy_version: i32,
     pub provider_connection_id: Uuid,
     #[sea_orm(column_type = "Text")]
     pub upstream_method: String,
@@ -31,6 +31,9 @@ pub struct Model {
     pub circuit_breaker_policy: Json,
     #[sea_orm(column_type = "Text")]
     pub status: String,
+    pub created_by: Uuid,
+    pub reviewed_by: Option<Uuid>,
+    pub reviewed_at: Option<TimeDateTimeWithTimeZone>,
     pub created_at: TimeDateTimeWithTimeZone,
     pub updated_at: TimeDateTimeWithTimeZone,
 }
@@ -53,6 +56,22 @@ pub enum Relation {
         on_delete = "NoAction"
     )]
     ApiProviderConnections,
+    #[sea_orm(
+        belongs_to = "super::users::Entity",
+        from = "Column::CreatedBy",
+        to = "super::users::Column::Id",
+        on_update = "NoAction",
+        on_delete = "NoAction"
+    )]
+    Users2,
+    #[sea_orm(
+        belongs_to = "super::users::Entity",
+        from = "Column::ReviewedBy",
+        to = "super::users::Column::Id",
+        on_update = "NoAction",
+        on_delete = "NoAction"
+    )]
+    Users1,
 }
 
 impl Related<super::api_endpoint_specs::Entity> for Entity {
