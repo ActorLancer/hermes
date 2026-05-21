@@ -1452,6 +1452,120 @@ impl ChainPostgresRepository {
         Ok(())
     }
 
+    pub async fn apply_license_chain_projection_event(
+        &self,
+        event_id: Uuid,
+        event_type: &str,
+        license_id: Uuid,
+        proof_id: Option<Uuid>,
+        chain_status: &str,
+        payload: &Value,
+    ) -> Result<bool, ChainPgError> {
+        let mut tx = self.pool.begin().await?;
+
+        let inserted = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO license_chain_projection_events (
+                id, event_id, event_type, license_id, proof_id, chain_status, payload,
+                applied, skipped_reason, processed_at, created_at
+            ) VALUES (
+                gen_random_uuid(), $1, $2, $3, $4, $5::license_chain_status, $6,
+                false, NULL, NOW(), NOW()
+            )
+            ON CONFLICT (event_id) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(event_id)
+        .bind(event_type)
+        .bind(license_id)
+        .bind(proof_id)
+        .bind(chain_status)
+        .bind(payload)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if inserted.is_none() {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let license_row = sqlx::query(
+            r#"
+            SELECT current_chain_proof_id, chain_status::text AS chain_status
+            FROM licenses
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(license_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(license_row) = license_row else {
+            return Err(ChainPgError::NotFound(format!(
+                "license {license_id} not found"
+            )));
+        };
+
+        let current_proof: Option<Uuid> = license_row.try_get("current_chain_proof_id")?;
+        let current_status: String = license_row.try_get("chain_status")?;
+
+        if let (Some(existing), Some(incoming)) = (current_proof, proof_id)
+            && existing != incoming
+        {
+            sqlx::query(
+                r#"
+                UPDATE license_chain_projection_events
+                SET applied = false, skipped_reason = 'proof_mismatch', processed_at = NOW()
+                WHERE event_id = $1
+                "#,
+            )
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+
+        let target_proof = proof_id.or(current_proof);
+        let changed = current_status != chain_status || current_proof != target_proof;
+
+        sqlx::query(
+            r#"
+            UPDATE licenses
+            SET chain_status = $2::license_chain_status,
+                current_chain_proof_id = $3,
+                chain_status_updated_at = CASE WHEN $4 THEN NOW() ELSE chain_status_updated_at END,
+                chain_status_version = chain_status_version + CASE WHEN $4 THEN 1 ELSE 0 END,
+                updated_at = CASE WHEN $4 THEN NOW() ELSE updated_at END
+            WHERE id = $1
+            "#,
+        )
+        .bind(license_id)
+        .bind(chain_status)
+        .bind(target_proof)
+        .bind(changed)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE license_chain_projection_events
+            SET applied = true,
+                skipped_reason = CASE WHEN $2 THEN NULL ELSE 'noop_same_state' END,
+                processed_at = NOW()
+            WHERE event_id = $1
+            "#,
+        )
+        .bind(event_id)
+        .bind(changed)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn update_proof_status_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,

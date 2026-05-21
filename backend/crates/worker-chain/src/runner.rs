@@ -16,7 +16,7 @@ use uuid::Uuid;
 use worker_main::chain::{
     ChainAnchorJobCreatorHandler, ChainAutomationExecutorHandler, ChainAutomationSchedulerHandler,
     ChainEventIndexerHandler, ChainHandlerServices, ChainReceiptPollerHandler,
-    ChainTransactionSubmitterHandler, MerkleBatchBuilderHandler,
+    ChainTransactionSubmitterHandler, LicenseChainSyncHandler, MerkleBatchBuilderHandler,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +142,11 @@ pub async fn run_chain_worker_until_shutdown(
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(ChainReceiptPollerHandler::new(
+            chain_services.clone(),
+        )))
+        .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(LicenseChainSyncHandler::new(
             chain_services.clone(),
         )))
         .map_err(anyhow::Error::msg)?;

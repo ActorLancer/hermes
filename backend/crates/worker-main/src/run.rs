@@ -51,7 +51,8 @@ use crate::{
     chain::{
         ChainAnchorJobCreatorHandler, ChainAutomationExecutorHandler,
         ChainAutomationSchedulerHandler, ChainEventIndexerHandler, ChainHandlerServices,
-        ChainReceiptPollerHandler, ChainTransactionSubmitterHandler, MerkleBatchBuilderHandler,
+        ChainReceiptPollerHandler, ChainTransactionSubmitterHandler, LicenseChainSyncHandler,
+        MerkleBatchBuilderHandler,
     },
     license_handler::LicenseIssuerHandler,
     metering::{MeteringEvent, MeteringExporter, NoopMeteringExporter, OpenMeterExporter},
@@ -949,6 +950,11 @@ fn build_handler_registry_state(
             )))
             .map_err(anyhow::Error::msg)?;
         registry
+            .register(Arc::new(LicenseChainSyncHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
             .register(Arc::new(ChainEventIndexerHandler::new(
                 chain_services.clone(),
             )))
@@ -1229,8 +1235,9 @@ mod tests {
 
     use super::{
         ChainAnchorJobCreatorHandler, ChainHandlerServices, ChainReceiptPollerHandler,
-        ChainTransactionSubmitterHandler, HandlerRegistry, MerkleBatchBuilderHandler, WorkerRole,
-        default_consumers, default_event_subjects, select_consumer_names,
+        ChainTransactionSubmitterHandler, HandlerRegistry, LicenseChainSyncHandler,
+        MerkleBatchBuilderHandler, WorkerRole, default_consumers, default_event_subjects,
+        select_consumer_names,
     };
 
     #[test]
@@ -1380,6 +1387,9 @@ mod tests {
             .register(Arc::new(ChainReceiptPollerHandler::new(chain.clone())))
             .expect("register receipt poller");
         registry
+            .register(Arc::new(LicenseChainSyncHandler::new(chain.clone())))
+            .expect("register license sync");
+        registry
             .register(Arc::new(MerkleBatchBuilderHandler::new(chain.clone())))
             .expect("register merkle builder");
 
@@ -1411,19 +1421,31 @@ mod tests {
             registry
                 .find_by_subject("hermes.dev.license.chain_sync_requested.v1")
                 .len(),
-            0
+            1
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.license.chain_submitted.v1")
+                .len(),
+            1
         );
         assert_eq!(
             registry
                 .find_by_subject("hermes.dev.license.chain_synced.v1")
                 .len(),
-            0
+            1
         );
         assert_eq!(
             registry
                 .find_by_subject("hermes.dev.license.chain_failed.v1")
                 .len(),
-            0
+            1
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.license.chain_reorged.v1")
+                .len(),
+            1
         );
         assert_eq!(
             registry

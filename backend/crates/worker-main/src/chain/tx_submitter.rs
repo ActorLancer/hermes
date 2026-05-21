@@ -212,6 +212,21 @@ impl EventHandler for ChainTransactionSubmitterHandler {
                     )
                     .await
                     .map_err(|e| HandlerError::Transient(e.to_string()))?;
+                self.services
+                    .emit_chain_outbox(
+                        "license.chain_submitted.v1",
+                        "license",
+                        Some(license_id),
+                        json!({
+                            "license_id": license_id,
+                            "proof_id": proof.id,
+                            "anchor_id": job.anchor_id,
+                            "job_id": job.id,
+                            "tx_hash": tx_hash,
+                            "chain_status": "submitted",
+                        }),
+                    )
+                    .await?;
             }
 
             self.services
