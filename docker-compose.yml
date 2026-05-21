@@ -331,22 +331,23 @@ services:
         image: ghcr.io/foundry-rs/foundry:latest
         container_name: dtp-anvil
         restart: unless-stopped
-        entrypoint: []
-        command: >
-            anvil --host 0.0.0.0 --port 8545 --chain-id 31337
-            # anvil --host 0.0.0.0 --port 8545 --chain-id ${ANVIL_CHAIN_ID:-31337}
+        env_file:
+            - ./backend/.env
+        entrypoint:
+            - /bin/sh
+            - -lc
+            - exec anvil --host 0.0.0.0 --port 8545 --chain-id "$${ANVIL_CHAIN_ID}" --mnemonic "$${ANVIL_MNEMONIC}"
         healthcheck:
             test:
                 [
                     "CMD-SHELL",
-                    "cast chain-id --rpc-url http://127.0.0.1:8545 | grep -q '^31337$'",
+                    "cast chain-id --rpc-url http://127.0.0.1:8545 | grep -q \"^$${ANVIL_CHAIN_ID}$$\"",
                 ]
             interval: 10s # Check every 10 seconds
             timeout: 5s # Timeout after 5 seconds
             retries: 10 # Retry up to 10 times
         ports:
-            - "8545:8545"
-            # - "${ANVIL_HOST_PORT:-8545}:8545"
+            - "${ANVIL_HOST_PORT:-8545}:8545"
         volumes:
             # 目前不会自动让 Anvil 状态持久化
             # anvil --host 0.0.0.0 --port 8545 --chain-id 31337 --state /data/anvil-state.json
@@ -362,19 +363,23 @@ services:
         depends_on:
             anvil:
                 condition: service_healthy
-        working_dir: /workspace/contracts # 容器工作目录
+        env_file:
+            - ./backend/.env
+        working_dir: /workspace
         entrypoint: ["/bin/sh", "-lc"]
-        command: # 运行部署脚本，并广播交易到 Anvil
-            - >
-                forge build &&
-                forge script script/DeployLocal.s.sol --rpc-url http://anvil:8545 --broadcast
+        command:
+            - /workspace/scripts/deploy-local-contracts.sh
+        environment:
+            ANVIL_RPC_URL: http://anvil:8545
+            FOUNDRY_SOLC_PATH: /home/foundry/.local/share/svm/0.8.25/solc-0.8.25
         volumes: # 将本地的 contracts 目录挂载到容器的 /workspace 目录
             - ./:/workspace
+            - ${HOME}/.local/share/svm:/home/foundry/.local/share/svm:ro
         networks:
             - dtp-net
 
     chain-worker:
-        image: rust:1.88-bookworm
+        image: rust:1.95-bookworm
         container_name: dtp-chain-worker
         profiles: ["chain"]
         restart: unless-stopped
@@ -385,18 +390,36 @@ services:
                 condition: service_healthy
             nats:
                 condition: service_healthy
+            mailpit:
+                condition: service_started
+            minio:
+                condition: service_healthy
+            presidio-analyzer:
+                condition: service_healthy
+            presidio-anonymizer:
+                condition: service_healthy
+            lakekeeper:
+                condition: service_healthy
+            clickhouse:
+                condition: service_healthy
             anvil:
                 condition: service_healthy
         working_dir: /workspace/backend
+        env_file:
+            - ./backend/.env
         environment:
             APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
             APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
             APP__NATS__URL: nats://nats:4222
-            CHAIN_ANCHOR_ENABLED: "true"
-            CHAIN_ANCHOR_DEFAULT_NETWORK: anvil_local
-            CHAIN_ANCHOR_WALLET_ADDRESS: ${CHAIN_ANCHOR_WALLET_ADDRESS:-0x0000000000000000000000000000000000000000}
-            CHAIN_ANCHOR_PRIVATE_KEY_ENV: ${CHAIN_ANCHOR_PRIVATE_KEY_ENV:-CHAIN_ANCHOR_PRIVATE_KEY}
-            CHAIN_CONTRACT_REGISTRY: ${CHAIN_CONTRACT_REGISTRY:-0x0000000000000000000000000000000000000000}
+            APP__CHAIN_ANCHOR__NETWORKS__ANVIL_LOCAL__RPC_URL: http://anvil:8545
+            APP__MAIL__MAILPIT__SMTP_HOST: mailpit
+            APP__MAIL__MAILPIT__HTTP_BASE_URL: http://mailpit:8025
+            APP__STORAGE__S3__ENDPOINT: http://minio:9000
+            APP__PII__ANALYZER_URL: http://presidio-analyzer:3000
+            APP__PII__ANONYMIZER_URL: http://presidio-anonymizer:3000
+            APP__LAKEHOUSE__LAKEKEEPER_CATALOG_URL: http://lakekeeper:8181/catalog
+            APP__LAKEHOUSE__LAKEKEEPER_MANAGEMENT_URL: http://lakekeeper:8181/management
+            APP__LAKEHOUSE__CLICKHOUSE_URL: http://clickhouse:8123
         command: ["cargo", "run", "-p", "worker-chain"]
         volumes:
             - ./:/workspace

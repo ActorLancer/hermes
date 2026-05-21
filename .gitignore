@@ -9,6 +9,10 @@ dist/
 build/
 
 .env
+backend/.env
+backend/.env.sh
+backend/config/102-chain-contracts.generated.toml
+contracts/deployments/local-31337.latest.json
 
 /.idea
 /.vscode
@@ -28,3 +32,4 @@ CLAUDE.md
 contracts/out/
 contracts/lib/
 contracts/cache/
+contracts/broadcast/DeployLocal.s.sol/31337/

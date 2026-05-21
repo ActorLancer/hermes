@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)
+BACKEND_ENV_FILE="${REPO_DIR}/backend/.env"
+BACKEND_ENV_EXAMPLE="${REPO_DIR}/backend/.env.example"
+BEGIN_MARKER="# >>> HERMES CHAIN WALLETS BEGIN >>>"
+END_MARKER="# <<< HERMES CHAIN WALLETS END <<<"
+
+ANVIL_MNEMONIC_DEFAULT="test test test test test test test test test test test junk"
+ANVIL_CHAIN_ID_VALUE="${ANVIL_CHAIN_ID:-31337}"
+ANVIL_HOST_PORT_VALUE="${ANVIL_HOST_PORT:-8545}"
+ANVIL_RPC_URL_VALUE="${ANVIL_RPC_URL:-http://127.0.0.1:${ANVIL_HOST_PORT_VALUE}}"
+ANVIL_MNEMONIC_VALUE="${ANVIL_MNEMONIC:-${ANVIL_MNEMONIC_DEFAULT}}"
+
+require_tool() {
+    local tool="$1"
+    command -v "${tool}" >/dev/null 2>&1 || {
+        echo "missing required tool: ${tool}" >&2
+        exit 1
+    }
+}
+
+ensure_backend_env_file() {
+    if [[ -f "${BACKEND_ENV_FILE}" ]]; then
+        return
+    fi
+    if [[ ! -f "${BACKEND_ENV_EXAMPLE}" ]]; then
+        echo "missing env example file: ${BACKEND_ENV_EXAMPLE}" >&2
+        exit 1
+    fi
+    cp "${BACKEND_ENV_EXAMPLE}" "${BACKEND_ENV_FILE}"
+}
+
+replace_managed_block() {
+    local file="$1"
+    local begin="$2"
+    local end="$3"
+    local replacement="$4"
+    local tmp_file
+    tmp_file=$(mktemp)
+
+    awk -v begin_marker="${begin}" -v end_marker="${end}" '
+      $0 == begin_marker { skip = 1; next }
+      $0 == end_marker { skip = 0; next }
+      skip != 1 { print }
+    ' "${file}" > "${tmp_file}"
+
+    {
+        printf "\n%s\n" "${begin}"
+        cat "${replacement}"
+        printf "%s\n" "${end}"
+    } >> "${tmp_file}"
+
+    mv "${tmp_file}" "${file}"
+}
+
+derive_private_key() {
+    local index="$1"
+    cast wallet private-key --mnemonic "${ANVIL_MNEMONIC_VALUE}" --mnemonic-index "${index}" \
+        | tail -n1 \
+        | tr -d '\r'
+}
+
+private_key_to_address() {
+    local private_key="$1"
+    cast wallet address --private-key "${private_key}" \
+        | tail -n1 \
+        | tr -d '\r'
+}
+
+hash_with_sha256() {
+    local input="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "${input}" | sha256sum | awk '{print $1}'
+        return
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        printf '%s' "${input}" | shasum -a 256 | awk '{print $1}'
+        return
+    fi
+    echo "missing required tool: sha256sum or shasum" >&2
+    exit 1
+}
+
+require_tool cast
+ensure_backend_env_file
+
+deployer_private_key=$(derive_private_key 0)
+anchor_private_key=$(derive_private_key 1)
+automation_private_key=$(derive_private_key 2)
+
+deployer_address=$(private_key_to_address "${deployer_private_key}")
+anchor_address=$(private_key_to_address "${anchor_private_key}")
+automation_address=$(private_key_to_address "${automation_private_key}")
+
+salt_seed="hermes|chain|${ANVIL_CHAIN_ID_VALUE}|${ANVIL_MNEMONIC_VALUE}"
+salt_root_key=$(hash_with_sha256 "${salt_seed}|root")
+salt_asset=$(hash_with_sha256 "${salt_seed}|asset")
+salt_version=$(hash_with_sha256 "${salt_seed}|version")
+salt_quality=$(hash_with_sha256 "${salt_seed}|quality")
+salt_license=$(hash_with_sha256 "${salt_seed}|license")
+salt_grant=$(hash_with_sha256 "${salt_seed}|grant")
+salt_delivery=$(hash_with_sha256 "${salt_seed}|delivery")
+salt_usage=$(hash_with_sha256 "${salt_seed}|usage")
+salt_audit=$(hash_with_sha256 "${salt_seed}|audit")
+
+managed_block=$(mktemp)
+cat > "${managed_block}" <<EOF
+ANVIL_MNEMONIC="${ANVIL_MNEMONIC_VALUE}"
+ANVIL_CHAIN_ID=${ANVIL_CHAIN_ID_VALUE}
+ANVIL_HOST_PORT=${ANVIL_HOST_PORT_VALUE}
+ANVIL_RPC_URL=${ANVIL_RPC_URL_VALUE}
+CHAIN_DEPLOYER_PRIVATE_KEY=${deployer_private_key}
+CHAIN_DEPLOYER_WALLET_ADDRESS=${deployer_address}
+CHAIN_ANCHOR_PRIVATE_KEY=${anchor_private_key}
+CHAIN_ANCHOR_WALLET_ADDRESS=${anchor_address}
+CHAIN_AUTOMATION_PRIVATE_KEY=${automation_private_key}
+CHAIN_AUTOMATION_WALLET_ADDRESS=${automation_address}
+CHAIN_ADMIN=${deployer_address}
+CHAIN_CONTRACT_VERSION=phase9-local-v1
+CHAIN_SALT_ROOT_KEY=${salt_root_key}
+CHAIN_SALT_ASSET=${salt_asset}
+CHAIN_SALT_VERSION=${salt_version}
+CHAIN_SALT_QUALITY=${salt_quality}
+CHAIN_SALT_LICENSE=${salt_license}
+CHAIN_SALT_GRANT=${salt_grant}
+CHAIN_SALT_DELIVERY=${salt_delivery}
+CHAIN_SALT_USAGE=${salt_usage}
+CHAIN_SALT_AUDIT=${salt_audit}
+APP__CHAIN_ANCHOR__ENABLED=true
+APP__CHAIN_ANCHOR__DEFAULT_NETWORK=anvil_local
+APP__CHAIN_ANCHOR__NETWORKS__ANVIL_LOCAL__CHAIN_ID=${ANVIL_CHAIN_ID_VALUE}
+APP__CHAIN_ANCHOR__NETWORKS__ANVIL_LOCAL__RPC_URL=${ANVIL_RPC_URL_VALUE}
+APP__CHAIN_ANCHOR__NETWORKS__ANVIL_LOCAL__FINALITY_CONFIRMATIONS=1
+EOF
+
+replace_managed_block "${BACKEND_ENV_FILE}" "${BEGIN_MARKER}" "${END_MARKER}" "${managed_block}"
+rm -f "${managed_block}"
+
+echo "chain env written: ${BACKEND_ENV_FILE}"
+echo "deployer=${deployer_address}"
+echo "anchor=${anchor_address}"
+echo "automation=${automation_address}"

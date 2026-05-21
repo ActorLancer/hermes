@@ -19,6 +19,12 @@ ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-2756865549@qq.com}"
 RUN_TAG="${RUN_TAG:-$(date +%s%N)}"
 PROXY_PUBLIC_PREFIX="${PROXY_PUBLIC_PREFIX:-/proxy/${RUN_TAG}}"
+if [[ -z "${MOCK_PROXY_PORT:-}" ]]; then
+  MOCK_PROXY_PORT="$((20000 + (RUN_TAG % 10000)))"
+fi
+MOCK_PROXY_BASE_URL="${MOCK_PROXY_BASE_URL:-http://127.0.0.1:${MOCK_PROXY_PORT}}"
+MOCK_PROXY_SCRIPT="/tmp/hermes_proxy_mock_${RUN_TAG}.py"
+MOCK_PROXY_PID_FILE="/tmp/hermes_proxy_mock_${RUN_TAG}.pid"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
@@ -41,6 +47,106 @@ pass() { echo -e "${GREEN}[OK]${NC}   $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
 step() { echo; echo "== $1 =="; }
+
+start_proxy_mock_server() {
+  command -v python3 >/dev/null 2>&1 || fail "python3 required for proxy mock server"
+  cat >"${MOCK_PROXY_SCRIPT}" <<'PY'
+import json
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _write_json(self, status, payload):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(length) if length > 0 else b""
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/anything/get":
+            qs = {k: v[-1] if isinstance(v, list) and v else "" for k, v in parse_qs(parsed.query).items()}
+            headers = {k: v for k, v in self.headers.items()}
+            self._write_json(200, {"args": qs, "headers": headers, "method": "GET", "path": parsed.path})
+            return
+        if parsed.path == "/status/500":
+            self._write_json(500, {"error": "mock provider 500"})
+            return
+        if parsed.path == "/bytes/4096":
+            blob = b"x" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+            return
+        self._write_json(404, {"error": "not found", "path": parsed.path})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        body = self._read_body()
+        headers = {k: v for k, v in self.headers.items()}
+        parsed_json = None
+        if body:
+            try:
+                parsed_json = json.loads(body.decode("utf-8"))
+            except Exception:
+                parsed_json = None
+
+        if parsed.path == "/anything/post":
+            self._write_json(200, {"json": parsed_json, "data": body.decode("utf-8", "replace"), "headers": headers, "method": "POST"})
+            return
+        if parsed.path == "/delay/12":
+            time.sleep(12)
+            self._write_json(200, {"json": parsed_json, "delay": 12, "headers": headers})
+            return
+        self._write_json(404, {"error": "not found", "path": parsed.path})
+
+    def log_message(self, format, *args):
+        return
+
+if __name__ == "__main__":
+    import sys
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 19091
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.serve_forever()
+PY
+
+  python3 "${MOCK_PROXY_SCRIPT}" "${MOCK_PROXY_PORT}" >/tmp/hermes_proxy_mock_${RUN_TAG}.log 2>&1 &
+  echo $! > "${MOCK_PROXY_PID_FILE}"
+
+  local i
+  for i in $(seq 1 30); do
+    if curl --noproxy '*' -sS "${MOCK_PROXY_BASE_URL}/anything/get?q=ping" >/dev/null 2>&1; then
+      pass "proxy mock server ready at ${MOCK_PROXY_BASE_URL}"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "proxy mock server not ready: ${MOCK_PROXY_BASE_URL}"
+}
+
+cleanup_proxy_mock_server() {
+  if [[ -f "${MOCK_PROXY_PID_FILE}" ]]; then
+    local pid
+    pid="$(cat "${MOCK_PROXY_PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${pid}" ]]; then
+      kill "${pid}" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f "${MOCK_PROXY_PID_FILE}" "${MOCK_PROXY_SCRIPT}"
+}
+
+trap cleanup_proxy_mock_server EXIT
 
 request() {
   local method="$1" path="$2" data="${3:-}" auth="${4:-}" extra_header="${5:-}"
@@ -318,6 +424,7 @@ assert_status "$(status_of "$create_plan")" 200 "create proxy sales plan" "$(bod
 sales_plan_id="$(body_of "$create_plan" | jq -r '.id')"
 
 step "5) configure proxy provider/endpoints + activate/publish"
+start_proxy_mock_server
 
 ek_get="p75_proxy_get_$(date +%s)"
 ek_post="p75_proxy_post_$(date +%s)"
@@ -325,7 +432,7 @@ ek_err="p75_proxy_err_$(date +%s)"
 ek_slow="p75_proxy_slow_$(date +%s)"
 ek_big="p75_proxy_big_$(date +%s)"
 
-provider_resp="$(request POST /api/v1/seller/access/providers "$(jq -n --arg aid "$asset_id" '{asset_id:$aid,provider_mode:"proxy",name:"p75-proxy-provider",base_url:"https://httpbin.org",auth_type:"none"}')" "$SELLER_TOKEN")"
+provider_resp="$(request POST /api/v1/seller/access/providers "$(jq -n --arg aid "$asset_id" --arg base "$MOCK_PROXY_BASE_URL" '{asset_id:$aid,provider_mode:"proxy",name:"p75-proxy-provider",base_url:$base,auth_type:"none"}')" "$SELLER_TOKEN")"
 assert_status "$(status_of "$provider_resp")" 200 "create proxy provider connection" "$(body_of "$provider_resp")"
 provider_id="$(body_of "$provider_resp" | jq -r '.id')"
 

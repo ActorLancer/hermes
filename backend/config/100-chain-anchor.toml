@@ -1,6 +1,7 @@
 [chain_anchor]
 enabled = true
-default_network = "anvil_local" // 网络配置
+# default_network selects the configured network key below.
+default_network = "anvil_local"
 worker_id_prefix = "chain-worker"
 poll_interval_ms = 1000
 job_lock_seconds = 60
