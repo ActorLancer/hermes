@@ -69,11 +69,13 @@ jobs:
       - name: Script syntax checks
         run: |
           bash -n backend/tests/scripts/license_access_proxy_e2e.sh
+          bash -n backend/tests/scripts/gateway_profile_smoke.sh
           bash -n backend/tests/scripts/phase75_full_chain_real_email_e2e.sh
           bash -n backend/tests/scripts/phase9_acceptance_driver.sh
           bash -n backend/tests/scripts/phase9_worker_chain_runtime_e2e.sh
           bash -n backend/tests/scripts/phase9_chain_privacy_attack_checks.sh
           bash -n scripts/deploy-local-contracts.sh
+          bash -n scripts/check-gateway-config-drift.sh
 
       - name: M4 runtime preflight
         run: |

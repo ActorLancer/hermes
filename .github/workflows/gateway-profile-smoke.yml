@@ -1,0 +1,41 @@
+name: gateway-profile-smoke
+
+on:
+  pull_request:
+    paths:
+      - "docker-compose.yml"
+      - "infra/docker/apisix/**"
+      - "scripts/check-gateway-config-drift.sh"
+      - "backend/tests/scripts/gateway_profile_smoke.sh"
+      - "backend/config/83-gateway.toml"
+      - "backend/.env"
+      - ".github/workflows/gateway-profile-smoke.yml"
+  push:
+    branches: ["main", "master"]
+    paths:
+      - "docker-compose.yml"
+      - "infra/docker/apisix/**"
+      - "scripts/check-gateway-config-drift.sh"
+      - "backend/tests/scripts/gateway_profile_smoke.sh"
+      - "backend/config/83-gateway.toml"
+      - "backend/.env"
+      - ".github/workflows/gateway-profile-smoke.yml"
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Script syntax checks
+        run: |
+          bash -n scripts/check-gateway-config-drift.sh
+          bash -n backend/tests/scripts/gateway_profile_smoke.sh
+
+      - name: Start gateway profile and run smoke
+        run: |
+          bash backend/tests/scripts/gateway_profile_smoke.sh
