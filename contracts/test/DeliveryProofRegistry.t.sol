@@ -10,6 +10,7 @@ contract DeliveryProofRegistryTest is Test {
 
     address private admin = address(131);
     address private anchor = address(132);
+    address private stranger = address(133);
 
     function setUp() public {
         vm.startPrank(admin);
@@ -32,5 +33,30 @@ contract DeliveryProofRegistryTest is Test {
         vm.prank(anchor);
         vm.expectRevert();
         registry.anchorDownloadProof(session, _hash("grant"), _hash("asset"), _hash("version"), _hash("file"), 123);
+    }
+
+    function testUnauthorizedAnchorFails() public {
+        vm.prank(stranger);
+        vm.expectRevert();
+        registry.anchorDownloadProof(
+            _hash("session-unauth"), _hash("grant"), _hash("asset"), _hash("version"), _hash("file"), 123
+        );
+    }
+
+    function testPauseBlocksAnchor() public {
+        vm.prank(admin);
+        registry.pause();
+
+        vm.prank(anchor);
+        vm.expectRevert();
+        registry.anchorDownloadProof(
+            _hash("session-paused"), _hash("grant"), _hash("asset"), _hash("version"), _hash("file"), 123
+        );
+    }
+
+    function testZeroHashValidationFails() public {
+        vm.prank(anchor);
+        vm.expectRevert();
+        registry.anchorDownloadProof(bytes32(0), _hash("grant"), _hash("asset"), _hash("version"), _hash("file"), 123);
     }
 }

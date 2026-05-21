@@ -43,4 +43,17 @@ contract QualityProfileRegistryTest is Test {
         vm.expectRevert();
         registry.anchorQualityProfile(_hash("asset"), _hash("version"), _hash("report"), _hash("profile"), 101);
     }
+
+    function testScoreUpperBoundaryAccepted() public {
+        bytes32 asset = _hash("asset-upper");
+        bytes32 version = _hash("version-upper");
+        bytes32 profile = _hash("profile-upper");
+        bytes32 uid = keccak256(abi.encode(asset, version, profile));
+
+        vm.prank(anchor);
+        registry.anchorQualityProfile(asset, version, _hash("report-upper"), profile, 100);
+
+        QualityProfileRegistry.QualityProfileProof memory proof = registry.getQualityProfileProof(uid);
+        assertEq(proof.score, 100);
+    }
 }

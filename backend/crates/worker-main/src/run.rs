@@ -1409,6 +1409,24 @@ mod tests {
         );
         assert_eq!(
             registry
+                .find_by_subject("hermes.dev.license.chain_sync_requested.v1")
+                .len(),
+            0
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.license.chain_synced.v1")
+                .len(),
+            0
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.license.chain_failed.v1")
+                .len(),
+            0
+        );
+        assert_eq!(
+            registry
                 .find_by_subject("hermes.dev.usage.recorded.v1")
                 .len(),
             1

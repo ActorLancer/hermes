@@ -64,4 +64,22 @@ contract HermesContractRegistryTest is Test {
         vm.expectRevert();
         registry.registerContract(VERSION_REGISTRY, address(0x1234), "1.0.0");
     }
+
+    function testRegisterContractUpdatePathReplacesExistingRecord() public {
+        vm.prank(operator);
+        registry.registerContract(VERSION_REGISTRY, address(0x1234), "1.0.0");
+
+        vm.expectEmit(true, true, false, true);
+        emit HermesContractRegistry.ContractRegistered(
+            VERSION_REGISTRY, address(0x5678), "1.1.0", true, uint64(block.timestamp)
+        );
+
+        vm.prank(operator);
+        registry.registerContract(VERSION_REGISTRY, address(0x5678), "1.1.0");
+
+        (address addr, string memory version, bool active) = registry.getContract(VERSION_REGISTRY);
+        assertEq(addr, address(0x5678));
+        assertEq(version, "1.1.0");
+        assertTrue(active);
+    }
 }

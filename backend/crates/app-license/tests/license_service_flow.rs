@@ -1,5 +1,6 @@
 use app_license::{AppLicenseError, LicenseService, OrderPaidEvent};
 use hmac::{Hmac, Mac};
+use infra_chain_postgres::{ChainPostgresRepository, CreateLicenseProofInput};
 use infra_config::AppConfig;
 use infra_db::{connect_database, run_migrations};
 use infra_redis::{RedisState, connect_redis};
@@ -7,7 +8,7 @@ use secrecy::ExposeSecret;
 use serde::Serialize;
 use serial_test::serial;
 use sha2::Sha256;
-use sqlx::{Error as SqlxError, PgPool};
+use sqlx::{Error as SqlxError, PgPool, Row};
 use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -951,6 +952,141 @@ async fn license_event_type_enum_includes_chain_values() {
     assert!(labels.contains(&"license_chain_sync_requested".to_string()));
     assert!(labels.contains(&"license_chain_synced".to_string()));
     assert!(labels.contains(&"license_chain_failed".to_string()));
+}
+
+#[tokio::test]
+#[serial]
+async fn license_chain_projection_is_driven_by_proof_status_updates() {
+    let (pool, _service, cfg) = setup().await;
+    let repo = ChainPostgresRepository::new(pool.clone());
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(1000)).await;
+    let source_event_id = Uuid::now_v7();
+    let license_service = LicenseService::new(
+        pool.clone(),
+        None,
+        cfg.nats.environment.clone(),
+        cfg.license.clone(),
+    );
+    license_service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id,
+            event_id: source_event_id,
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let license_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM licenses WHERE order_item_id = $1 LIMIT 1")
+            .bind(seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch license id");
+
+    let proof_id = repo
+        .create_license_proof(&CreateLicenseProofInput {
+            license_id,
+            subject_version: 1,
+            proof_type: "license_issued".to_string(),
+            proof_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            payload_hash: "0x2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+            idempotency_key: format!("test-proof:{license_id}"),
+        })
+        .await
+        .expect("create license proof");
+
+    let row = sqlx::query(
+        "SELECT current_chain_proof_id, chain_status::text AS chain_status FROM licenses WHERE id=$1",
+    )
+    .bind(license_id)
+    .fetch_one(&pool)
+    .await
+    .expect("select pending projection");
+    assert_eq!(
+        row.get::<Option<Uuid>, _>("current_chain_proof_id"),
+        Some(proof_id)
+    );
+    assert_eq!(row.get::<String, _>("chain_status"), "pending");
+
+    repo.mark_proof_submitted(
+        proof_id,
+        31337,
+        "0x0000000000000000000000000000000000000001",
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .await
+    .expect("mark proof submitted");
+
+    let row = sqlx::query("SELECT chain_status::text AS chain_status FROM licenses WHERE id=$1")
+        .bind(license_id)
+        .fetch_one(&pool)
+        .await
+        .expect("select submitted projection");
+    assert_eq!(row.get::<String, _>("chain_status"), "submitted");
+
+    repo.mark_proof_confirmed(
+        proof_id,
+        123,
+        Some("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        1,
+    )
+    .await
+    .expect("mark proof confirmed");
+
+    let row = sqlx::query("SELECT chain_status::text AS chain_status FROM licenses WHERE id=$1")
+        .bind(license_id)
+        .fetch_one(&pool)
+        .await
+        .expect("select confirmed projection");
+    assert_eq!(row.get::<String, _>("chain_status"), "confirmed");
+
+    let failed_seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(1000)).await;
+    let failed_source_event_id = Uuid::now_v7();
+    license_service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: failed_source_event_id,
+            event_id: failed_source_event_id,
+            order_id: failed_seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(failed_seeded.buyer_id),
+        })
+        .await
+        .expect("issue failed-branch license");
+    let failed_license_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM licenses WHERE order_item_id = $1 LIMIT 1")
+            .bind(failed_seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch failed-branch license id");
+    let failed_proof_id = repo
+        .create_license_proof(&CreateLicenseProofInput {
+            license_id: failed_license_id,
+            subject_version: 1,
+            proof_type: "license_issued".to_string(),
+            proof_hash: "0x3333333333333333333333333333333333333333333333333333333333333333"
+                .to_string(),
+            payload_hash: "0x4444444444444444444444444444444444444444444444444444444444444444"
+                .to_string(),
+            idempotency_key: format!("test-proof-failed:{failed_license_id}"),
+        })
+        .await
+        .expect("create failed proof");
+    repo.mark_proof_failed(failed_proof_id, "reverted", "reverted")
+        .await
+        .expect("mark proof failed");
+
+    let row = sqlx::query("SELECT chain_status::text AS chain_status FROM licenses WHERE id=$1")
+        .bind(failed_license_id)
+        .fetch_one(&pool)
+        .await
+        .expect("select failed projection");
+    assert_eq!(row.get::<String, _>("chain_status"), "failed");
 }
 
 #[tokio::test]

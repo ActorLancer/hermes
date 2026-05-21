@@ -40,4 +40,5 @@ urlencoding.workspace = true
 tokio.workspace = true
 infra-config = { path = "../infra-config" }
 infra-db = { path = "../infra-db" }
+infra-chain-postgres = { path = "../infra-chain-postgres" }
 serial_test = "3.2.0"

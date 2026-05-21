@@ -1,10 +1,11 @@
 use alloy::{
     network::TransactionBuilder,
     primitives::{Address, B256, Bytes, U256},
-    providers::{Provider, ProviderBuilder},
+    providers::{DynProvider, Provider, ProviderBuilder},
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
 };
+use once_cell::sync::OnceCell;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -46,6 +47,7 @@ pub struct AlloyEvmClient {
     expected_chain_id: u64,
     http: reqwest::Client,
     anchor_private_key: SecretString,
+    wallet_provider: OnceCell<DynProvider>,
 }
 
 impl AlloyEvmClient {
@@ -55,7 +57,26 @@ impl AlloyEvmClient {
             expected_chain_id: config.chain_id,
             http: reqwest::Client::new(),
             anchor_private_key: config.anchor_private_key,
+            wallet_provider: OnceCell::new(),
         }
+    }
+
+    fn wallet_provider(&self) -> Result<&DynProvider, EvmClientError> {
+        self.wallet_provider.get_or_try_init(|| {
+            let signer: PrivateKeySigner = self
+                .anchor_private_key
+                .expose_secret()
+                .parse()
+                .map_err(|e| EvmClientError::Rpc(format!("invalid anchor private key: {e}")))?;
+            let rpc_url = self
+                .rpc_url
+                .parse()
+                .map_err(|e| EvmClientError::Rpc(format!("invalid rpc url: {e}")))?;
+            Ok(ProviderBuilder::new()
+                .wallet(signer)
+                .connect_http(rpc_url)
+                .erased())
+        })
     }
 
     pub async fn get_chain_id(&self) -> Result<u64, EvmClientError> {
@@ -91,16 +112,7 @@ impl AlloyEvmClient {
         &self,
         req: &EvmWriteRequest,
     ) -> Result<EvmSubmissionResult, EvmClientError> {
-        let signer: PrivateKeySigner = self
-            .anchor_private_key
-            .expose_secret()
-            .parse()
-            .map_err(|e| EvmClientError::Rpc(format!("invalid anchor private key: {e}")))?;
-        let rpc_url = self
-            .rpc_url
-            .parse()
-            .map_err(|e| EvmClientError::Rpc(format!("invalid rpc url: {e}")))?;
-        let provider = ProviderBuilder::new().wallet(signer).connect_http(rpc_url);
+        let provider = self.wallet_provider()?;
 
         let mut tx = TransactionRequest::default()
             .with_from(req.from)

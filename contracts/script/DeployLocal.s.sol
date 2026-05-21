@@ -15,29 +15,67 @@ import {ContractAutomationExecutor} from "../src/ContractAutomationExecutor.sol"
 import {DisputeEvidenceRegistry} from "../src/DisputeEvidenceRegistry.sol";
 
 contract DeployLocal is Script {
-    function run() external {
-        uint256 deployerPk = vm.envUint("CHAIN_DEPLOYER_PRIVATE_KEY");
-        address admin = vm.envOr("CHAIN_ADMIN", vm.addr(deployerPk));
-        address anchorWallet = vm.envAddress("CHAIN_ANCHOR_WALLET_ADDRESS");
-        address automationWallet = vm.envAddress("CHAIN_AUTOMATION_WALLET_ADDRESS");
-        string memory contractVersion = vm.envOr("CHAIN_CONTRACT_VERSION", string("phase9-local-v1"));
+    struct DeployConfig {
+        uint256 deployerPk;
+        address admin;
+        address anchorWallet;
+        address automationWallet;
+        string contractVersion;
+    }
 
-        vm.startBroadcast(deployerPk);
+    struct DeployedContracts {
+        address registry;
+        address dataAssetCertificate;
+        address dataVersionRegistry;
+        address qualityProfileRegistry;
+        address licenseProofRegistry;
+        address accessGrantProofRegistry;
+        address deliveryProofRegistry;
+        address usageMerkleAnchor;
+        address automationExecutor;
+        address disputeEvidenceRegistry;
+    }
 
-        HermesContractRegistry registry = new HermesContractRegistry(admin);
-        DataAssetCertificate assetCertificate = new DataAssetCertificate(admin);
-        DataVersionRegistry dataVersionRegistry = new DataVersionRegistry(admin);
-        QualityProfileRegistry qualityProfileRegistry = new QualityProfileRegistry(admin);
-        LicenseProofRegistry licenseProofRegistry = new LicenseProofRegistry(admin);
-        AccessGrantProofRegistry grantProofRegistry = new AccessGrantProofRegistry(admin);
-        DeliveryProofRegistry deliveryProofRegistry = new DeliveryProofRegistry(admin);
-        UsageMerkleAnchor usageMerkleAnchor = new UsageMerkleAnchor(admin);
-        ContractAutomationExecutor automationExecutor = new ContractAutomationExecutor(admin);
-        DisputeEvidenceRegistry disputeRegistry = new DisputeEvidenceRegistry(admin);
+    function run() external virtual {
+        DeployConfig memory config = _loadDeployConfig("phase9-local-v1");
+
+        vm.startBroadcast(config.deployerPk);
+        DeployedContracts memory deployed = _deployContracts(config);
+        vm.stopBroadcast();
+
+        _logDeployment(deployed);
+    }
+
+    function _loadDeployConfig(string memory defaultVersion)
+        internal
+        view
+        returns (DeployConfig memory config)
+    {
+        config.deployerPk = vm.envUint("CHAIN_DEPLOYER_PRIVATE_KEY");
+        config.admin = vm.envOr("CHAIN_ADMIN", vm.addr(config.deployerPk));
+        config.anchorWallet = vm.envAddress("CHAIN_ANCHOR_WALLET_ADDRESS");
+        config.automationWallet = vm.envAddress("CHAIN_AUTOMATION_WALLET_ADDRESS");
+        config.contractVersion = vm.envOr("CHAIN_CONTRACT_VERSION", defaultVersion);
+    }
+
+    function _deployContracts(DeployConfig memory config)
+        internal
+        returns (DeployedContracts memory deployed)
+    {
+        HermesContractRegistry registry = new HermesContractRegistry(config.admin);
+        DataAssetCertificate assetCertificate = new DataAssetCertificate(config.admin);
+        DataVersionRegistry dataVersionRegistry = new DataVersionRegistry(config.admin);
+        QualityProfileRegistry qualityProfileRegistry = new QualityProfileRegistry(config.admin);
+        LicenseProofRegistry licenseProofRegistry = new LicenseProofRegistry(config.admin);
+        AccessGrantProofRegistry grantProofRegistry = new AccessGrantProofRegistry(config.admin);
+        DeliveryProofRegistry deliveryProofRegistry = new DeliveryProofRegistry(config.admin);
+        UsageMerkleAnchor usageMerkleAnchor = new UsageMerkleAnchor(config.admin);
+        ContractAutomationExecutor automationExecutor = new ContractAutomationExecutor(config.admin);
+        DisputeEvidenceRegistry disputeRegistry = new DisputeEvidenceRegistry(config.admin);
 
         grantAnchorRoles(
-            admin,
-            anchorWallet,
+            config.admin,
+            config.anchorWallet,
             assetCertificate,
             dataVersionRegistry,
             qualityProfileRegistry,
@@ -47,10 +85,10 @@ contract DeployLocal is Script {
             usageMerkleAnchor,
             disputeRegistry
         );
-        grantAutomationRoles(admin, automationWallet, automationExecutor);
+        grantAutomationRoles(config.admin, config.automationWallet, automationExecutor);
         registerContracts(
             registry,
-            contractVersion,
+            config.contractVersion,
             assetCertificate,
             dataVersionRegistry,
             qualityProfileRegistry,
@@ -62,18 +100,29 @@ contract DeployLocal is Script {
             disputeRegistry
         );
 
-        vm.stopBroadcast();
+        deployed.registry = address(registry);
+        deployed.dataAssetCertificate = address(assetCertificate);
+        deployed.dataVersionRegistry = address(dataVersionRegistry);
+        deployed.qualityProfileRegistry = address(qualityProfileRegistry);
+        deployed.licenseProofRegistry = address(licenseProofRegistry);
+        deployed.accessGrantProofRegistry = address(grantProofRegistry);
+        deployed.deliveryProofRegistry = address(deliveryProofRegistry);
+        deployed.usageMerkleAnchor = address(usageMerkleAnchor);
+        deployed.automationExecutor = address(automationExecutor);
+        deployed.disputeEvidenceRegistry = address(disputeRegistry);
+    }
 
-        console2.log("HermesContractRegistry", address(registry));
-        console2.log("DataAssetCertificate", address(assetCertificate));
-        console2.log("DataVersionRegistry", address(dataVersionRegistry));
-        console2.log("QualityProfileRegistry", address(qualityProfileRegistry));
-        console2.log("LicenseProofRegistry", address(licenseProofRegistry));
-        console2.log("AccessGrantProofRegistry", address(grantProofRegistry));
-        console2.log("DeliveryProofRegistry", address(deliveryProofRegistry));
-        console2.log("UsageMerkleAnchor", address(usageMerkleAnchor));
-        console2.log("ContractAutomationExecutor", address(automationExecutor));
-        console2.log("DisputeEvidenceRegistry", address(disputeRegistry));
+    function _logDeployment(DeployedContracts memory deployed) internal pure {
+        console2.log("HermesContractRegistry", deployed.registry);
+        console2.log("DataAssetCertificate", deployed.dataAssetCertificate);
+        console2.log("DataVersionRegistry", deployed.dataVersionRegistry);
+        console2.log("QualityProfileRegistry", deployed.qualityProfileRegistry);
+        console2.log("LicenseProofRegistry", deployed.licenseProofRegistry);
+        console2.log("AccessGrantProofRegistry", deployed.accessGrantProofRegistry);
+        console2.log("DeliveryProofRegistry", deployed.deliveryProofRegistry);
+        console2.log("UsageMerkleAnchor", deployed.usageMerkleAnchor);
+        console2.log("ContractAutomationExecutor", deployed.automationExecutor);
+        console2.log("DisputeEvidenceRegistry", deployed.disputeEvidenceRegistry);
     }
 
     function grantAnchorRoles(

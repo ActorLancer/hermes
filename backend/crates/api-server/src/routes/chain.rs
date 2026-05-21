@@ -305,7 +305,7 @@ pub async fn get_asset_chain_proof(
     headers: HeaderMap,
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
-    check_public_chain_proof_rate_limit(&state, &headers, "asset").await?;
+    check_public_chain_proof_rate_limit(&state, &headers, "asset", &asset_id.to_string()).await?;
     let proof = query_chain_proof(&state, "asset", asset_id, Some("data_asset"), false).await?;
     Ok(Json(proof))
 }
@@ -316,7 +316,13 @@ pub async fn get_version_chain_proof(
     headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
-    check_public_chain_proof_rate_limit(&state, &headers, "version").await?;
+    check_public_chain_proof_rate_limit(
+        &state,
+        &headers,
+        "version",
+        &format!("{asset_id}:{version_id}"),
+    )
+    .await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM data_asset_versions WHERE id=$1 AND asset_id=$2",
@@ -347,7 +353,13 @@ pub async fn get_quality_chain_proof(
     headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
-    check_public_chain_proof_rate_limit(&state, &headers, "quality").await?;
+    check_public_chain_proof_rate_limit(
+        &state,
+        &headers,
+        "quality",
+        &format!("{asset_id}:{version_id}"),
+    )
+    .await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM data_asset_versions WHERE id=$1 AND asset_id=$2",
@@ -1117,6 +1129,11 @@ fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
 }
 
 fn extract_client_ip(headers: &HeaderMap) -> String {
+    let from_cf = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let from_xff = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -1128,19 +1145,45 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    from_xff.or(from_xri).unwrap_or("unknown").to_string()
+    from_cf
+        .or(from_xff)
+        .or(from_xri)
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn extract_client_fingerprint(headers: &HeaderMap) -> String {
+    let ip = extract_client_ip(headers);
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unknown");
+    format!("{ip}:{user_agent}")
+}
+
+fn public_chain_proof_rate_limit_key(
+    endpoint: &str,
+    resource_key: &str,
+    headers: &HeaderMap,
+) -> String {
+    format!(
+        "rate:chain_proof:public:{endpoint}:{resource_key}:{}",
+        extract_client_fingerprint(headers)
+    )
 }
 
 async fn check_public_chain_proof_rate_limit(
     state: &AppState,
     headers: &HeaderMap,
     endpoint: &str,
+    resource_key: &str,
 ) -> Result<(), ApiError> {
     let Some(redis) = &state.redis else {
         return Ok(());
     };
-    let ip = extract_client_ip(headers);
-    let key = format!("rate:chain_proof:public:{endpoint}:{ip}");
+    let key = public_chain_proof_rate_limit_key(endpoint, resource_key, headers);
     let current = redis
         .incr_with_ttl(&key, Duration::from_secs(60))
         .await
@@ -1193,4 +1236,38 @@ fn row_to_json(row: &sqlx::postgres::PgRow) -> Value {
 
 fn rows_to_json(rows: Vec<sqlx::postgres::PgRow>) -> Vec<Value> {
     rows.iter().map(row_to_json).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_ip_prefers_proxy_headers_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "203.0.113.9".parse().expect("header"));
+        assert_eq!(extract_client_ip(&headers), "203.0.113.9");
+
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.7, 203.0.113.10".parse().expect("header"),
+        );
+        assert_eq!(extract_client_ip(&headers), "198.51.100.7");
+
+        headers.insert("cf-connecting-ip", "192.0.2.8".parse().expect("header"));
+        assert_eq!(extract_client_ip(&headers), "192.0.2.8");
+    }
+
+    #[test]
+    fn public_chain_rate_limit_key_includes_resource_and_fingerprint() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "192.0.2.8".parse().expect("header"));
+        headers.insert("user-agent", "Mozilla/5.0".parse().expect("header"));
+
+        let key = public_chain_proof_rate_limit_key("asset", "asset-123", &headers);
+        assert_eq!(
+            key,
+            "rate:chain_proof:public:asset:asset-123:192.0.2.8:Mozilla/5.0"
+        );
+    }
 }

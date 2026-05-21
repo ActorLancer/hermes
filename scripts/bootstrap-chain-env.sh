@@ -40,7 +40,7 @@ ensure_backend_env_file() {
     fi
     cp "${BACKEND_ENV_EXAMPLE}" "${BACKEND_ENV_FILE}"
 }
-
+# 替换 .env 中的托管区块
 replace_managed_block() {
     local file="$1"
     local begin="$2"
@@ -80,6 +80,7 @@ private_key_to_address() {
         | tr -d '\r'
 }
 
+# 生成确定性 Hash Salt
 # 使用 SHA256 哈希函数，如果系统上有 sha256sum 或 shasum 工具，则使用它们来计算输入字符串的哈希值
 hash_with_sha256() {
     local input="$1"
@@ -117,6 +118,7 @@ salt_delivery=$(hash_with_sha256 "${salt_seed}|delivery")
 salt_usage=$(hash_with_sha256 "${salt_seed}|usage")
 salt_audit=$(hash_with_sha256 "${salt_seed}|audit")
 
+# 生成要写入 .env 的内容
 managed_block=$(mktemp)
 cat > "${managed_block}" <<EOF
 ANVIL_MNEMONIC="${ANVIL_MNEMONIC_VALUE}"

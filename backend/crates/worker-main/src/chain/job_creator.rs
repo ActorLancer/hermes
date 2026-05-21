@@ -160,31 +160,37 @@ impl EventHandler for ChainAnchorJobCreatorHandler {
                     .await
                     .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
-                if plan.anchor_type == "license"
-                    && let Ok(proof_id) = self
-                        .services
-                        .repo
-                        .create_license_proof(&CreateLicenseProofInput {
-                            license_id: plan.subject_id,
-                            subject_version: 1,
-                            proof_type: "license_issued".to_string(),
-                            proof_hash: job_payload
-                                .get("payload_hash")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            payload_hash: job_payload
-                                .get("payload_hash")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            idempotency_key: format!(
-                                "proof:license:{}:{}",
-                                event.event_id, plan.subject_id
-                            ),
-                        })
-                        .await
-                {
+                let proof_id = if plan.anchor_type == "license" {
+                    Some(
+                        self.services
+                            .repo
+                            .create_license_proof(&CreateLicenseProofInput {
+                                license_id: plan.subject_id,
+                                subject_version: 1,
+                                proof_type: "license_issued".to_string(),
+                                proof_hash: job_payload
+                                    .get("payload_hash")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                payload_hash: job_payload
+                                    .get("payload_hash")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                idempotency_key: format!(
+                                    "proof:license:{}:{}",
+                                    event.event_id, plan.subject_id
+                                ),
+                            })
+                            .await
+                            .map_err(|e| HandlerError::Transient(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(proof_id) = proof_id {
                     self.services
                         .emit_chain_outbox(
                             "license.chain_sync_requested.v1",
