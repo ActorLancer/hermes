@@ -9,6 +9,7 @@ use app_payment::PaymentService;
 use infra_config::AppConfig;
 use infra_db::DbState;
 use infra_redis::RedisState;
+use ipnet::IpNet;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,6 +22,7 @@ pub struct AppState {
     pub marketplace_service: Option<Arc<MarketplaceService>>,
     pub payment_service: Option<Arc<PaymentService>>,
     pub license_service: Option<Arc<LicenseService>>,
+    pub trusted_proxy_cidrs: Arc<Vec<IpNet>>,
 }
 
 impl AppState {
@@ -31,6 +33,12 @@ impl AppState {
         auth_service: AuthService,
         authz_service: DefaultAuthorizationService,
     ) -> Self {
+        let trusted_proxy_cidrs = config
+            .http
+            .trusted_proxy_cidrs
+            .iter()
+            .filter_map(|cidr| cidr.parse::<IpNet>().ok())
+            .collect::<Vec<_>>();
         Self {
             config: Arc::new(config),
             db: Arc::new(db),
@@ -41,6 +49,7 @@ impl AppState {
             marketplace_service: None,
             payment_service: None,
             license_service: None,
+            trusted_proxy_cidrs: Arc::new(trusted_proxy_cidrs),
         }
     }
 

@@ -10,6 +10,7 @@ use std::{
 };
 
 use config::{Config, ConfigBuilder, Environment, File};
+use ipnet::IpNet;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
@@ -96,6 +97,8 @@ impl AppConfig {
             .set_default("http.frontend_base_url", "http://localhost:3000")
             .map_err(ConfigError::Build)?
             .set_default("http.cors_allowed_origins", vec!["http://localhost:3000"])
+            .map_err(ConfigError::Build)?
+            .set_default("http.trusted_proxy_cidrs", Vec::<String>::new())
             .map_err(ConfigError::Build)?
             .set_default("http.openapi_auto_export", true)
             .map_err(ConfigError::Build)?
@@ -1760,6 +1763,20 @@ impl AppConfig {
                 });
             }
         }
+        for (idx, cidr) in self.http.trusted_proxy_cidrs.iter().enumerate() {
+            if cidr.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "http.trusted_proxy_cidrs",
+                    reason: format!("cidr at index {idx} is empty"),
+                });
+            }
+            if cidr.parse::<IpNet>().is_err() {
+                return Err(ConfigError::Validation {
+                    field: "http.trusted_proxy_cidrs",
+                    reason: format!("cidr at index {idx} is invalid: {cidr}"),
+                });
+            }
+        }
         require_non_empty("http.openapi_output_dir", &self.http.openapi_output_dir)?;
         require_non_empty("pii.provider", &self.pii.provider)?;
         require_non_empty("pii.analyzer_url", &self.pii.analyzer_url)?;
@@ -2525,6 +2542,29 @@ mod tests {
         let err = load_from_overrides(&[("http.host", "not-an-ip")]).expect_err("invalid ip");
         match err {
             ConfigError::Deserialize(_) => {}
+            other => panic!("unexpected error type: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fails_for_invalid_trusted_proxy_cidr() {
+        let base = AppConfig::base_builder().expect("base builder");
+        let settings = base
+            .add_source(File::from_str(TEST_SECRETS_TOML, FileFormat::Toml))
+            .add_source(File::from_str(
+                r#"
+                [http]
+                trusted_proxy_cidrs = ["bad-cidr"]
+                "#,
+                FileFormat::Toml,
+            ))
+            .build()
+            .expect("settings should build");
+        let err = AppConfig::from_settings(settings).expect_err("invalid cidr should fail");
+        match err {
+            ConfigError::Validation { field, .. } => {
+                assert_eq!(field, "http.trusted_proxy_cidrs");
+            }
             other => panic!("unexpected error type: {other:?}"),
         }
     }

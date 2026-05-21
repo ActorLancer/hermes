@@ -114,10 +114,11 @@ run_step "10_build_phase75_binaries" "cd '$ROOT_DIR' && CARGO_TARGET_DIR='$PHASE
 run_step "11_phase75_phase9_e2e" "cd '$SCRIPT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' bash ./phase75_full_chain_real_email_e2e.sh" "cd '$ROOT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' cargo build -p cli -p worker-chain" 2
 run_step "12_phase9_db_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_anchor_db_checks.sh"
 run_step "13_phase9_public_proof_api" "cd '$SCRIPT_DIR' && bash ./phase9_chain_proof_public_api.sh"
-run_step "14_phase9_zero_fallback_audit" "cd '$SCRIPT_DIR' && bash ./phase9_chain_zero_fallback_audit.sh"
-run_step "15_phase9_event_consistency" "cd '$SCRIPT_DIR' && bash ./phase9_chain_event_consistency.sh"
-run_step "16_phase9_contract_cache_checks" "cd '$SCRIPT_DIR' && set -a && source ../../.env && set +a && bash ./phase9_chain_contract_cache_checks.sh"
-run_step "17_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
+run_step "14_phase9_rate_limit_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_rate_limit_checks.sh"
+run_step "15_phase9_zero_fallback_audit" "cd '$SCRIPT_DIR' && bash ./phase9_chain_zero_fallback_audit.sh"
+run_step "16_phase9_event_consistency" "cd '$SCRIPT_DIR' && bash ./phase9_chain_event_consistency.sh"
+run_step "17_phase9_contract_cache_checks" "cd '$SCRIPT_DIR' && set -a && source ../../.env && set +a && bash ./phase9_chain_contract_cache_checks.sh"
+run_step "18_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
 
 {
   echo
@@ -149,9 +150,10 @@ ${begin_marker}
   - ${LOG_DIR}/11_phase75_phase9_e2e.log
   - ${LOG_DIR}/12_phase9_db_checks.log
   - ${LOG_DIR}/13_phase9_public_proof_api.log
-  - ${LOG_DIR}/14_phase9_zero_fallback_audit.log
-  - ${LOG_DIR}/15_phase9_event_consistency.log
-  - ${LOG_DIR}/16_phase9_contract_cache_checks.log
+  - ${LOG_DIR}/14_phase9_rate_limit_checks.log
+  - ${LOG_DIR}/15_phase9_zero_fallback_audit.log
+  - ${LOG_DIR}/16_phase9_event_consistency.log
+  - ${LOG_DIR}/17_phase9_contract_cache_checks.log
 ${end_marker}
 EOF2
 

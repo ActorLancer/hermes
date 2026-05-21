@@ -1,14 +1,18 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
 };
 use infra_chain_merkle::MerkleProofVerifier;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Column, Row};
-use std::time::Duration;
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -117,6 +121,27 @@ pub struct VerifyProofResponse {
     pub valid: bool,
     pub reason: Option<String>,
     pub metadata: Value,
+}
+
+const RATE_LIMIT_WINDOW_SECONDS: u64 = 60;
+const PUBLIC_PROOF_LIMIT_TRUSTED: i64 = 120;
+const PUBLIC_PROOF_LIMIT_WEAK: i64 = 40;
+const PUBLIC_PROOF_RESOURCE_LIMIT: i64 = 480;
+const BUYER_PROOF_USER_LIMIT: i64 = 180;
+const ADMIN_VERIFY_USER_LIMIT: i64 = 120;
+const RATE_LIMIT_PENALTY_SECONDS: u64 = 30;
+const RATE_LIMIT_PENALTY_THRESHOLD: i64 = 3;
+
+#[derive(Debug, Clone)]
+enum ClientIdentityKind {
+    TrustedIp,
+    WeakFingerprint,
+}
+
+#[derive(Debug, Clone)]
+struct ClientIdentity {
+    key: String,
+    kind: ClientIdentityKind,
 }
 
 fn sqlx_pool(state: &AppState) -> Result<&sqlx::PgPool, ApiError> {
@@ -303,9 +328,17 @@ async fn query_chain_proof(
 pub async fn get_asset_chain_proof(
     State(state): State<AppState>,
     headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
-    check_public_chain_proof_rate_limit(&state, &headers, "asset", &asset_id.to_string()).await?;
+    check_public_chain_proof_rate_limit(
+        &state,
+        &headers,
+        Some(&connect_info),
+        "asset",
+        &asset_id.to_string(),
+    )
+    .await?;
     let proof = query_chain_proof(&state, "asset", asset_id, Some("data_asset"), false).await?;
     Ok(Json(proof))
 }
@@ -314,11 +347,13 @@ pub async fn get_asset_chain_proof(
 pub async fn get_version_chain_proof(
     State(state): State<AppState>,
     headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
     check_public_chain_proof_rate_limit(
         &state,
         &headers,
+        Some(&connect_info),
         "version",
         &format!("{asset_id}:{version_id}"),
     )
@@ -351,11 +386,13 @@ pub async fn get_version_chain_proof(
 pub async fn get_quality_chain_proof(
     State(state): State<AppState>,
     headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
     check_public_chain_proof_rate_limit(
         &state,
         &headers,
+        Some(&connect_info),
         "quality",
         &format!("{asset_id}:{version_id}"),
     )
@@ -387,9 +424,20 @@ pub async fn get_quality_chain_proof(
 #[utoipa::path(get, path = "/api/v1/me/licenses/{license_id}/chain-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("license_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_my_license_chain_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
     BuyerUser(user): BuyerUser,
     Path(license_id): Path<Uuid>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
+    check_buyer_chain_proof_rate_limit(
+        &state,
+        &headers,
+        Some(&connect_info),
+        "license",
+        &license_id.to_string(),
+        user.user_id,
+    )
+    .await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM licenses WHERE id=$1 AND buyer_id=$2",
@@ -410,9 +458,20 @@ pub async fn get_my_license_chain_proof(
 #[utoipa::path(get, path = "/api/v1/me/access-grants/{grant_id}/chain-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("grant_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_my_grant_chain_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
     BuyerUser(user): BuyerUser,
     Path(grant_id): Path<Uuid>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
+    check_buyer_chain_proof_rate_limit(
+        &state,
+        &headers,
+        Some(&connect_info),
+        "grant",
+        &grant_id.to_string(),
+        user.user_id,
+    )
+    .await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM access_grants WHERE id=$1 AND buyer_id=$2",
@@ -434,9 +493,20 @@ pub async fn get_my_grant_chain_proof(
 #[utoipa::path(get, path = "/api/v1/me/downloads/{session_id}/chain-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("session_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_my_download_chain_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
     BuyerUser(user): BuyerUser,
     Path(session_id): Path<Uuid>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
+    check_buyer_chain_proof_rate_limit(
+        &state,
+        &headers,
+        Some(&connect_info),
+        "download",
+        &session_id.to_string(),
+        user.user_id,
+    )
+    .await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM delivery_download_sessions WHERE id=$1 AND buyer_id=$2",
@@ -1052,9 +1122,12 @@ pub async fn admin_list_events(
 #[utoipa::path(post, path = "/api/v1/admin/chain/proofs/verify", tag = "admin-chain", security(("bearerAuth" = [])), request_body = VerifyProofRequest, responses((status = 200, body = VerifyProofResponse)))]
 pub async fn admin_verify_proof(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
+    AdminUser(admin): AdminUser,
     Json(req): Json<VerifyProofRequest>,
 ) -> Result<Json<VerifyProofResponse>, ApiError> {
+    check_admin_verify_rate_limit(&state, &headers, Some(&connect_info), admin.user_id).await?;
     let mode = req.mode.to_ascii_lowercase();
     match mode.as_str() {
         "anchor" => {
@@ -1226,69 +1299,252 @@ fn validate_abi_json(abi_json: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    let from_cf = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let from_xff = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let from_xri = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    from_cf
-        .or(from_xff)
-        .or(from_xri)
-        .unwrap_or("unknown")
-        .to_string()
-}
-
-fn extract_client_fingerprint(headers: &HeaderMap) -> String {
-    let ip = extract_client_ip(headers);
-    let user_agent = headers
+fn user_agent_from_headers(headers: &HeaderMap) -> &str {
+    headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .unwrap_or("unknown");
-    format!("{ip}:{user_agent}")
+        .unwrap_or("unknown")
 }
 
-fn public_chain_proof_rate_limit_key(
+fn parse_ip_from_header(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<IpAddr>().ok())
+}
+
+fn parse_first_ip_from_xff(headers: &HeaderMap) -> Option<IpAddr> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<IpAddr>().ok())
+}
+
+fn proxy_ip_from_connect_info(connect_info: Option<&ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
+    connect_info.map(|ConnectInfo(addr)| addr.ip())
+}
+
+fn is_trusted_proxy(ip: IpAddr, cidrs: &[IpNet]) -> bool {
+    cidrs.iter().any(|net| net.contains(&ip))
+}
+
+fn client_identity(
+    trusted_proxy_cidrs: &[IpNet],
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+) -> ClientIdentity {
+    let user_agent = user_agent_from_headers(headers);
+    let proxy_ip = proxy_ip_from_connect_info(connect_info);
+    let trusted_proxy = proxy_ip
+        .map(|ip| is_trusted_proxy(ip, trusted_proxy_cidrs))
+        .unwrap_or(false);
+
+    if trusted_proxy {
+        let forwarded_ip = parse_ip_from_header(headers, "cf-connecting-ip")
+            .or_else(|| parse_first_ip_from_xff(headers))
+            .or_else(|| parse_ip_from_header(headers, "x-real-ip"));
+        if let Some(ip) = forwarded_ip {
+            return ClientIdentity {
+                key: ip.to_string(),
+                kind: ClientIdentityKind::TrustedIp,
+            };
+        }
+    }
+
+    let proxy_key = proxy_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    ClientIdentity {
+        key: format!("{proxy_key}:{user_agent}"),
+        kind: ClientIdentityKind::WeakFingerprint,
+    }
+}
+
+fn public_chain_proof_fingerprint_key(
     endpoint: &str,
     resource_key: &str,
-    headers: &HeaderMap,
+    identity_key: &str,
 ) -> String {
-    format!(
-        "rate:chain_proof:public:{endpoint}:{resource_key}:{}",
-        extract_client_fingerprint(headers)
-    )
+    format!("rate:chain_proof:public:fingerprint:{endpoint}:{resource_key}:{identity_key}")
+}
+
+fn public_chain_proof_resource_key(endpoint: &str, resource_key: &str) -> String {
+    format!("rate:chain_proof:public:resource:{endpoint}:{resource_key}")
+}
+
+fn buyer_chain_proof_user_key(endpoint: &str, resource_key: &str, user_id: Uuid) -> String {
+    format!("rate:chain_proof:buyer:user:{endpoint}:{resource_key}:{user_id}")
+}
+
+fn admin_verify_user_key(user_id: Uuid) -> String {
+    format!("rate:chain_proof:admin:verify:user:{user_id}")
+}
+
+fn penalty_key(base_key: &str) -> String {
+    format!("rate:penalty:{base_key}")
+}
+
+fn now_millis() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+async fn consume_sliding_window(
+    state: &AppState,
+    key: &str,
+    limit: i64,
+) -> Result<(bool, u64), ApiError> {
+    let Some(redis) = &state.redis else {
+        return Ok((true, 0));
+    };
+
+    let penalty = redis
+        .get_string(&penalty_key(key))
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+    if penalty.is_some() {
+        return Ok((false, RATE_LIMIT_PENALTY_SECONDS));
+    }
+
+    let window = Duration::from_secs(RATE_LIMIT_WINDOW_SECONDS);
+    let (allowed, current, retry_after) = redis
+        .sliding_window_allow(
+            key,
+            window,
+            limit,
+            now_millis(),
+            &format!("{}-{}", Uuid::now_v7(), now_millis()),
+        )
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+
+    if !allowed {
+        let hit = redis
+            .incr_with_ttl(
+                &penalty_key(key),
+                Duration::from_secs(RATE_LIMIT_PENALTY_SECONDS),
+            )
+            .await
+            .map_err(|_| ApiError::InternalServerError)?;
+        if hit >= RATE_LIMIT_PENALTY_THRESHOLD {
+            let _ = redis
+                .set_nx_ex(
+                    &penalty_key(key),
+                    "1",
+                    Duration::from_secs(RATE_LIMIT_PENALTY_SECONDS),
+                )
+                .await
+                .map_err(|_| ApiError::InternalServerError)?;
+        }
+    } else if current <= (limit / 2).max(1) {
+        let _ = redis.del(&penalty_key(key)).await;
+    }
+
+    Ok((allowed, retry_after))
 }
 
 async fn check_public_chain_proof_rate_limit(
     state: &AppState,
     headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
     endpoint: &str,
     resource_key: &str,
 ) -> Result<(), ApiError> {
-    let Some(redis) = &state.redis else {
-        return Ok(());
+    let identity = client_identity(&state.trusted_proxy_cidrs, headers, connect_info);
+    let per_client_limit = match identity.kind {
+        ClientIdentityKind::TrustedIp => PUBLIC_PROOF_LIMIT_TRUSTED,
+        ClientIdentityKind::WeakFingerprint => PUBLIC_PROOF_LIMIT_WEAK,
     };
-    let key = public_chain_proof_rate_limit_key(endpoint, resource_key, headers);
-    let current = redis
-        .incr_with_ttl(&key, Duration::from_secs(60))
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
-    if current > 120 {
-        return Err(ApiError::too_many_requests(
+
+    let fingerprint_key =
+        public_chain_proof_fingerprint_key(endpoint, resource_key, identity.key.as_str());
+    let resource_key = public_chain_proof_resource_key(endpoint, resource_key);
+
+    let (client_allowed, client_retry) =
+        consume_sliding_window(state, &fingerprint_key, per_client_limit).await?;
+    let (resource_allowed, resource_retry) =
+        consume_sliding_window(state, &resource_key, PUBLIC_PROOF_RESOURCE_LIMIT).await?;
+
+    if !client_allowed || !resource_allowed {
+        let retry_after = client_retry.max(resource_retry).max(1);
+        return Err(ApiError::too_many_requests_retry_after(
             "public chain proof rate limited, retry later",
+            retry_after,
+        ));
+    }
+    Ok(())
+}
+
+async fn check_buyer_chain_proof_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+    endpoint: &str,
+    resource_key: &str,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let identity = client_identity(&state.trusted_proxy_cidrs, headers, connect_info);
+    let per_client_limit = match identity.kind {
+        ClientIdentityKind::TrustedIp => PUBLIC_PROOF_LIMIT_TRUSTED,
+        ClientIdentityKind::WeakFingerprint => PUBLIC_PROOF_LIMIT_WEAK,
+    };
+
+    let user_key = buyer_chain_proof_user_key(endpoint, resource_key, user_id);
+    let fingerprint_key =
+        public_chain_proof_fingerprint_key(endpoint, resource_key, identity.key.as_str());
+
+    let (user_allowed, user_retry) =
+        consume_sliding_window(state, &user_key, BUYER_PROOF_USER_LIMIT).await?;
+    let (client_allowed, client_retry) =
+        consume_sliding_window(state, &fingerprint_key, per_client_limit).await?;
+
+    if !user_allowed || !client_allowed {
+        let retry_after = user_retry.max(client_retry).max(1);
+        return Err(ApiError::too_many_requests_retry_after(
+            "buyer chain proof rate limited, retry later",
+            retry_after,
+        ));
+    }
+
+    Ok(())
+}
+
+async fn check_admin_verify_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let identity = client_identity(&state.trusted_proxy_cidrs, headers, connect_info);
+    let per_client_limit = match identity.kind {
+        ClientIdentityKind::TrustedIp => PUBLIC_PROOF_LIMIT_TRUSTED,
+        ClientIdentityKind::WeakFingerprint => PUBLIC_PROOF_LIMIT_WEAK,
+    };
+
+    let user_key = admin_verify_user_key(user_id);
+    let client_key = format!("rate:chain_proof:admin:verify:client:{}", identity.key);
+
+    let (user_allowed, user_retry) =
+        consume_sliding_window(state, &user_key, ADMIN_VERIFY_USER_LIMIT).await?;
+    let (client_allowed, client_retry) =
+        consume_sliding_window(state, &client_key, per_client_limit).await?;
+
+    if !user_allowed || !client_allowed {
+        let retry_after = user_retry.max(client_retry).max(1);
+        return Err(ApiError::too_many_requests_retry_after(
+            "admin proof verification rate limited, retry later",
+            retry_after,
         ));
     }
     Ok(())
@@ -1339,33 +1595,52 @@ fn rows_to_json(rows: Vec<sqlx::postgres::PgRow>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[test]
-    fn client_ip_prefers_proxy_headers_in_order() {
+    fn client_identity_uses_forwarded_ip_only_for_trusted_proxy() {
+        let trusted = vec![IpNet::from_str("10.0.0.0/24").expect("cidr")];
         let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", "203.0.113.9".parse().expect("header"));
-        assert_eq!(extract_client_ip(&headers), "203.0.113.9");
-
-        headers.insert(
-            "x-forwarded-for",
-            "198.51.100.7, 203.0.113.10".parse().expect("header"),
-        );
-        assert_eq!(extract_client_ip(&headers), "198.51.100.7");
-
+        headers.insert("user-agent", "Mozilla/5.0".parse().expect("header"));
         headers.insert("cf-connecting-ip", "192.0.2.8".parse().expect("header"));
-        assert_eq!(extract_client_ip(&headers), "192.0.2.8");
+        let trusted_proxy = ConnectInfo(
+            "10.0.0.8:8080"
+                .parse::<SocketAddr>()
+                .expect("socket addr should parse"),
+        );
+        let identity = client_identity(&trusted, &headers, Some(&trusted_proxy));
+        assert!(matches!(identity.kind, ClientIdentityKind::TrustedIp));
+        assert_eq!(identity.key, "192.0.2.8");
+
+        let untrusted_proxy = ConnectInfo(
+            "172.16.0.5:8080"
+                .parse::<SocketAddr>()
+                .expect("socket addr should parse"),
+        );
+        let identity = client_identity(&trusted, &headers, Some(&untrusted_proxy));
+        assert!(matches!(identity.kind, ClientIdentityKind::WeakFingerprint));
+        assert_eq!(identity.key, "172.16.0.5:Mozilla/5.0");
     }
 
     #[test]
-    fn public_chain_rate_limit_key_includes_resource_and_fingerprint() {
-        let mut headers = HeaderMap::new();
-        headers.insert("cf-connecting-ip", "192.0.2.8".parse().expect("header"));
-        headers.insert("user-agent", "Mozilla/5.0".parse().expect("header"));
-
-        let key = public_chain_proof_rate_limit_key("asset", "asset-123", &headers);
+    fn public_chain_rate_limit_key_includes_resource_and_identity() {
+        let key = public_chain_proof_fingerprint_key("asset", "asset-123", "192.0.2.8");
         assert_eq!(
             key,
-            "rate:chain_proof:public:asset:asset-123:192.0.2.8:Mozilla/5.0"
+            "rate:chain_proof:public:fingerprint:asset:asset-123:192.0.2.8"
+        );
+    }
+
+    #[test]
+    fn buyer_and_admin_rate_limit_keys_are_stable() {
+        let user_id = Uuid::nil();
+        assert_eq!(
+            buyer_chain_proof_user_key("license", "abc", user_id),
+            "rate:chain_proof:buyer:user:license:abc:00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            admin_verify_user_key(user_id),
+            "rate:chain_proof:admin:verify:user:00000000-0000-0000-0000-000000000000"
         );
     }
 }

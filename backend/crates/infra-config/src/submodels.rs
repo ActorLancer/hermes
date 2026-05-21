@@ -27,6 +27,7 @@ pub struct HttpConfig {
     pub port: u16,
     pub frontend_base_url: String,
     pub cors_allowed_origins: Vec<String>,
+    pub trusted_proxy_cidrs: Vec<String>,
     pub openapi_auto_export: bool,
     pub openapi_output_dir: String,
 }

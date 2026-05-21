@@ -180,6 +180,72 @@ impl RedisState {
         Ok((allowed == 1, remaining))
     }
 
+    // 基于 ZSET 的滑动窗口限流。返回 (allowed, current_count, retry_after_seconds)。
+    pub async fn sliding_window_allow(
+        &self,
+        key: &str,
+        window: Duration,
+        limit: i64,
+        now_millis: i64,
+        member: &str,
+    ) -> Result<(bool, i64, u64), InfraRedisError> {
+        if limit <= 0 {
+            return Ok((false, 0, window.as_secs().max(1)));
+        }
+
+        let window_millis = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+        let window_secs = i64::try_from(window.as_secs()).unwrap_or(i64::MAX).max(1);
+        let mut conn = self.get_conn().await?;
+        let k = self.prefixed_key(key);
+        let script = redis::Script::new(
+            r#"
+            local limit = tonumber(ARGV[1])
+            local now_ms = tonumber(ARGV[2])
+            local window_ms = tonumber(ARGV[3])
+            local window_secs = tonumber(ARGV[4])
+            local member = ARGV[5]
+
+            local min_score = now_ms - window_ms
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', min_score)
+
+            local current = tonumber(redis.call('ZCARD', KEYS[1]))
+            if current >= limit then
+              local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+              local retry_ms = window_ms
+              if oldest[2] ~= nil then
+                retry_ms = (tonumber(oldest[2]) + window_ms) - now_ms
+              end
+              if retry_ms < 1 then retry_ms = 1 end
+              local retry_secs = math.floor((retry_ms + 999) / 1000)
+              redis.call('EXPIRE', KEYS[1], window_secs)
+              return {0, current, retry_secs}
+            end
+
+            redis.call('ZADD', KEYS[1], now_ms, member)
+            current = tonumber(redis.call('ZCARD', KEYS[1]))
+            redis.call('EXPIRE', KEYS[1], window_secs)
+            return {1, current, 0}
+            "#,
+        );
+
+        let (allowed, current_count, retry_after_seconds): (i64, i64, i64) = script
+            .key(k)
+            .arg(limit)
+            .arg(now_millis)
+            .arg(window_millis)
+            .arg(window_secs)
+            .arg(member)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(InfraRedisError::from)?;
+
+        Ok((
+            allowed == 1,
+            current_count,
+            u64::try_from(retry_after_seconds.max(0)).unwrap_or(u64::MAX),
+        ))
+    }
+
     // 原子释放一个已预占配额，保证计数不为负数
     pub async fn release_quota_floor_zero(&self, key: &str) -> Result<i64, InfraRedisError> {
         let mut conn = self.get_conn().await?;
@@ -462,6 +528,58 @@ mod tests {
             .parse::<i64>()
             .expect("counter should be integer");
         assert_eq!(actual, 0);
+    }
+
+    #[tokio::test]
+    async fn sliding_window_allow_blocks_when_limit_reached() {
+        let redis = redis_state().await;
+        let key = "test:sliding_window_limit";
+        let _ = redis.del(key).await;
+        let now = 1_700_000_000_000_i64;
+
+        let first = redis
+            .sliding_window_allow(key, Duration::from_secs(60), 2, now, "m1")
+            .await
+            .expect("first should pass");
+        assert_eq!(first, (true, 1, 0));
+
+        let second = redis
+            .sliding_window_allow(key, Duration::from_secs(60), 2, now + 10, "m2")
+            .await
+            .expect("second should pass");
+        assert_eq!(second, (true, 2, 0));
+
+        let third = redis
+            .sliding_window_allow(key, Duration::from_secs(60), 2, now + 11, "m3")
+            .await
+            .expect("third should be limited");
+        assert!(!third.0);
+        assert_eq!(third.1, 2);
+        assert!(third.2 >= 1);
+    }
+
+    #[tokio::test]
+    async fn sliding_window_allow_recovers_after_window_passes() {
+        let redis = redis_state().await;
+        let key = "test:sliding_window_recover";
+        let _ = redis.del(key).await;
+        let now = 1_800_000_000_000_i64;
+
+        redis
+            .sliding_window_allow(key, Duration::from_secs(60), 1, now, "m1")
+            .await
+            .expect("seed should pass");
+        let blocked = redis
+            .sliding_window_allow(key, Duration::from_secs(60), 1, now + 1_000, "m2")
+            .await
+            .expect("second should be limited");
+        assert!(!blocked.0);
+
+        let recovered = redis
+            .sliding_window_allow(key, Duration::from_secs(60), 1, now + 60_001, "m3")
+            .await
+            .expect("after window should pass");
+        assert_eq!(recovered, (true, 1, 0));
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ host = "0.0.0.0"
 port = 8080
 frontend_base_url = "http://localhost:3000"
 cors_allowed_origins = ["http://localhost:3000"]
+trusted_proxy_cidrs = []
 openapi_auto_export = true
 openapi_output_dir = "openapi"
 

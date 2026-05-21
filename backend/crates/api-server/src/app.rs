@@ -249,10 +249,13 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
         .context("failed to bind tcp listener")?;
     info!(address = %addr, "api-server listening");
 
-    serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state))
-        .await
-        .context("axum server exited unexpectedly")?;
+    serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(state))
+    .await
+    .context("axum server exited unexpectedly")?;
 
     Ok(())
 }

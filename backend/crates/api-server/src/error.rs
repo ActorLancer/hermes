@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -45,6 +45,7 @@ pub enum ApiError {
     TooManyRequests {
         message: String,
         details: Option<Value>,
+        retry_after_seconds: Option<u64>,
     },
     InternalServerError,
 }
@@ -96,6 +97,18 @@ impl ApiError {
         Self::TooManyRequests {
             message: message.into(),
             details: None,
+            retry_after_seconds: None,
+        }
+    }
+
+    pub fn too_many_requests_retry_after(
+        message: impl Into<String>,
+        retry_after_seconds: u64,
+    ) -> Self {
+        Self::TooManyRequests {
+            message: message.into(),
+            details: None,
+            retry_after_seconds: Some(retry_after_seconds),
         }
     }
 
@@ -125,9 +138,14 @@ impl ApiError {
                 message,
                 details: Some(details),
             },
-            Self::TooManyRequests { message, .. } => Self::TooManyRequests {
+            Self::TooManyRequests {
+                message,
+                retry_after_seconds,
+                ..
+            } => Self::TooManyRequests {
                 message,
                 details: Some(details),
+                retry_after_seconds,
             },
             Self::InternalServerError => Self::InternalServerError,
         }
@@ -189,6 +207,13 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        let retry_after = match &self {
+            Self::TooManyRequests {
+                retry_after_seconds,
+                ..
+            } => *retry_after_seconds,
+            _ => None,
+        };
         let body = ApiErrorResponse {
             code: self.code().to_string(),
             message: self.message(),
@@ -196,8 +221,13 @@ impl IntoResponse for ApiError {
             request_id: None,
             details: self.details(),
         };
-
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(retry_after_seconds) = retry_after {
+            let value = HeaderValue::from_str(&retry_after_seconds.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1"));
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        response
     }
 }
 
@@ -268,6 +298,20 @@ mod tests {
             "too_many_requests",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_sets_retry_after_header() {
+        let response =
+            ApiError::too_many_requests_retry_after("too many attempts", 37).into_response();
+        assert_eq!(response.status().as_u16(), 429);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("37")
+        );
     }
 
     #[tokio::test]
