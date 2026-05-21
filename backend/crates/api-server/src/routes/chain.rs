@@ -1,12 +1,14 @@
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::HeaderMap,
     routing::{get, post},
 };
 use infra_chain_merkle::MerkleProofVerifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Column, Row};
+use std::time::Duration;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -27,7 +29,7 @@ pub struct ChainProofAnchorDto {
     pub subject_id: Uuid,
     pub status: String,
     pub payload_hash: String,
-    pub subject_uid_hash: String,
+    pub subject_uid_hash: Option<String>,
     pub merkle_root: Option<String>,
     pub manifest_hash: Option<String>,
     pub tx_hash: Option<String>,
@@ -187,6 +189,7 @@ async fn query_chain_proof(
     subject_type: &str,
     subject_id: Uuid,
     anchor_type: Option<&str>,
+    include_subject_uid_hash: bool,
 ) -> Result<ChainProofResponseDto, ApiError> {
     let pool = sqlx_pool(state)?;
 
@@ -273,7 +276,11 @@ async fn query_chain_proof(
             subject_id: row.get("subject_id"),
             status: row.get("status"),
             payload_hash: row.get("payload_hash"),
-            subject_uid_hash: row.get("subject_uid_hash"),
+            subject_uid_hash: if include_subject_uid_hash {
+                Some(row.get("subject_uid_hash"))
+            } else {
+                None
+            },
             merkle_root: row.get("merkle_root"),
             manifest_hash: row.get("manifest_hash"),
             tx_hash: row.get("tx_hash"),
@@ -292,18 +299,24 @@ async fn query_chain_proof(
     })
 }
 
+#[utoipa::path(get, path = "/api/v1/assets/{asset_id}/chain-proof", tag = "chain-proof", params(("asset_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_asset_chain_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(asset_id): Path<Uuid>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
-    let proof = query_chain_proof(&state, "asset", asset_id, Some("data_asset")).await?;
+    check_public_chain_proof_rate_limit(&state, &headers, "asset").await?;
+    let proof = query_chain_proof(&state, "asset", asset_id, Some("data_asset"), false).await?;
     Ok(Json(proof))
 }
 
+#[utoipa::path(get, path = "/api/v1/assets/{asset_id}/versions/{version_id}/chain-proof", tag = "chain-proof", params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_version_chain_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
+    check_public_chain_proof_rate_limit(&state, &headers, "version").await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM data_asset_versions WHERE id=$1 AND asset_id=$2",
@@ -317,15 +330,24 @@ pub async fn get_version_chain_proof(
         return Err(ApiError::not_found("asset version not found"));
     }
 
-    let proof =
-        query_chain_proof(&state, "asset_version", version_id, Some("data_version")).await?;
+    let proof = query_chain_proof(
+        &state,
+        "asset_version",
+        version_id,
+        Some("data_version"),
+        false,
+    )
+    .await?;
     Ok(Json(proof))
 }
 
+#[utoipa::path(get, path = "/api/v1/assets/{asset_id}/versions/{version_id}/quality-chain-proof", tag = "chain-proof", params(("asset_id" = Uuid, Path), ("version_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_quality_chain_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((asset_id, version_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChainProofResponseDto>, ApiError> {
+    check_public_chain_proof_rate_limit(&state, &headers, "quality").await?;
     let pool = sqlx_pool(&state)?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1)::bigint FROM data_asset_versions WHERE id=$1 AND asset_id=$2",
@@ -344,11 +366,13 @@ pub async fn get_quality_chain_proof(
         "asset_quality_report",
         version_id,
         Some("quality_profile"),
+        false,
     )
     .await?;
     Ok(Json(proof))
 }
 
+#[utoipa::path(get, path = "/api/v1/me/licenses/{license_id}/chain-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("license_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_my_license_chain_proof(
     State(state): State<AppState>,
     BuyerUser(user): BuyerUser,
@@ -367,10 +391,11 @@ pub async fn get_my_license_chain_proof(
         return Err(ApiError::not_found("license not found"));
     }
 
-    let proof = query_chain_proof(&state, "license", license_id, Some("license")).await?;
+    let proof = query_chain_proof(&state, "license", license_id, Some("license"), true).await?;
     Ok(Json(proof))
 }
 
+#[utoipa::path(get, path = "/api/v1/me/access-grants/{grant_id}/chain-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("grant_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_my_grant_chain_proof(
     State(state): State<AppState>,
     BuyerUser(user): BuyerUser,
@@ -389,10 +414,12 @@ pub async fn get_my_grant_chain_proof(
         return Err(ApiError::not_found("access grant not found"));
     }
 
-    let proof = query_chain_proof(&state, "access_grant", grant_id, Some("access_grant")).await?;
+    let proof =
+        query_chain_proof(&state, "access_grant", grant_id, Some("access_grant"), true).await?;
     Ok(Json(proof))
 }
 
+#[utoipa::path(get, path = "/api/v1/me/downloads/{session_id}/chain-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("session_id" = Uuid, Path)), responses((status = 200, body = ChainProofResponseDto)))]
 pub async fn get_my_download_chain_proof(
     State(state): State<AppState>,
     BuyerUser(user): BuyerUser,
@@ -416,11 +443,13 @@ pub async fn get_my_download_chain_proof(
         "download_session",
         session_id,
         Some("download_delivery"),
+        true,
     )
     .await?;
     Ok(Json(proof))
 }
 
+#[utoipa::path(get, path = "/api/v1/me/api-usage/{request_id}/merkle-proof", tag = "chain-proof", security(("bearerAuth" = [])), params(("request_id" = String, Path)), responses((status = 200, body = MerkleProofResponseDto)))]
 pub async fn get_my_api_usage_merkle_proof(
     State(state): State<AppState>,
     BuyerUser(user): BuyerUser,
@@ -510,21 +539,33 @@ pub async fn get_my_api_usage_merkle_proof(
     }))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/networks", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
 pub async fn admin_list_networks(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
 ) -> Result<Json<Vec<Value>>, ApiError> {
-    let rows = sqlx::query("SELECT * FROM chain_networks ORDER BY created_at DESC")
-        .fetch_all(sqlx_pool(&state)?)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          id, chain_key, chain_id, name,
+          rpc_url, explorer_base_url, environment, status,
+          finality_confirmations, tx_timeout_seconds,
+          created_at, updated_at
+        FROM chain_networks
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
 
     Ok(Json(rows_to_json(rows)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/chain/networks", tag = "admin-chain", security(("bearerAuth" = [])), request_body = CreateNetworkRequest, responses((status = 200, body = Value)))]
 pub async fn admin_create_network(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Json(req): Json<CreateNetworkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let row = sqlx::query(
@@ -570,20 +611,31 @@ pub async fn admin_create_network(
     Ok(Json(row_to_json(&row)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/contracts", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
 pub async fn admin_list_contracts(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
 ) -> Result<Json<Vec<Value>>, ApiError> {
-    let rows = sqlx::query("SELECT * FROM chain_contracts ORDER BY created_at DESC")
-        .fetch_all(sqlx_pool(&state)?)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          id, contract_key, contract_name, contract_version,
+          abi_json, bytecode_hash, source_hash, compiler_version,
+          status, created_at, updated_at
+        FROM chain_contracts
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
     Ok(Json(rows_to_json(rows)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/chain/contracts/import", tag = "admin-chain", security(("bearerAuth" = [])), request_body = ImportContractRequest, responses((status = 200, body = Value)))]
 pub async fn admin_import_contract(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Json(req): Json<ImportContractRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let row = sqlx::query(
@@ -625,36 +677,62 @@ pub async fn admin_import_contract(
     Ok(Json(row_to_json(&row)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/anchors", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
 pub async fn admin_list_anchors(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * page_size;
 
-    let rows =
-        sqlx::query("SELECT * FROM chain_anchors ORDER BY created_at DESC LIMIT $1 OFFSET $2")
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(sqlx_pool(&state)?)
-            .await
-            .map_err(|_| ApiError::InternalServerError)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          id, network_id, anchor_type, subject_type, subject_id,
+          subject_uid_hash, payload_hash, merkle_root, manifest_hash,
+          contract_key, contract_address, contract_method, tx_hash,
+          block_number, block_hash, confirmations, status,
+          failure_code, failure_message, idempotency_key,
+          anchored_at, created_at, updated_at
+        FROM chain_anchors
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
 
     Ok(Json(rows_to_json(rows)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/anchors/{anchor_id}", tag = "admin-chain", security(("bearerAuth" = [])), params(("anchor_id" = Uuid, Path)), responses((status = 200, body = Value)))]
 pub async fn admin_get_anchor(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Path(anchor_id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let row = sqlx::query("SELECT * FROM chain_anchors WHERE id=$1")
-        .bind(anchor_id)
-        .fetch_optional(sqlx_pool(&state)?)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
+    let row = sqlx::query(
+        r#"
+        SELECT
+          id, network_id, anchor_type, subject_type, subject_id,
+          subject_uid_hash, payload_hash, merkle_root, manifest_hash,
+          contract_key, contract_address, contract_method, tx_hash,
+          block_number, block_hash, confirmations, status,
+          failure_code, failure_message, idempotency_key,
+          anchored_at, created_at, updated_at
+        FROM chain_anchors
+        WHERE id = $1
+        "#,
+    )
+    .bind(anchor_id)
+    .fetch_optional(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
 
     let Some(row) = row else {
         return Err(ApiError::not_found("anchor not found"));
@@ -663,9 +741,10 @@ pub async fn admin_get_anchor(
     Ok(Json(row_to_json(&row)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/chain/anchors/{anchor_id}/retry", tag = "admin-chain", security(("bearerAuth" = [])), params(("anchor_id" = Uuid, Path)), responses((status = 200, body = Value)))]
 pub async fn admin_retry_anchor(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Path(anchor_id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let updated = sqlx::query(
@@ -683,29 +762,40 @@ pub async fn admin_retry_anchor(
     Ok(Json(json!({"anchor_id": anchor_id, "status": "pending"})))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/jobs", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
 pub async fn admin_list_jobs(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * page_size;
 
-    let rows =
-        sqlx::query("SELECT * FROM chain_anchor_jobs ORDER BY created_at DESC LIMIT $1 OFFSET $2")
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(sqlx_pool(&state)?)
-            .await
-            .map_err(|_| ApiError::InternalServerError)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          id, anchor_id, network_id, job_type, priority, status, payload,
+          idempotency_key, scheduled_at, locked_by, locked_until, attempts, max_attempts,
+          next_retry_at, last_error, created_at, updated_at
+        FROM chain_anchor_jobs
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
 
     Ok(Json(rows_to_json(rows)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/chain/jobs/{job_id}/retry", tag = "admin-chain", security(("bearerAuth" = [])), params(("job_id" = Uuid, Path)), responses((status = 200, body = Value)))]
 pub async fn admin_retry_job(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let updated = sqlx::query(
@@ -723,9 +813,10 @@ pub async fn admin_retry_job(
     Ok(Json(json!({"job_id": job_id, "status": "pending"})))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/chain/jobs/{job_id}/cancel", tag = "admin-chain", security(("bearerAuth" = [])), params(("job_id" = Uuid, Path)), responses((status = 200, body = Value)))]
 pub async fn admin_cancel_job(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Path(job_id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let updated = sqlx::query(
@@ -743,47 +834,10 @@ pub async fn admin_cancel_job(
     Ok(Json(json!({"job_id": job_id, "status": "cancelled"})))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/transactions", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
 pub async fn admin_list_transactions(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
-    Query(q): Query<ListQuery>,
-) -> Result<Json<Vec<Value>>, ApiError> {
-    let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * page_size;
-
-    let rows =
-        sqlx::query("SELECT * FROM chain_transactions ORDER BY created_at DESC LIMIT $1 OFFSET $2")
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(sqlx_pool(&state)?)
-            .await
-            .map_err(|_| ApiError::InternalServerError)?;
-
-    Ok(Json(rows_to_json(rows)))
-}
-
-pub async fn admin_get_transaction(
-    State(state): State<AppState>,
-    AdminUser(_): AdminUser,
-    Path(path): Path<TxHashPath>,
-) -> Result<Json<Value>, ApiError> {
-    let row = sqlx::query("SELECT * FROM chain_transactions WHERE tx_hash=$1")
-        .bind(path.tx_hash)
-        .fetch_optional(sqlx_pool(&state)?)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
-
-    let Some(row) = row else {
-        return Err(ApiError::not_found("transaction not found"));
-    };
-
-    Ok(Json(row_to_json(&row)))
-}
-
-pub async fn admin_list_merkle_batches(
-    State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let page = q.page.unwrap_or(1).max(1);
@@ -791,7 +845,16 @@ pub async fn admin_list_merkle_batches(
     let offset = (page - 1) * page_size;
 
     let rows = sqlx::query(
-        "SELECT * FROM chain_merkle_batches ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+        r#"
+        SELECT
+          id, anchor_id, job_id, network_id, from_address, to_address,
+          nonce, tx_hash, method_name, calldata_hash, value_wei,
+          block_number, block_hash, confirmations, status, failure_code, failure_message,
+          submitted_at, confirmed_at, failed_at, created_at, updated_at
+        FROM chain_transactions
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
     )
     .bind(page_size)
     .bind(offset)
@@ -802,9 +865,69 @@ pub async fn admin_list_merkle_batches(
     Ok(Json(rows_to_json(rows)))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/transactions/{tx_hash}", tag = "admin-chain", security(("bearerAuth" = [])), params(("tx_hash" = String, Path)), responses((status = 200, body = Value)))]
+pub async fn admin_get_transaction(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+    Path(path): Path<TxHashPath>,
+) -> Result<Json<Value>, ApiError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+          id, anchor_id, job_id, network_id, from_address, to_address,
+          nonce, tx_hash, method_name, calldata_hash, value_wei,
+          block_number, block_hash, confirmations, status, failure_code, failure_message,
+          submitted_at, confirmed_at, failed_at, created_at, updated_at
+        FROM chain_transactions
+        WHERE tx_hash = $1
+        "#,
+    )
+    .bind(path.tx_hash)
+    .fetch_optional(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
+
+    let Some(row) = row else {
+        return Err(ApiError::not_found("transaction not found"));
+    };
+
+    Ok(Json(row_to_json(&row)))
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/chain/merkle-batches", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
+pub async fn admin_list_merkle_batches(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
+    let offset = (page - 1) * page_size;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          id, network_id, anchor_id, batch_type, period_start, period_end,
+          leaf_count, merkle_root, manifest_hash, source_table, source_filter_hash,
+          status, idempotency_key, created_at, updated_at
+        FROM chain_merkle_batches
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(sqlx_pool(&state)?)
+    .await
+    .map_err(|_| ApiError::InternalServerError)?;
+
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[utoipa::path(post, path = "/api/v1/admin/chain/merkle-batches/build", tag = "admin-chain", security(("bearerAuth" = [])), request_body = BuildMerkleBatchRequest, responses((status = 200, body = Value)))]
 pub async fn admin_build_merkle_batch(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Json(req): Json<BuildMerkleBatchRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let requested_event_id = Uuid::now_v7();
@@ -850,9 +973,10 @@ pub async fn admin_build_merkle_batch(
     })))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/chain/events", tag = "admin-chain", security(("bearerAuth" = [])), responses((status = 200, body = [Value])))]
 pub async fn admin_list_events(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let page = q.page.unwrap_or(1).max(1);
@@ -860,7 +984,15 @@ pub async fn admin_list_events(
     let offset = (page - 1) * page_size;
 
     let rows = sqlx::query(
-        "SELECT * FROM chain_contract_events ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+        r#"
+        SELECT
+          id, network_id, contract_key, contract_address, event_name,
+          tx_hash, block_number, log_index, event_data, status,
+          parse_error, created_at, updated_at
+        FROM chain_contract_events
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
     )
     .bind(page_size)
     .bind(offset)
@@ -871,9 +1003,10 @@ pub async fn admin_list_events(
     Ok(Json(rows_to_json(rows)))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/chain/proofs/verify", tag = "admin-chain", security(("bearerAuth" = [])), request_body = VerifyProofRequest, responses((status = 200, body = VerifyProofResponse)))]
 pub async fn admin_verify_proof(
     State(state): State<AppState>,
-    AdminUser(_): AdminUser,
+    AdminUser(_admin): AdminUser,
     Json(req): Json<VerifyProofRequest>,
 ) -> Result<Json<VerifyProofResponse>, ApiError> {
     let mode = req.mode.to_ascii_lowercase();
@@ -981,6 +1114,43 @@ fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
     let mut out = [0_u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    let from_xff = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let from_xri = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    from_xff.or(from_xri).unwrap_or("unknown").to_string()
+}
+
+async fn check_public_chain_proof_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    endpoint: &str,
+) -> Result<(), ApiError> {
+    let Some(redis) = &state.redis else {
+        return Ok(());
+    };
+    let ip = extract_client_ip(headers);
+    let key = format!("rate:chain_proof:public:{endpoint}:{ip}");
+    let current = redis
+        .incr_with_ttl(&key, Duration::from_secs(60))
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+    if current > 120 {
+        return Err(ApiError::too_many_requests(
+            "public chain proof rate limited, retry later",
+        ));
+    }
+    Ok(())
 }
 
 fn row_to_json(row: &sqlx::postgres::PgRow) -> Value {

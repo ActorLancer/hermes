@@ -262,9 +262,8 @@ impl LicenseService {
                 "sales_plan_snapshot": sales_plan_snapshot,
             });
 
-            // TODO(Phase9): when `license.chain.enabled=true`, chain worker should update
-            // `licenses.chain_status` through pending -> submitted -> confirmed/failed and
-            // fill `chain_license_id`/`chain_tx_hash`. Phase 7 keeps default not_required.
+            // Chain worker drives licenses.chain_status from pending ->
+            // submitted -> confirmed/failed and maintains proof projection fields.
             sqlx::query(
                 r#"INSERT INTO licenses (
                     id, license_no, order_id, order_item_id, buyer_id, seller_id,

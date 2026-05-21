@@ -104,6 +104,21 @@ impl ChainReceiptPollerHandler {
                             )
                             .await
                             .map_err(|e| HandlerError::Transient(e.to_string()))?;
+                        self.services
+                            .emit_chain_outbox(
+                                "license.chain_synced.v1",
+                                "license",
+                                Some(anchor.subject_id),
+                                json!({
+                                    "license_id": anchor.subject_id,
+                                    "proof_id": proof.id,
+                                    "anchor_id": anchor_id,
+                                    "tx_hash": tx_hash,
+                                    "block_number": block_number,
+                                    "chain_status": "confirmed",
+                                }),
+                            )
+                            .await?;
                     }
 
                     if matches!(
@@ -337,6 +352,22 @@ impl ChainReceiptPollerHandler {
                         .mark_proof_failed(proof.id, "reverted", &fail_reason)
                         .await
                         .map_err(|e| HandlerError::Transient(e.to_string()))?;
+                    self.services
+                        .emit_chain_outbox(
+                            "license.chain_failed.v1",
+                            "license",
+                            Some(anchor.subject_id),
+                            json!({
+                                "license_id": anchor.subject_id,
+                                "proof_id": proof.id,
+                                "anchor_id": anchor_id,
+                                "tx_hash": tx_hash,
+                                "error_code": "reverted",
+                                "reason": fail_reason,
+                                "chain_status": "failed",
+                            }),
+                        )
+                        .await?;
                 }
 
                 if matches!(
@@ -564,6 +595,42 @@ async fn should_mark_dead(
     let max_attempts = job.max_attempts.max(1);
     let exhausted = job.attempts >= max_attempts;
     if exhausted {
+        if let Some(anchor_id) = job.anchor_id
+            && let Some(anchor) = services
+                .repo
+                .get_anchor(anchor_id)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?
+            && anchor.subject_type == "license"
+            && let Some(proof) = services
+                .repo
+                .get_latest_license_proof(anchor.subject_id)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?
+        {
+            let reason = "max_attempts_exceeded";
+            services
+                .repo
+                .mark_proof_failed(proof.id, reason, reason)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            services
+                .emit_chain_outbox(
+                    "license.chain_failed.v1",
+                    "license",
+                    Some(anchor.subject_id),
+                    json!({
+                        "license_id": anchor.subject_id,
+                        "proof_id": proof.id,
+                        "anchor_id": anchor_id,
+                        "tx_hash": tx_hash,
+                        "error_code": reason,
+                        "reason": reason,
+                        "chain_status": "failed",
+                    }),
+                )
+                .await?;
+        }
         services
             .emit_chain_outbox(
                 "chain.anchor.failed.v1",

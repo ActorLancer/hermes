@@ -5,15 +5,16 @@ use alloy::{
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct EvmNetworkConfig {
     pub chain_id: u64,
     pub rpc_url: String,
-    pub anchor_private_key: String,
+    pub anchor_private_key: SecretString,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +45,7 @@ pub struct AlloyEvmClient {
     rpc_url: String,
     expected_chain_id: u64,
     http: reqwest::Client,
-    anchor_private_key: String,
+    anchor_private_key: SecretString,
 }
 
 impl AlloyEvmClient {
@@ -58,27 +59,21 @@ impl AlloyEvmClient {
     }
 
     pub async fn get_chain_id(&self) -> Result<u64, EvmClientError> {
-        let provider = ProviderBuilder::new()
-            .connect(self.rpc_url.as_str())
-            .await
-            .map_err(|e| EvmClientError::Provider(e.to_string()))?;
-        let chain_id = provider
-            .get_chain_id()
-            .await
-            .map_err(|e| EvmClientError::Provider(e.to_string()))?;
-        Ok(chain_id)
+        let result = self.rpc_call("eth_chainId", json!([])).await?;
+        let chain_id_hex = result
+            .as_str()
+            .ok_or_else(|| EvmClientError::Rpc("eth_chainId missing result".to_string()))?;
+        u64::from_str_radix(chain_id_hex.trim_start_matches("0x"), 16)
+            .map_err(|e| EvmClientError::Rpc(e.to_string()))
     }
 
     pub async fn get_block_number(&self) -> Result<u64, EvmClientError> {
-        let provider = ProviderBuilder::new()
-            .connect(self.rpc_url.as_str())
-            .await
-            .map_err(|e| EvmClientError::Provider(e.to_string()))?;
-        let block_number = provider
-            .get_block_number()
-            .await
-            .map_err(|e| EvmClientError::Provider(e.to_string()))?;
-        Ok(block_number)
+        let result = self.rpc_call("eth_blockNumber", json!([])).await?;
+        let block_hex = result
+            .as_str()
+            .ok_or_else(|| EvmClientError::Rpc("eth_blockNumber missing result".to_string()))?;
+        u64::from_str_radix(block_hex.trim_start_matches("0x"), 16)
+            .map_err(|e| EvmClientError::Rpc(e.to_string()))
     }
 
     pub async fn verify_expected_chain(&self) -> Result<(), EvmClientError> {
@@ -98,6 +93,7 @@ impl AlloyEvmClient {
     ) -> Result<EvmSubmissionResult, EvmClientError> {
         let signer: PrivateKeySigner = self
             .anchor_private_key
+            .expose_secret()
             .parse()
             .map_err(|e| EvmClientError::Rpc(format!("invalid anchor private key: {e}")))?;
         let rpc_url = self
@@ -129,13 +125,44 @@ impl AlloyEvmClient {
     }
 
     pub async fn get_transaction_count(&self, address: Address) -> Result<u64, EvmClientError> {
+        let result = self
+            .rpc_call(
+                "eth_getTransactionCount",
+                json!([format!("{:#x}", address), "pending"]),
+            )
+            .await?;
+        let nonce_hex = result.as_str().ok_or_else(|| {
+            EvmClientError::Rpc("eth_getTransactionCount missing result".to_string())
+        })?;
+        u64::from_str_radix(nonce_hex.trim_start_matches("0x"), 16)
+            .map_err(|e| EvmClientError::Rpc(e.to_string()))
+    }
+
+    pub async fn get_transaction_receipt(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Option<serde_json::Value>, EvmClientError> {
+        let result = self
+            .rpc_call("eth_getTransactionReceipt", json!([tx_hash]))
+            .await?;
+        if result.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(result))
+        }
+    }
+
+    async fn rpc_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, EvmClientError> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "eth_getTransactionCount",
-            "params": [format!("{:#x}", address), "pending"]
+            "method": method,
+            "params": params
         });
-
         let resp = self
             .http
             .post(self.rpc_url.as_str())
@@ -150,45 +177,10 @@ impl AlloyEvmClient {
         if let Some(err) = value.get("error") {
             return Err(EvmClientError::Rpc(err.to_string()));
         }
-        let nonce_hex = value
+        value
             .get("result")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                EvmClientError::Rpc("eth_getTransactionCount missing result".to_string())
-            })?;
-        u64::from_str_radix(nonce_hex.trim_start_matches("0x"), 16)
-            .map_err(|e| EvmClientError::Rpc(e.to_string()))
-    }
-
-    pub async fn get_transaction_receipt(
-        &self,
-        tx_hash: &str,
-    ) -> Result<Option<serde_json::Value>, EvmClientError> {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getTransactionReceipt",
-            "params": [tx_hash]
-        });
-
-        let resp = self
-            .http
-            .post(self.rpc_url.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| EvmClientError::Rpc(e.to_string()))?;
-
-        let value: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| EvmClientError::Rpc(e.to_string()))?;
-
-        if value.get("error").is_some() {
-            return Err(EvmClientError::Rpc(value.to_string()));
-        }
-
-        Ok(value.get("result").cloned())
+            .cloned()
+            .ok_or_else(|| EvmClientError::Rpc(format!("{method} missing result")))
     }
 }
 

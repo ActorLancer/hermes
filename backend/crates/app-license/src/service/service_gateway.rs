@@ -1205,7 +1205,8 @@ impl LicenseService {
             _ => (200..300).contains(&status_code),
         };
 
-        // TODO(phase9): support optional dual-end confirmation before final quota confirm.
+        // Current quota finalization policy is single-side confirmation.
+        // Dual-end confirmation remains intentionally disabled unless product policy enables it.
         let rows_returned = response_body
             .get("data")
             .and_then(|v| v.as_array())

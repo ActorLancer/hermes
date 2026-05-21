@@ -160,8 +160,8 @@ impl EventHandler for ChainAnchorJobCreatorHandler {
                     .await
                     .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
-                if plan.anchor_type == "license" {
-                    let _ = self
+                if plan.anchor_type == "license"
+                    && let Ok(proof_id) = self
                         .services
                         .repo
                         .create_license_proof(&CreateLicenseProofInput {
@@ -183,7 +183,23 @@ impl EventHandler for ChainAnchorJobCreatorHandler {
                                 event.event_id, plan.subject_id
                             ),
                         })
-                        .await;
+                        .await
+                {
+                    self.services
+                        .emit_chain_outbox(
+                            "license.chain_sync_requested.v1",
+                            "license",
+                            Some(plan.subject_id),
+                            json!({
+                                "license_id": plan.subject_id,
+                                "proof_id": proof_id,
+                                "anchor_id": anchor_id,
+                                "job_id": job_id,
+                                "event_id": event.event_id,
+                                "chain_status": "pending",
+                            }),
+                        )
+                        .await?;
                 }
 
                 self.services

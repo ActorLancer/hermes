@@ -2,7 +2,6 @@
 //
 // TODO(phase6+):
 // - `audit.log.created.v1`: persist business audit append workflow with retry semantics.
-// - `chain.anchor.requested.v1`: submit anchor request and reconcile tx hash/status.
 // - `quality.profile.requested.v1`: trigger quality profiling pipeline and persist report hash.
 // - `file.scan.requested.v1`: run malware/content scan and update file risk state.
 // Until those phases land, these handlers intentionally ACK and only emit observability logs.
@@ -96,12 +95,6 @@ define_stub_handler!(
     ["hermes.*.audit.log.created.v1"]
 );
 define_stub_handler!(
-    chain_anchor_requested,
-    ChainAnchorRequestedHandler,
-    "chain-anchor-requested",
-    ["hermes.*.chain.anchor.requested.v1"]
-);
-define_stub_handler!(
     quality_profile_requested,
     QualityProfileRequestedHandler,
     "quality-profile-requested",
@@ -121,8 +114,7 @@ mod tests {
     use crate::HandlerRegistry;
 
     use super::{
-        AuditAppendRequestedHandler, ChainAnchorRequestedHandler, FileScanRequestedHandler,
-        QualityProfileRequestedHandler,
+        AuditAppendRequestedHandler, FileScanRequestedHandler, QualityProfileRequestedHandler,
     };
 
     #[test]
@@ -132,9 +124,6 @@ mod tests {
             .register(Arc::new(AuditAppendRequestedHandler::default()))
             .expect("register audit");
         registry
-            .register(Arc::new(ChainAnchorRequestedHandler::default()))
-            .expect("register chain");
-        registry
             .register(Arc::new(QualityProfileRequestedHandler::default()))
             .expect("register quality");
         registry
@@ -143,10 +132,6 @@ mod tests {
 
         let cases = [
             ("hermes.dev.audit.log.created.v1", "audit-append-requested"),
-            (
-                "hermes.dev.chain.anchor.requested.v1",
-                "chain-anchor-requested",
-            ),
             (
                 "hermes.dev.quality.profile.requested.v1",
                 "quality-profile-requested",

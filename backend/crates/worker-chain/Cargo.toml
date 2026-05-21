@@ -23,6 +23,7 @@ tracing.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
+secrecy.workspace = true
 
 [lib]
 name = "worker_chain"

@@ -10,6 +10,7 @@ use infra_chain_merkle::{
 use infra_chain_postgres::ChainPostgresRepository;
 use infra_config::AppConfig;
 use infra_db::connect_database;
+use secrecy::SecretString;
 use tracing::info;
 
 mod runner;
@@ -49,13 +50,16 @@ impl ChainRuntime {
         let evm = AlloyEvmClient::new(EvmNetworkConfig {
             chain_id: network.chain_id,
             rpc_url: network.rpc_url.clone(),
-            anchor_private_key: env::var(&config.chain_anchor.wallets.anchor.private_key_env)
-                .with_context(|| {
-                    format!(
-                        "missing chain anchor private key env '{}'",
-                        config.chain_anchor.wallets.anchor.private_key_env
-                    )
-                })?,
+            anchor_private_key: SecretString::new(
+                env::var(&config.chain_anchor.wallets.anchor.private_key_env)
+                    .with_context(|| {
+                        format!(
+                            "missing chain anchor private key env '{}'",
+                            config.chain_anchor.wallets.anchor.private_key_env
+                        )
+                    })?
+                    .into(),
+            ),
         });
 
         let salt_manager = Arc::new(

@@ -12,12 +12,11 @@ pub use handler::{EventHandler, HandlerContext, HandlerError, HandlerRegistry, H
 pub use metrics::WorkerMetrics;
 pub use relay::{OutboxRelayConfig, run_relay_loop_once};
 pub use runtime::{ConsumerRuntimeConfig, run_consumer_loop_once};
-// AuditAppendRequestedHandler, ChainAnchorRequestedHandler,
+// AuditAppendRequestedHandler,
 // FileScanRequestedHandler, QualityProfileRequestedHandler are
 // placeholder stubs reserved for downstream integrations.
 // EmailSendRequestedHandler has a real implementation — see
 //   worker-main/src/review_notification_handler.rs
 pub use stubs::{
-    AuditAppendRequestedHandler, ChainAnchorRequestedHandler, FileScanRequestedHandler,
-    QualityProfileRequestedHandler,
+    AuditAppendRequestedHandler, FileScanRequestedHandler, QualityProfileRequestedHandler,
 };

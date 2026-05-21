@@ -101,15 +101,24 @@ pub enum LicenseTokenType {
 pub enum LicenseChainStatus {
     NotRequired,
     Pending,
-    // TODO(Phase9): chain issuer should move Pending -> Submitted when tx submitted.
     Submitted,
-    // TODO(Phase9): chain confirmer should move Submitted -> Confirmed after on-chain finality.
     Confirmed,
-    // TODO(Phase9): chain issuer/confirmer should move to Failed on irreversible chain errors.
     Failed,
 }
 
 impl LicenseChainStatus {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::NotRequired, Self::Pending)
+                | (Self::Pending, Self::Submitted)
+                | (Self::Pending, Self::Failed)
+                | (Self::Submitted, Self::Confirmed)
+                | (Self::Submitted, Self::Failed)
+                | (Self::Failed, Self::Pending)
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotRequired => "not_required",
@@ -141,11 +150,8 @@ pub enum LicenseEventType {
     LicenseTokenRotated,
     LicenseTokenRevoked,
     LicenseTokenExpired,
-    // TODO(Phase9): emit when chain worker enqueues on-chain sync request.
     LicenseChainSyncRequested,
-    // TODO(Phase9): emit when chain confirmer marks sync success.
     LicenseChainSynced,
-    // TODO(Phase9): emit when chain sync reaches terminal failure.
     LicenseChainFailed,
 }
 
@@ -203,6 +209,8 @@ pub enum DomainLicenseError {
     NegativeMaxDownloads,
     #[error("max_api_calls cannot be negative")]
     NegativeMaxApiCalls,
+    #[error("invalid license chain transition: {0:?} -> {1:?}")]
+    InvalidLicenseChainTransition(LicenseChainStatus, LicenseChainStatus),
 }
 
 pub fn ensure_license_transition(
@@ -224,6 +232,17 @@ pub fn ensure_access_grant_transition(
         Ok(())
     } else {
         Err(DomainLicenseError::InvalidAccessGrantTransition(from, to))
+    }
+}
+
+pub fn ensure_license_chain_transition(
+    from: LicenseChainStatus,
+    to: LicenseChainStatus,
+) -> Result<(), DomainLicenseError> {
+    if from.can_transition_to(to) {
+        Ok(())
+    } else {
+        Err(DomainLicenseError::InvalidLicenseChainTransition(from, to))
     }
 }
 
@@ -298,6 +317,31 @@ mod tests {
         assert_eq!(LicenseChainStatus::Submitted.as_str(), "submitted");
         assert_eq!(LicenseChainStatus::Confirmed.as_str(), "confirmed");
         assert_eq!(LicenseChainStatus::Failed.as_str(), "failed");
+    }
+
+    #[test]
+    fn license_chain_state_machine() {
+        assert!(
+            ensure_license_chain_transition(
+                LicenseChainStatus::Pending,
+                LicenseChainStatus::Submitted
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_license_chain_transition(
+                LicenseChainStatus::Submitted,
+                LicenseChainStatus::Confirmed
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_license_chain_transition(
+                LicenseChainStatus::Confirmed,
+                LicenseChainStatus::Pending
+            )
+            .is_err()
+        );
     }
 
     #[test]

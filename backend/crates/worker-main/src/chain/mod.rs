@@ -17,6 +17,7 @@ use infra_chain_merkle::{
 use infra_chain_postgres::ChainPostgresRepository;
 use infra_config::{ChainAnchorConfig, ChainContractsConfig, ChainNetworkConfig};
 use infra_redis::RedisState;
+use secrecy::SecretString;
 use serde_json::Value;
 use sqlx::Row;
 use tokio::sync::RwLock;
@@ -105,7 +106,7 @@ impl ChainHandlerServices {
         let evm = Arc::new(AlloyEvmClient::new(EvmNetworkConfig {
             chain_id: default_network.chain_id,
             rpc_url: default_network.rpc_url.clone(),
-            anchor_private_key,
+            anchor_private_key: SecretString::new(anchor_private_key.into()),
         }));
 
         Ok(Self {
