@@ -10,12 +10,14 @@ members = [
   "crates/domain-kernel",
   "crates/domain-license",
   "crates/domain-user",
+  "crates/domain-chain",
   "crates/app-marketplace",
   "crates/app-payment",
   "crates/app-assets",
   "crates/app-auth",
   "crates/app-authz",
   "crates/app-license",
+  "crates/app-chain",
   "crates/app-outbox",
   "crates/app-worker",
   "crates/infra-auth",
@@ -26,6 +28,9 @@ members = [
   "crates/infra-nats",
   "crates/infra-outbox-pg",
   "crates/infra-persistence",
+  "crates/infra-chain-postgres",
+  "crates/infra-chain-evm",
+  "crates/infra-chain-merkle",
   "crates/infra-observability",
   "crates/infra-config",
   "crates/infra-db",
@@ -36,6 +41,7 @@ members = [
   "crates/infra-pii",
   "crates/migration",
   "crates/worker-main",
+  "crates/worker-chain",
 ]
 default-members = ["crates/cli"]
 
@@ -120,3 +126,4 @@ jsonschema = "0.18.3"
 aes-gcm = "0.10.3"
 urlencoding = "2.1.3"
 zip = { version = "8", default-features = false, features = ["deflate"] }
+alloy = { version = "2.0.5" }

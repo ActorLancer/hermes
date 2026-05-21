@@ -350,6 +350,55 @@ services:
         networks:
             - dtp-net
 
+    contract-deployer:
+        image: ghcr.io/foundry-rs/foundry:latest
+        container_name: dtp-contract-deployer
+        profiles: ["chain"]
+        restart: "no"
+        depends_on:
+            anvil:
+                condition: service_healthy
+        working_dir: /workspace/contracts
+        entrypoint: ["/bin/sh", "-lc"]
+        command:
+            - >
+              forge build &&
+              forge script script/DeployLocal.s.sol --rpc-url http://anvil:8545 --broadcast
+        volumes:
+            - ./:/workspace
+        networks:
+            - dtp-net
+
+    chain-worker:
+        image: rust:1.88-bookworm
+        container_name: dtp-chain-worker
+        profiles: ["chain"]
+        restart: unless-stopped
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            nats:
+                condition: service_healthy
+            anvil:
+                condition: service_healthy
+        working_dir: /workspace/backend
+        environment:
+            APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
+            APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
+            APP__NATS__URL: nats://nats:4222
+            CHAIN_ANCHOR_ENABLED: "true"
+            CHAIN_ANCHOR_DEFAULT_NETWORK: anvil_local
+            CHAIN_ANCHOR_WALLET_ADDRESS: ${CHAIN_ANCHOR_WALLET_ADDRESS:-0x0000000000000000000000000000000000000000}
+            CHAIN_ANCHOR_PRIVATE_KEY_ENV: ${CHAIN_ANCHOR_PRIVATE_KEY_ENV:-CHAIN_ANCHOR_PRIVATE_KEY}
+            CHAIN_CONTRACT_REGISTRY: ${CHAIN_CONTRACT_REGISTRY:-0x0000000000000000000000000000000000000000}
+        command: ["cargo", "run", "-p", "worker-chain"]
+        volumes:
+            - ./:/workspace
+        networks:
+            - dtp-net
+
     etcd:
         image: gcr.io/etcd-development/etcd:v3.5.30
         container_name: dtp-etcd

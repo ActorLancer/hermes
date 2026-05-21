@@ -1,0 +1,14 @@
+[package]
+name = "app-chain"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+domain-chain = { path = "../domain-chain" }
+infra-chain-merkle = { path = "../infra-chain-merkle" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+time.workspace = true

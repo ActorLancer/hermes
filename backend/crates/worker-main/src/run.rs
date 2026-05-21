@@ -48,6 +48,11 @@ use crate::{
     assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
     audit_handler::AuditAppendHandler,
     authz_handler::AuthzCacheInvalidationHandler,
+    chain::{
+        ChainAnchorJobCreatorHandler, ChainAutomationExecutorHandler,
+        ChainAutomationSchedulerHandler, ChainEventIndexerHandler, ChainHandlerServices,
+        ChainReceiptPollerHandler, ChainTransactionSubmitterHandler, MerkleBatchBuilderHandler,
+    },
     license_handler::LicenseIssuerHandler,
     metering::{MeteringEvent, MeteringExporter, NoopMeteringExporter, OpenMeterExporter},
     quota_reconcile::run_quota_reconcile_scheduler,
@@ -61,9 +66,9 @@ use app_auth::Mailer;
 use app_license::LicenseService;
 use app_payment::PaymentService;
 use app_worker::{
-    ChainAnchorRequestedHandler, ConsumerRuntimeConfig, FileScanRequestedHandler, HandlerRegistry,
-    JS_ADVISORY_SUBJECT, OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics,
-    run_consumer_loop_once, run_dlq_watcher_once, run_relay_loop_once,
+    ConsumerRuntimeConfig, FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT,
+    OutboxRelayConfig, QualityProfileRequestedHandler, WorkerMetrics, run_consumer_loop_once,
+    run_dlq_watcher_once, run_relay_loop_once,
 };
 use axum::{Json, Router, routing::get};
 use futures_util::future::join_all;
@@ -244,6 +249,8 @@ pub async fn run_embedded(
         env.clone(),
         config.license.clone(),
         config.gateway.clone(),
+        config.chain_anchor.clone(),
+        config.chain_contracts.clone(),
         storage,
         iceberg,
         query_engine,
@@ -762,6 +769,8 @@ fn build_handler_registry_state(
     env: String,
     license_config: infra_config::LicenseConfig,
     gateway_config: infra_config::GatewayConfig,
+    chain_anchor_config: infra_config::ChainAnchorConfig,
+    chain_contracts_config: infra_config::ChainContractsConfig,
     storage: Arc<dyn ObjectStorage>,
     iceberg: Arc<dyn IcebergRegistrar>,
     query_engine: Arc<ClickHouseQueryEngine>,
@@ -797,14 +806,56 @@ fn build_handler_registry_state(
         .register(Arc::new(AuditAppendHandler::new(pool.clone())))
         .map_err(anyhow::Error::msg)?;
     registry
-        .register(Arc::new(ChainAnchorRequestedHandler::default()))
-        .map_err(anyhow::Error::msg)?;
-    registry
         .register(Arc::new(QualityProfileRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
     registry
         .register(Arc::new(FileScanRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
+    if chain_anchor_config.enabled {
+        let chain_services = ChainHandlerServices::new(
+            pool.clone(),
+            redis_state.clone(),
+            env.clone(),
+            chain_anchor_config,
+            chain_contracts_config,
+        )
+        .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(ChainAnchorJobCreatorHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(ChainTransactionSubmitterHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(ChainReceiptPollerHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(ChainEventIndexerHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(MerkleBatchBuilderHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(ChainAutomationSchedulerHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .register(Arc::new(ChainAutomationExecutorHandler::new(
+                chain_services.clone(),
+            )))
+            .map_err(anyhow::Error::msg)?;
+    }
     registry
         .register(Arc::new(AccessEventsHandler::new(
             pool.clone(),
@@ -836,8 +887,11 @@ fn default_event_subjects(env: &str) -> Vec<String> {
     vec![
         format!("hermes.{env}.email.>"),
         format!("hermes.{env}.asset.review.>"),
+        format!("hermes.{env}.asset.version.>"),
         format!("hermes.{env}.audit.>"),
         format!("hermes.{env}.chain.>"),
+        format!("hermes.{env}.download.>"),
+        format!("hermes.{env}.usage.>"),
         format!("hermes.{env}.quality.>"),
         format!("hermes.{env}.file.>"),
         format!("hermes.{env}.authz.>"),
@@ -865,6 +919,13 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             filter_subject: format!("hermes.{env}.asset.review.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(60),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "chain-asset-version-worker".to_string(),
+            filter_subject: format!("hermes.{env}.asset.version.>"),
+            max_deliver: 8,
+            ack_wait: Duration::from_secs(120),
         },
         ConsumerSpec {
             stream: stream.to_string(),
@@ -919,6 +980,20 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             stream: stream.to_string(),
             durable_name: "access-grant-events-worker".to_string(),
             filter_subject: format!("hermes.{env}.access_grant.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "download-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.download.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "usage-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.usage.>"),
             max_deliver: 10,
             ack_wait: Duration::from_secs(120),
         },
@@ -1035,9 +1110,14 @@ async fn metrics_handler(axum::extract::State(state): axum::extract::State<Healt
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use infra_config::AppConfig;
+
     use super::{
-        HandlerRegistry, WorkerRole, default_consumers, default_event_subjects,
-        select_consumer_names,
+        ChainAnchorJobCreatorHandler, ChainHandlerServices, ChainReceiptPollerHandler,
+        ChainTransactionSubmitterHandler, HandlerRegistry, MerkleBatchBuilderHandler, WorkerRole,
+        default_consumers, default_event_subjects, select_consumer_names,
     };
 
     #[test]
@@ -1073,11 +1153,11 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let subjects = default_event_subjects(env);
-        assert_eq!(subjects.len(), 13);
+        assert_eq!(subjects.len(), 16);
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);
-        assert_eq!(consumers.len(), 12);
+        assert_eq!(consumers.len(), 15);
         assert!(
             consumers
                 .iter()
@@ -1087,6 +1167,9 @@ mod tests {
             consumers.iter().map(|c| c.durable_name.as_str()).collect();
         assert!(names.contains("license-events-worker"));
         assert!(names.contains("access-grant-events-worker"));
+        assert!(names.contains("chain-asset-version-worker"));
+        assert!(names.contains("download-events-worker"));
+        assert!(names.contains("usage-events-worker"));
         assert!(names.contains("license-token-events-worker"));
         assert!(names.contains("gateway-events-worker"));
     }
@@ -1096,9 +1179,12 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let selected = select_consumer_names(WorkerRole::Consumer, None, env, stream);
-        assert_eq!(selected.len(), 12);
+        assert_eq!(selected.len(), 15);
         assert!(selected.contains(&"license-events-worker".to_string()));
         assert!(selected.contains(&"access-grant-events-worker".to_string()));
+        assert!(selected.contains(&"chain-asset-version-worker".to_string()));
+        assert!(selected.contains(&"download-events-worker".to_string()));
+        assert!(selected.contains(&"usage-events-worker".to_string()));
         assert!(selected.contains(&"license-token-events-worker".to_string()));
         assert!(selected.contains(&"gateway-events-worker".to_string()));
     }
@@ -1119,47 +1205,63 @@ mod tests {
     #[tokio::test]
     async fn default_registry_contract_subjects_match() {
         let mut registry = HandlerRegistry::default();
+        let cfg = AppConfig::load().expect("config");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/worker_main_registry_test")
             .expect("lazy pool");
+        let chain = ChainHandlerServices::new(
+            pool.clone(),
+            None,
+            "dev".to_string(),
+            cfg.chain_anchor.clone(),
+            cfg.chain_contracts.clone(),
+        )
+        .expect("chain services");
         registry
-            .register(std::sync::Arc::new(super::AuditAppendHandler::new(pool)))
+            .register(Arc::new(super::AuditAppendHandler::new(pool)))
             .expect("register audit");
         registry
-            .register(std::sync::Arc::new(
-                super::ChainAnchorRequestedHandler::default(),
-            ))
-            .expect("register chain");
+            .register(Arc::new(ChainAnchorJobCreatorHandler::new(chain.clone())))
+            .expect("register chain job creator");
         registry
-            .register(std::sync::Arc::new(
-                super::QualityProfileRequestedHandler::default(),
-            ))
-            .expect("register quality");
+            .register(Arc::new(ChainTransactionSubmitterHandler::new(
+                chain.clone(),
+            )))
+            .expect("register tx submitter");
         registry
-            .register(std::sync::Arc::new(
-                super::FileScanRequestedHandler::default(),
-            ))
-            .expect("register file");
+            .register(Arc::new(ChainReceiptPollerHandler::new(chain.clone())))
+            .expect("register receipt poller");
+        registry
+            .register(Arc::new(MerkleBatchBuilderHandler::new(chain.clone())))
+            .expect("register merkle builder");
 
         assert_eq!(
-            registry.find_by_subject("hermes.dev.audit.append.v1").len(),
-            1
+            registry
+                .find_by_subject("hermes.dev.audit.log.created.v1")
+                .len(),
+            2
         );
         assert_eq!(
             registry
-                .find_by_subject("hermes.dev.chain.anchor.requested.v1")
+                .find_by_subject("hermes.dev.license.issued.v1")
                 .len(),
             1
         );
         assert_eq!(
             registry
-                .find_by_subject("hermes.dev.quality.profile.requested.v1")
+                .find_by_subject("hermes.dev.chain.anchor.job_created.v1")
                 .len(),
             1
         );
         assert_eq!(
             registry
-                .find_by_subject("hermes.dev.file.scan.requested.v1")
+                .find_by_subject("hermes.dev.chain.tx.submitted.v1")
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .find_by_subject("hermes.dev.usage.recorded.v1")
                 .len(),
             1
         );

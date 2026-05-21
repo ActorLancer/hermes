@@ -1,5 +1,6 @@
 use secrecy::SecretString;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -157,11 +158,75 @@ pub struct StorageConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct ChainConfig {
-    pub anvil_chain_id: u64,
-    pub anvil_host_port: u16,
-    pub evm_rpc_url: String,
-    pub evm_chain_id: u64,
+pub struct ChainAnchorRetryConfig {
+    pub max_attempts: u64,
+    pub initial_backoff_seconds: u64,
+    pub max_backoff_seconds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainWalletRefConfig {
+    pub address: String,
+    pub private_key_env: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainWalletsConfig {
+    pub anchor: ChainWalletRefConfig,
+    pub deployer: ChainWalletRefConfig,
+    pub automation: ChainWalletRefConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainNetworkConfig {
+    pub chain_id: u64,
+    pub rpc_url: String,
+    pub explorer_base_url: String,
+    pub finality_confirmations: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainSaltManagerConfig {
+    pub enabled: bool,
+    pub root_key_env: String,
+    pub asset_salt_env: String,
+    pub version_salt_env: String,
+    pub quality_salt_env: String,
+    pub license_salt_env: String,
+    pub grant_salt_env: String,
+    pub delivery_salt_env: String,
+    pub usage_salt_env: String,
+    pub audit_salt_env: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainAnchorConfig {
+    pub enabled: bool,
+    pub default_network: String,
+    pub worker_id_prefix: String,
+    pub poll_interval_ms: u64,
+    pub job_lock_seconds: u64,
+    pub receipt_poll_interval_seconds: u64,
+    pub receipt_timeout_seconds: u64,
+    pub finality_confirmations: u64,
+    pub retry: ChainAnchorRetryConfig,
+    pub wallets: ChainWalletsConfig,
+    pub networks: HashMap<String, ChainNetworkConfig>,
+    pub salt_manager: ChainSaltManagerConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainContractsConfig {
+    pub registry: String,
+    pub data_asset_certificate: String,
+    pub data_version_registry: String,
+    pub quality_profile_registry: String,
+    pub license_proof_registry: String,
+    pub access_grant_proof_registry: String,
+    pub delivery_proof_registry: String,
+    pub usage_merkle_anchor: String,
+    pub contract_automation_executor: String,
+    pub dispute_evidence_registry: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

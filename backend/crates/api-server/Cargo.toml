@@ -47,5 +47,7 @@ utoipa = { workspace = true, features = ["axum_extras"] }
 utoipa-swagger-ui = { workspace = true, features = ["axum"] }
 uuid.workspace = true
 async-trait.workspace = true
+hex.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]

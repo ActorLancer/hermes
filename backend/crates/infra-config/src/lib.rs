@@ -40,7 +40,8 @@ pub struct AppConfig {
     pub worker: WorkerConfig,
     pub dlq_watcher: DlqWatcherConfig,
     pub storage: StorageConfig,
-    pub chain: ChainConfig,
+    pub chain_anchor: ChainAnchorConfig,
+    pub chain_contracts: ChainContractsConfig,
     pub security: SecurityConfig,
     pub logging: LoggingConfig,
 }
@@ -539,13 +540,168 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("storage.s3.retry.head_jitter", true)
             .map_err(ConfigError::Build)?
-            .set_default("chain.anvil_chain_id", 31337)
+            .set_default("chain_anchor.enabled", false)
             .map_err(ConfigError::Build)?
-            .set_default("chain.anvil_host_port", 8545)
+            .set_default("chain_anchor.default_network", "anvil_local")
             .map_err(ConfigError::Build)?
-            .set_default("chain.evm_rpc_url", "http://localhost:8545")
+            .set_default("chain_anchor.worker_id_prefix", "chain-worker")
             .map_err(ConfigError::Build)?
-            .set_default("chain.evm_chain_id", 31337)
+            .set_default("chain_anchor.poll_interval_ms", 1000)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.job_lock_seconds", 60)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.receipt_poll_interval_seconds", 3)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.receipt_timeout_seconds", 120)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.finality_confirmations", 1)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.retry.max_attempts", 10)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.retry.initial_backoff_seconds", 5)
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.retry.max_backoff_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.wallets.anchor.address",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.wallets.anchor.private_key_env",
+                "CHAIN_ANCHOR_PRIVATE_KEY",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.wallets.deployer.address",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.wallets.deployer.private_key_env",
+                "CHAIN_DEPLOYER_PRIVATE_KEY",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.wallets.automation.address",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.wallets.automation.private_key_env",
+                "CHAIN_AUTOMATION_PRIVATE_KEY",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.networks.anvil_local.chain_id", 31337)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.networks.anvil_local.rpc_url",
+                "http://localhost:8545",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.networks.anvil_local.explorer_base_url", "")
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.networks.anvil_local.finality_confirmations",
+                1,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.salt_manager.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.root_key_env",
+                "CHAIN_SALT_ROOT_KEY",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.asset_salt_env",
+                "CHAIN_SALT_ASSET",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.version_salt_env",
+                "CHAIN_SALT_VERSION",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.quality_salt_env",
+                "CHAIN_SALT_QUALITY",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.license_salt_env",
+                "CHAIN_SALT_LICENSE",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.grant_salt_env",
+                "CHAIN_SALT_GRANT",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.delivery_salt_env",
+                "CHAIN_SALT_DELIVERY",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.usage_salt_env",
+                "CHAIN_SALT_USAGE",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.salt_manager.audit_salt_env",
+                "CHAIN_SALT_AUDIT",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.registry",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.data_asset_certificate",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.data_version_registry",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.quality_profile_registry",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.license_proof_registry",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.access_grant_proof_registry",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.delivery_proof_registry",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.usage_merkle_anchor",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.contract_automation_executor",
+                "0x0000000000000000000000000000000000000000",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_contracts.dispute_evidence_registry",
+                "0x0000000000000000000000000000000000000000",
+            )
             .map_err(ConfigError::Build)?
             .set_default("security.jwt_access_token_ttl_seconds", 900)
             .map_err(ConfigError::Build)?
@@ -1266,10 +1422,148 @@ impl AppConfig {
         )?;
         builder = override_if_set(builder, "S3_HEAD_JITTER", "storage.s3.retry.head_jitter")?;
 
-        builder = override_if_set(builder, "ANVIL_CHAIN_ID", "chain.anvil_chain_id")?;
-        builder = override_if_set(builder, "ANVIL_HOST_PORT", "chain.anvil_host_port")?;
-        builder = override_if_set(builder, "EVM_RPC_URL", "chain.evm_rpc_url")?;
-        builder = override_if_set(builder, "EVM_CHAIN_ID", "chain.evm_chain_id")?;
+        builder = override_if_set(builder, "CHAIN_ANCHOR_ENABLED", "chain_anchor.enabled")?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_ANCHOR_DEFAULT_NETWORK",
+            "chain_anchor.default_network",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_ANCHOR_WORKER_ID_PREFIX",
+            "chain_anchor.worker_id_prefix",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_ANCHOR_POLL_INTERVAL_MS",
+            "chain_anchor.poll_interval_ms",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_ANCHOR_JOB_LOCK_SECONDS",
+            "chain_anchor.job_lock_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_RECEIPT_POLL_INTERVAL_SECONDS",
+            "chain_anchor.receipt_poll_interval_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_RECEIPT_TIMEOUT_SECONDS",
+            "chain_anchor.receipt_timeout_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_FINALITY_CONFIRMATIONS",
+            "chain_anchor.finality_confirmations",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_RETRY_MAX_ATTEMPTS",
+            "chain_anchor.retry.max_attempts",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_RETRY_INITIAL_BACKOFF_SECONDS",
+            "chain_anchor.retry.initial_backoff_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_RETRY_MAX_BACKOFF_SECONDS",
+            "chain_anchor.retry.max_backoff_seconds",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_ANCHOR_WALLET_ADDRESS",
+            "chain_anchor.wallets.anchor.address",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_ANCHOR_PRIVATE_KEY_ENV",
+            "chain_anchor.wallets.anchor.private_key_env",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_DEPLOYER_WALLET_ADDRESS",
+            "chain_anchor.wallets.deployer.address",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_DEPLOYER_PRIVATE_KEY_ENV",
+            "chain_anchor.wallets.deployer.private_key_env",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_AUTOMATION_WALLET_ADDRESS",
+            "chain_anchor.wallets.automation.address",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_AUTOMATION_PRIVATE_KEY_ENV",
+            "chain_anchor.wallets.automation.private_key_env",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_SALT_MANAGER_ENABLED",
+            "chain_anchor.salt_manager.enabled",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_SALT_ROOT_KEY_ENV",
+            "chain_anchor.salt_manager.root_key_env",
+        )?;
+
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_REGISTRY",
+            "chain_contracts.registry",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_DATA_ASSET_CERTIFICATE",
+            "chain_contracts.data_asset_certificate",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_DATA_VERSION_REGISTRY",
+            "chain_contracts.data_version_registry",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_QUALITY_PROFILE_REGISTRY",
+            "chain_contracts.quality_profile_registry",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_LICENSE_PROOF_REGISTRY",
+            "chain_contracts.license_proof_registry",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_ACCESS_GRANT_PROOF_REGISTRY",
+            "chain_contracts.access_grant_proof_registry",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_DELIVERY_PROOF_REGISTRY",
+            "chain_contracts.delivery_proof_registry",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_USAGE_MERKLE_ANCHOR",
+            "chain_contracts.usage_merkle_anchor",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_AUTOMATION_EXECUTOR",
+            "chain_contracts.contract_automation_executor",
+        )?;
+        builder = override_if_set(
+            builder,
+            "CHAIN_CONTRACT_DISPUTE_EVIDENCE_REGISTRY",
+            "chain_contracts.dispute_evidence_registry",
+        )?;
 
         builder = override_if_set(
             builder,
@@ -1894,10 +2188,179 @@ impl AppConfig {
             });
         }
 
-        require_positive_u64("chain.anvil_chain_id", self.chain.anvil_chain_id)?;
-        require_port("chain.anvil_host_port", self.chain.anvil_host_port)?;
-        require_non_empty("chain.evm_rpc_url", &self.chain.evm_rpc_url)?;
-        require_positive_u64("chain.evm_chain_id", self.chain.evm_chain_id)?;
+        require_non_empty(
+            "chain_anchor.default_network",
+            &self.chain_anchor.default_network,
+        )?;
+        require_non_empty(
+            "chain_anchor.worker_id_prefix",
+            &self.chain_anchor.worker_id_prefix,
+        )?;
+        require_positive_u64(
+            "chain_anchor.poll_interval_ms",
+            self.chain_anchor.poll_interval_ms,
+        )?;
+        require_positive_u64(
+            "chain_anchor.job_lock_seconds",
+            self.chain_anchor.job_lock_seconds,
+        )?;
+        require_positive_u64(
+            "chain_anchor.receipt_poll_interval_seconds",
+            self.chain_anchor.receipt_poll_interval_seconds,
+        )?;
+        require_positive_u64(
+            "chain_anchor.receipt_timeout_seconds",
+            self.chain_anchor.receipt_timeout_seconds,
+        )?;
+        require_positive_u64(
+            "chain_anchor.finality_confirmations",
+            self.chain_anchor.finality_confirmations,
+        )?;
+        require_positive_u64(
+            "chain_anchor.retry.max_attempts",
+            self.chain_anchor.retry.max_attempts,
+        )?;
+        require_positive_u64(
+            "chain_anchor.retry.initial_backoff_seconds",
+            self.chain_anchor.retry.initial_backoff_seconds,
+        )?;
+        require_positive_u64(
+            "chain_anchor.retry.max_backoff_seconds",
+            self.chain_anchor.retry.max_backoff_seconds,
+        )?;
+
+        require_non_empty(
+            "chain_anchor.wallets.anchor.address",
+            &self.chain_anchor.wallets.anchor.address,
+        )?;
+        require_non_empty(
+            "chain_anchor.wallets.anchor.private_key_env",
+            &self.chain_anchor.wallets.anchor.private_key_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.wallets.deployer.address",
+            &self.chain_anchor.wallets.deployer.address,
+        )?;
+        require_non_empty(
+            "chain_anchor.wallets.deployer.private_key_env",
+            &self.chain_anchor.wallets.deployer.private_key_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.wallets.automation.address",
+            &self.chain_anchor.wallets.automation.address,
+        )?;
+        require_non_empty(
+            "chain_anchor.wallets.automation.private_key_env",
+            &self.chain_anchor.wallets.automation.private_key_env,
+        )?;
+
+        if !self
+            .chain_anchor
+            .networks
+            .contains_key(self.chain_anchor.default_network.as_str())
+        {
+            return Err(ConfigError::Validation {
+                field: "chain_anchor.default_network",
+                reason: "must exist in chain_anchor.networks".to_string(),
+            });
+        }
+        for (key, network) in &self.chain_anchor.networks {
+            if network.chain_id == 0 {
+                return Err(ConfigError::Validation {
+                    field: "chain_anchor.networks.chain_id",
+                    reason: format!("network '{key}' chain_id must be greater than 0"),
+                });
+            }
+            if network.rpc_url.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "chain_anchor.networks.rpc_url",
+                    reason: format!("network '{key}' rpc_url must not be empty"),
+                });
+            }
+            if network.finality_confirmations == 0 {
+                return Err(ConfigError::Validation {
+                    field: "chain_anchor.networks.finality_confirmations",
+                    reason: format!(
+                        "network '{key}' finality_confirmations must be greater than 0"
+                    ),
+                });
+            }
+        }
+
+        require_non_empty(
+            "chain_anchor.salt_manager.root_key_env",
+            &self.chain_anchor.salt_manager.root_key_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.asset_salt_env",
+            &self.chain_anchor.salt_manager.asset_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.version_salt_env",
+            &self.chain_anchor.salt_manager.version_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.quality_salt_env",
+            &self.chain_anchor.salt_manager.quality_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.license_salt_env",
+            &self.chain_anchor.salt_manager.license_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.grant_salt_env",
+            &self.chain_anchor.salt_manager.grant_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.delivery_salt_env",
+            &self.chain_anchor.salt_manager.delivery_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.usage_salt_env",
+            &self.chain_anchor.salt_manager.usage_salt_env,
+        )?;
+        require_non_empty(
+            "chain_anchor.salt_manager.audit_salt_env",
+            &self.chain_anchor.salt_manager.audit_salt_env,
+        )?;
+
+        require_non_empty("chain_contracts.registry", &self.chain_contracts.registry)?;
+        require_non_empty(
+            "chain_contracts.data_asset_certificate",
+            &self.chain_contracts.data_asset_certificate,
+        )?;
+        require_non_empty(
+            "chain_contracts.data_version_registry",
+            &self.chain_contracts.data_version_registry,
+        )?;
+        require_non_empty(
+            "chain_contracts.quality_profile_registry",
+            &self.chain_contracts.quality_profile_registry,
+        )?;
+        require_non_empty(
+            "chain_contracts.license_proof_registry",
+            &self.chain_contracts.license_proof_registry,
+        )?;
+        require_non_empty(
+            "chain_contracts.access_grant_proof_registry",
+            &self.chain_contracts.access_grant_proof_registry,
+        )?;
+        require_non_empty(
+            "chain_contracts.delivery_proof_registry",
+            &self.chain_contracts.delivery_proof_registry,
+        )?;
+        require_non_empty(
+            "chain_contracts.usage_merkle_anchor",
+            &self.chain_contracts.usage_merkle_anchor,
+        )?;
+        require_non_empty(
+            "chain_contracts.contract_automation_executor",
+            &self.chain_contracts.contract_automation_executor,
+        )?;
+        require_non_empty(
+            "chain_contracts.dispute_evidence_registry",
+            &self.chain_contracts.dispute_evidence_registry,
+        )?;
 
         require_positive_u64(
             "security.jwt_access_token_ttl_seconds",

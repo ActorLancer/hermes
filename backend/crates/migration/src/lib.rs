@@ -34,6 +34,8 @@ mod m20260521_000031_quota_reconcile_job_v2;
 mod m20260521_000032_gateway_policy_template_hard_cut;
 mod m20260521_000033_add_streaming_download_session_status;
 mod m20260521_000034_gateway_route_binding_constraints;
+mod m20260521_000035_phase9_chain_anchor_foundation;
+mod m20260521_000036_fix_chain_merkle_updated_at;
 
 pub struct Migrator;
 
@@ -75,6 +77,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260521_000032_gateway_policy_template_hard_cut::Migration),
             Box::new(m20260521_000033_add_streaming_download_session_status::Migration),
             Box::new(m20260521_000034_gateway_route_binding_constraints::Migration),
+            Box::new(m20260521_000035_phase9_chain_anchor_foundation::Migration),
+            Box::new(m20260521_000036_fix_chain_merkle_updated_at::Migration),
         ]
     }
 }

@@ -22,7 +22,7 @@ impl EventHandler for AuditAppendHandler {
     }
 
     fn interested_subjects(&self) -> &'static [&'static str] {
-        &["hermes.*.audit.append.v1"]
+        &["hermes.*.audit.log.created.v1"]
     }
 
     async fn handle(
@@ -145,6 +145,9 @@ mod tests {
                 .connect_lazy("postgres://localhost/invalid")
                 .expect("lazy pool"),
         };
-        assert_eq!(handler.interested_subjects(), ["hermes.*.audit.append.v1"]);
+        assert_eq!(
+            handler.interested_subjects(),
+            ["hermes.*.audit.log.created.v1"]
+        );
     }
 }

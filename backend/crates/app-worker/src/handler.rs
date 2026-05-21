@@ -100,7 +100,7 @@ mod tests {
         ));
         assert!(subject_matches_pattern(
             "hermes.*.audit.>",
-            "hermes.local.audit.append.v1"
+            "hermes.local.audit.log.created.v1"
         ));
         assert!(!subject_matches_pattern(
             "hermes.*.email.send.v1",

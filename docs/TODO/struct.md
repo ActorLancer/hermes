@@ -12,7 +12,8 @@ backend/
 │   ├── 30-nats.toml                        # NATS 开发环境配置
 │   ├── 40-storage.toml                     # MinIO/S3 存储配置
 │   ├── 50-smtp.toml                        # SMTP/Mailpit 配置
-│   └── 60-chain.toml                       # Anvil/EVM 链配置
+│   ├── 100-chain-anchor.toml               # Phase 9 链锚定配置
+│   └── 101-chain-contracts.toml            # Phase 9 合约地址与策略配置
 └── crates/
     ├── cli/
     │   ├── Cargo.toml                      # CLI 二进制 crate 依赖

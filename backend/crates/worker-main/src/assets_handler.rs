@@ -905,7 +905,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
             Self::schedule_staging_cleanup(&mut tx, job_id, &staging_prefix).await?;
 
             let subject = format!(
-                "hermes.{}.quality.profile.generated.v1",
+                "hermes.{}.quality.report.generated.v1",
                 self.nats_environment
             );
             sqlx::query(
@@ -914,7 +914,7 @@ impl EventHandler for DataAssetFileUploadedHandler {
                     id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
                     payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
                 ) VALUES (
-                    $1, 'DataAssetProfileGenerated', 1, $2, 'data_asset', $3, $4,
+                    $1, 'quality.report.generated.v1', 1, $2, 'data_asset', $3, $4,
                     $5, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
                 )
                 "#,

@@ -1375,6 +1375,39 @@ impl AssetRepository for SqlxAuthRepositories {
             .execute(&mut *tx)
             .await
             .map_err(map_asset_error)?;
+
+            // Phase 9 chain pipeline trigger: publish canonical version-published event.
+            let chain_subject = format!(
+                "hermes.{}.asset.version.published.v1",
+                self.nats_environment
+            );
+            sqlx::query(
+                r#"
+                INSERT INTO outbox_events (
+                    id, event_type, event_version, subject, aggregate_type, aggregate_id, actor_user_id,
+                    correlation_id, causation_id, payload, metadata, status, max_attempts, next_attempt_at, occurred_at, created_at, updated_at
+                )
+                VALUES (
+                    $1, 'asset.version.published.v1', 1, $2, 'data_asset_version', $3, $4,
+                    $5, $6, $7, '{}'::jsonb, 'pending', 10, NOW(), NOW(), NOW(), NOW()
+                )
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(chain_subject)
+            .bind(version_id)
+            .bind(reviewer_user_id)
+            .bind(correlation_id.clone())
+            .bind(optional_uuid_from_string(&request_id))
+            .bind(serde_json::json!({
+                "asset_id": asset_id,
+                "version_id": version_id,
+                "review_request_id": review_request_id,
+                "status": "published"
+            }))
+            .execute(&mut *tx)
+            .await
+            .map_err(map_asset_error)?;
         }
         tx.commit().await.map_err(map_asset_error)?;
         row_to_review_summary(&row).map(Some)

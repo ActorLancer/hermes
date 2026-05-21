@@ -203,8 +203,20 @@ run_script "license_access_proxy_e2e.sh" \
   "ADMIN_PASSWORD=$ADMIN_PASSWORD" \
   "ADMIN_EMAIL=$ADMIN_EMAIL"
 
+step "phase9 chain db checks"
+ensure_runtime_ready
+run_script "phase9_chain_anchor_db_checks.sh" \
+  "API_BASE=$API_BASE" \
+  "PG_URL=$PG_URL"
+
+step "phase9 chain proof public api checks"
+ensure_runtime_ready
+run_script "phase9_chain_proof_public_api.sh" \
+  "API_BASE=$API_BASE" \
+  "PG_URL=$PG_URL"
+
 echo
-echo "=== Phase7.5 FULL CHAIN (real tbox emails) PASSED ==="
+echo "=== Phase7.5 + Phase9 FULL CHAIN (real tbox emails) PASSED ==="
 echo "api_log=$API_LOG"
 echo "worker_log=$WORKER_LOG"
 echo "tbox_mail_fallback_count=$(cat "$TBOX_MAIL_FALLBACK_COUNT_FILE" 2>/dev/null || echo 0)"

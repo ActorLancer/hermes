@@ -87,7 +87,7 @@ fi
 
 # Subject 模板
 EMAIL_SUBJECT="hermes.${NATS_ENV}.email.send.v1"
-AUDIT_SUBJECT="hermes.${NATS_ENV}.audit.append.v1"
+AUDIT_SUBJECT="hermes.${NATS_ENV}.audit.log.created.v1"
 CHAIN_SUBJECT="hermes.${NATS_ENV}.chain.anchor.requested.v1"
 QUALITY_SUBJECT="hermes.${NATS_ENV}.quality.profile.requested.v1"
 FILE_SUBJECT="hermes.${NATS_ENV}.file.scan.requested.v1"

@@ -1,0 +1,44 @@
+[chain_anchor]
+enabled = true
+default_network = "anvil_local"
+worker_id_prefix = "chain-worker"
+poll_interval_ms = 1000
+job_lock_seconds = 60
+receipt_poll_interval_seconds = 3
+receipt_timeout_seconds = 120
+finality_confirmations = 1
+
+[chain_anchor.retry]
+max_attempts = 10
+initial_backoff_seconds = 5
+max_backoff_seconds = 300
+
+[chain_anchor.wallets.anchor]
+address = "0x0000000000000000000000000000000000000000"
+private_key_env = "CHAIN_ANCHOR_PRIVATE_KEY"
+
+[chain_anchor.wallets.deployer]
+address = "0x0000000000000000000000000000000000000000"
+private_key_env = "CHAIN_DEPLOYER_PRIVATE_KEY"
+
+[chain_anchor.wallets.automation]
+address = "0x0000000000000000000000000000000000000000"
+private_key_env = "CHAIN_AUTOMATION_PRIVATE_KEY"
+
+[chain_anchor.networks.anvil_local]
+chain_id = 31337
+rpc_url = "http://localhost:8545"
+explorer_base_url = ""
+finality_confirmations = 1
+
+[chain_anchor.salt_manager]
+enabled = true
+root_key_env = "CHAIN_SALT_ROOT_KEY"
+asset_salt_env = "CHAIN_SALT_ASSET"
+version_salt_env = "CHAIN_SALT_VERSION"
+quality_salt_env = "CHAIN_SALT_QUALITY"
+license_salt_env = "CHAIN_SALT_LICENSE"
+grant_salt_env = "CHAIN_SALT_GRANT"
+delivery_salt_env = "CHAIN_SALT_DELIVERY"
+usage_salt_env = "CHAIN_SALT_USAGE"
+audit_salt_env = "CHAIN_SALT_AUDIT"

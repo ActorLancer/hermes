@@ -61,7 +61,7 @@ event_handler_runs / 幂等表 / 业务副作用
 
 ```text
 email.send.v1
-audit.append.v1
+audit.log.created.v1
 chain.anchor.requested.v1
 quality.profile.requested.v1
 file.scan.requested.v1
@@ -179,7 +179,7 @@ HERMES_DLQ
 
 ```text
 hermes.dev.email.send.v1
-hermes.dev.audit.append.v1
+hermes.dev.audit.log.created.v1
 hermes.dev.chain.anchor.requested.v1
 hermes.dev.quality.profile.requested.v1
 hermes.dev.file.scan.requested.v1

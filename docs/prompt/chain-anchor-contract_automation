@@ -2,15 +2,13 @@
 
 你正在开发数据交易平台 ActorLancer/hermes：
 
-- GitHub：`https://github.com/ActorLancer/hermes`
-- 分支：`dev`
 - 技术栈：Rust workspace + Axum + Tokio + PostgreSQL + Redis + NATS JetStream + MinIO + ClickHouse + Anvil + Solidity + Foundry + OpenZeppelin + Alloy
 - 当前已完成：基础设施、认证、安全加固、日志、outbox/worker/NATS/DLQ、轻量 AuthZ、数据资产湖仓底座、质量画像、审核通知、Listing/Sales Plan、Order/Alipay Sandbox Payment、License / Access Grant、Delivery / Access
 - 当前目标：实现 Phase 9：Chain / Anchor / Contract Automation
 
 ## 一、阶段目标
 
-实现链上存证、链下审计、智能合约自动化执行能力（必须完整阅读 docs/design/chain-anchor-contract_automation.md 文档，这是此阶段执行的设计方案和实施计划文档）：
+实现链上存证、链下审计、智能合约自动化执行能力（必须完整阅读 docs/design/chain-anchor-contract_automation_p9.md 文档，这是此阶段执行的设计方案和实施计划文档）：
 
 1. 数据资产确权证明
 2. 数据版本不可篡改证明

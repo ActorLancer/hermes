@@ -1,7 +1,7 @@
 // Downstream handlers reserved for later phases.
 //
 // TODO(phase6+):
-// - `audit.append.v1`: persist business audit append workflow with retry semantics.
+// - `audit.log.created.v1`: persist business audit append workflow with retry semantics.
 // - `chain.anchor.requested.v1`: submit anchor request and reconcile tx hash/status.
 // - `quality.profile.requested.v1`: trigger quality profiling pipeline and persist report hash.
 // - `file.scan.requested.v1`: run malware/content scan and update file risk state.
@@ -93,7 +93,7 @@ define_stub_handler!(
     audit_append_requested,
     AuditAppendRequestedHandler,
     "audit-append-requested",
-    ["hermes.*.audit.append.v1"]
+    ["hermes.*.audit.log.created.v1"]
 );
 define_stub_handler!(
     chain_anchor_requested,
@@ -142,7 +142,7 @@ mod tests {
             .expect("register file");
 
         let cases = [
-            ("hermes.dev.audit.append.v1", "audit-append-requested"),
+            ("hermes.dev.audit.log.created.v1", "audit-append-requested"),
             (
                 "hermes.dev.chain.anchor.requested.v1",
                 "chain-anchor-requested",

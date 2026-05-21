@@ -1,0 +1,27 @@
+[package]
+name = "worker-chain"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+alloy.workspace = true
+app-chain = { path = "../app-chain" }
+domain-chain = { path = "../domain-chain" }
+infra-chain-evm = { path = "../infra-chain-evm" }
+infra-chain-merkle = { path = "../infra-chain-merkle" }
+infra-chain-postgres = { path = "../infra-chain-postgres" }
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+infra-redis = { path = "../infra-redis" }
+worker-main = { path = "../worker-main" }
+tokio.workspace = true
+tracing.workspace = true
+
+[lib]
+name = "worker_chain"
+path = "src/lib.rs"
+
+[[bin]]
+name = "worker-chain"
+path = "src/main.rs"

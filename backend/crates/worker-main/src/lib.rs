@@ -2,6 +2,7 @@ mod access_events_handler;
 mod assets_handler;
 mod audit_handler;
 mod authz_handler;
+mod chain;
 mod license_handler;
 mod metering;
 mod quota_reconcile;

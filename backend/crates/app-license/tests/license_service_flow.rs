@@ -879,7 +879,7 @@ async fn access_grants_api_usage_check_rejects_invalid_update() {
 
 #[tokio::test]
 #[serial]
-async fn license_chain_status_enum_matches_phase7_design_values() {
+async fn license_chain_status_enum_matches_phase9_design_values() {
     let (pool, _service, _cfg) = setup().await;
 
     let labels: Vec<String> = sqlx::query_scalar(
@@ -903,6 +903,8 @@ async fn license_chain_status_enum_matches_phase7_design_values() {
             "submitted".to_string(),
             "confirmed".to_string(),
             "failed".to_string(),
+            "reorged".to_string(),
+            "superseded".to_string(),
         ]
     );
 }

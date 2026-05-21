@@ -24,3 +24,7 @@ tmp/
 services-go/tbox/config/config.yaml
 AGENTS.md
 services-go/tbox/tbox
+CLAUDE.md
+contracts/out/
+contracts/lib/
+contracts/cache/

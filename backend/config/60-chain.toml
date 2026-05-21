@@ -1,5 +1,0 @@
-[chain]
-anvil_chain_id = 31337
-anvil_host_port = 8545
-evm_rpc_url = "http://localhost:8545"
-evm_chain_id = 31337

@@ -16,6 +16,7 @@ use crate::{
         },
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
+        chain::{admin_chain_router, buyer_chain_router, public_chain_router},
         health::{live, ready},
         licenses::{admin_license_router, buyer_license_router, seller_license_router},
         listings::{
@@ -93,11 +94,14 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", review_assets_router(state.clone()))
         .nest("/api/v1", public_listings_router(state.clone()))
         .nest("/api/v1/public", public_assets_router(state.clone()))
+        .nest("/api/v1", public_chain_router(state.clone()))
+        .nest("/api/v1", buyer_chain_router(state.clone()))
         .nest("/api/v1", notification_router(state.clone()))
         .nest("/api/v1", order_payment_router(state.clone()))
         .nest("/api/v1/me", me_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .nest("/api/v1/admin", admin_authz_router(state.clone()))
+        .nest("/api/v1/admin", admin_chain_router(state.clone()))
         .nest("/api/v1/admin", admin_order_payment_router(state.clone()))
         .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", api_doc))
         // Axum applies layers inside-out, so this order yields:

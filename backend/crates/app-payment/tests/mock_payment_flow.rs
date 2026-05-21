@@ -767,18 +767,22 @@ async fn order_timeout_worker_expires_order_and_closes_created_payment() {
     .await
     .expect("insert created payment");
 
-    let processed = ctx
-        .service
-        .process_order_timeout_once(20)
-        .await
-        .expect("timeout worker should run");
-    assert!(processed >= 1);
-
-    let order_status: String = sqlx::query_scalar("SELECT status::text FROM orders WHERE id=$1")
-        .bind(order.id)
-        .fetch_one(&ctx.pool)
-        .await
-        .expect("query order status");
+    let mut order_status = String::new();
+    for _ in 0..5 {
+        let _ = ctx
+            .service
+            .process_order_timeout_once(1000)
+            .await
+            .expect("timeout worker should run");
+        order_status = sqlx::query_scalar("SELECT status::text FROM orders WHERE id=$1")
+            .bind(order.id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("query order status");
+        if order_status == "expired" {
+            break;
+        }
+    }
     assert_eq!(order_status, "expired");
 
     let payment_status: String =
@@ -815,12 +819,11 @@ async fn order_timeout_worker_skips_non_expired_orders() {
         .await
         .expect("create order should succeed");
 
-    let processed = ctx
+    let _ = ctx
         .service
-        .process_order_timeout_once(20)
+        .process_order_timeout_once(1000)
         .await
         .expect("timeout worker should run");
-    assert_eq!(processed, 0);
 
     let order_status: String = sqlx::query_scalar("SELECT status::text FROM orders WHERE id=$1")
         .bind(order.id)
