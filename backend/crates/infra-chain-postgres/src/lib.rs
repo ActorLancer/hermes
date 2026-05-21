@@ -86,6 +86,19 @@ pub struct ChainTransactionRow {
     pub updated_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainAnchorRow {
+    pub id: Uuid,
+    pub anchor_type: String,
+    pub subject_type: String,
+    pub subject_id: Uuid,
+    pub status: String,
+    pub tx_hash: Option<String>,
+    pub network_id: Uuid,
+    pub contract_method: String,
+    pub contract_address: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateAnchorInput {
     pub network_id: Uuid,
@@ -204,6 +217,34 @@ pub struct ChainProofRecord {
     pub confirmed_at: Option<OffsetDateTime>,
     pub failed_at: Option<OffsetDateTime>,
     pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainAutomationActionRow {
+    pub id: Uuid,
+    pub network_id: Uuid,
+    pub action_type: String,
+    pub target_type: String,
+    pub target_id: Uuid,
+    pub target_uid_hash: String,
+    pub payload: Value,
+    pub payload_hash: String,
+    pub status: String,
+    pub executable_after: OffsetDateTime,
+    pub expires_at: Option<OffsetDateTime>,
+    pub anchor_id: Option<Uuid>,
+    pub tx_hash: Option<String>,
+    pub idempotency_key: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MerkleSourceRow {
+    pub source_id: Uuid,
+    pub source_event_id: Option<String>,
+    pub occurred_at: OffsetDateTime,
+    pub canonical_payload: Value,
 }
 
 impl ChainProofRecord {
@@ -465,6 +506,99 @@ impl ChainPostgresRepository {
         Ok(())
     }
 
+    pub async fn create_transaction_attempt(
+        &self,
+        transaction_id: Uuid,
+        tx_hash: &str,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            INSERT INTO chain_transaction_attempts (
+                transaction_id, attempt_no, tx_hash, status, submitted_at
+            ) VALUES (
+                $1,
+                (
+                    SELECT COALESCE(MAX(attempt_no), 0) + 1
+                    FROM chain_transaction_attempts
+                    WHERE transaction_id = $1
+                ),
+                $2,
+                'submitted',
+                NOW()
+            )
+            ON CONFLICT (tx_hash)
+            DO UPDATE SET
+                status = 'submitted',
+                error_message = NULL,
+                submitted_at = NOW()
+            "#,
+        )
+        .bind(transaction_id)
+        .bind(tx_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_transaction_attempt_confirmed(
+        &self,
+        tx_hash: &str,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_transaction_attempts
+            SET status='confirmed',
+                confirmed_at=NOW(),
+                error_message=NULL
+            WHERE tx_hash=$1
+            "#,
+        )
+        .bind(tx_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_transaction_attempt_failed(
+        &self,
+        tx_hash: &str,
+        error_message: &str,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_transaction_attempts
+            SET status='failed',
+                error_message=$2
+            WHERE tx_hash=$1
+            "#,
+        )
+        .bind(tx_hash)
+        .bind(error_message)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_submitted_transactions(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ChainTransactionRow>, ChainPgError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT *
+            FROM chain_transactions
+            WHERE status='submitted'
+            ORDER BY submitted_at ASC NULLS LAST, created_at ASC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(parse_chain_transaction_row).collect()
+    }
+
     pub async fn mark_transaction_confirmed(
         &self,
         tx_hash: &str,
@@ -521,6 +655,32 @@ impl ChainPostgresRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn get_anchor(
+        &self,
+        anchor_id: Uuid,
+    ) -> Result<Option<ChainAnchorRow>, ChainPgError> {
+        let row = sqlx::query(
+            "SELECT id, anchor_type, subject_type, subject_id, status, tx_hash, network_id, contract_method, contract_address FROM chain_anchors WHERE id=$1",
+        )
+        .bind(anchor_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ChainAnchorRow {
+            id: row.try_get("id")?,
+            anchor_type: row.try_get("anchor_type")?,
+            subject_type: row.try_get("subject_type")?,
+            subject_id: row.try_get("subject_id")?,
+            status: row.try_get("status")?,
+            tx_hash: row.try_get("tx_hash")?,
+            network_id: row.try_get("network_id")?,
+            contract_method: row.try_get("contract_method")?,
+            contract_address: row.try_get("contract_address")?,
+        }))
     }
 
     pub async fn mark_anchor_confirmed(
@@ -691,6 +851,144 @@ impl ChainPostgresRepository {
         Ok(())
     }
 
+    pub async fn mark_merkle_batch_status(
+        &self,
+        batch_id: Uuid,
+        status: &str,
+        anchor_id: Option<Uuid>,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_merkle_batches
+            SET status=$2,
+                anchor_id=COALESCE($3, anchor_id),
+                updated_at=NOW()
+            WHERE id=$1
+            "#,
+        )
+        .bind(batch_id)
+        .bind(status)
+        .bind(anchor_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_merkle_batch_anchored_by_anchor(
+        &self,
+        anchor_id: Uuid,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_merkle_batches
+            SET status='anchored',
+                anchored_at=NOW(),
+                updated_at=NOW()
+            WHERE anchor_id=$1
+            "#,
+        )
+        .bind(anchor_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_merkle_batch_failed_by_anchor(
+        &self,
+        anchor_id: Uuid,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_merkle_batches
+            SET status='failed',
+                updated_at=NOW()
+            WHERE anchor_id=$1
+            "#,
+        )
+        .bind(anchor_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_usage_merkle_source_rows(
+        &self,
+        period_start: OffsetDateTime,
+        period_end: OffsetDateTime,
+        max_rows: i64,
+    ) -> Result<Vec<MerkleSourceRow>, ChainPgError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              id AS source_id,
+              event_id AS source_event_id,
+              occurred_at,
+              jsonb_build_object(
+                'event_id', event_id,
+                'event_type', event_type,
+                'subject_type', subject_type,
+                'subject_id', subject_id,
+                'usage_unit', usage_unit,
+                'usage_value', usage_value,
+                'source', source,
+                'request_id', request_id,
+                'occurred_at', occurred_at,
+                'payload', payload
+              ) AS canonical_payload
+            FROM usage_events
+            WHERE occurred_at >= $1
+              AND occurred_at < $2
+            ORDER BY occurred_at ASC, id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(period_start)
+        .bind(period_end)
+        .bind(max_rows)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(parse_merkle_source_row).collect()
+    }
+
+    pub async fn load_audit_merkle_source_rows(
+        &self,
+        period_start: OffsetDateTime,
+        period_end: OffsetDateTime,
+        max_rows: i64,
+    ) -> Result<Vec<MerkleSourceRow>, ChainPgError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              id AS source_id,
+              event_hash AS source_event_id,
+              created_at AS occurred_at,
+              jsonb_build_object(
+                'action', action,
+                'resource_type', resource_type,
+                'resource_id', resource_id,
+                'request_id', request_id,
+                'correlation_id', correlation_id,
+                'event_hash', event_hash,
+                'created_at', created_at,
+                'payload', payload
+              ) AS canonical_payload
+            FROM audit_logs
+            WHERE created_at >= $1
+              AND created_at < $2
+            ORDER BY created_at ASC, id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(period_start)
+        .bind(period_end)
+        .bind(max_rows)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(parse_merkle_source_row).collect()
+    }
+
     pub async fn create_license_proof(
         &self,
         input: &CreateLicenseProofInput,
@@ -718,6 +1016,91 @@ impl ChainPostgresRepository {
         Ok(proof_id)
     }
 
+    pub async fn lock_next_automation_action(
+        &self,
+    ) -> Result<Option<ChainAutomationActionRow>, ChainPgError> {
+        let row = sqlx::query(
+            r#"
+            WITH candidate AS (
+                SELECT id
+                FROM chain_automation_actions
+                WHERE status IN ('scheduled', 'failed')
+                  AND executable_after <= NOW()
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                ORDER BY executable_after ASC, created_at ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE chain_automation_actions a
+            SET status='submitted',
+                updated_at=NOW()
+            FROM candidate
+            WHERE a.id = candidate.id
+              AND a.status IN ('scheduled', 'failed')
+            RETURNING a.*
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(parse_chain_automation_action_row).transpose()
+    }
+
+    pub async fn get_automation_action(
+        &self,
+        action_id: Uuid,
+    ) -> Result<Option<ChainAutomationActionRow>, ChainPgError> {
+        let row = sqlx::query("SELECT * FROM chain_automation_actions WHERE id=$1")
+            .bind(action_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(parse_chain_automation_action_row).transpose()
+    }
+
+    pub async fn mark_automation_action_executed(
+        &self,
+        action_id: Uuid,
+        tx_hash: &str,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_automation_actions
+            SET status='executed',
+                tx_hash=$2,
+                updated_at=NOW()
+            WHERE id=$1
+              AND status='submitted'
+            "#,
+        )
+        .bind(action_id)
+        .bind(tx_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_automation_action_failed(
+        &self,
+        action_id: Uuid,
+        tx_hash: Option<&str>,
+    ) -> Result<(), ChainPgError> {
+        sqlx::query(
+            r#"
+            UPDATE chain_automation_actions
+            SET status='failed',
+                tx_hash=COALESCE($2, tx_hash),
+                updated_at=NOW()
+            WHERE id=$1
+              AND status IN ('submitted', 'scheduled')
+            "#,
+        )
+        .bind(action_id)
+        .bind(tx_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn get_chain_proof(&self, proof_id: Uuid) -> Result<ChainProofRecord, ChainPgError> {
         let row = sqlx::query(
             r#"
@@ -738,6 +1121,34 @@ impl ChainPostgresRepository {
         .await?;
 
         ChainProofRecord::from_row(row)
+    }
+
+    pub async fn get_latest_license_proof(
+        &self,
+        license_id: Uuid,
+    ) -> Result<Option<ChainProofRecord>, ChainPgError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, domain, subject_id, subject_version,
+                proof_type, proof_hash, payload_hash, status,
+                chain_id, contract_address, tx_hash,
+                block_number, block_hash, confirmations,
+                error_code, error_message, retry_count,
+                idempotency_key, created_at,
+                submitted_at, confirmed_at, failed_at, updated_at
+            FROM chain_proof_records
+            WHERE domain = 'license'
+              AND subject_id = $1
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(license_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(ChainProofRecord::from_row).transpose()
     }
 
     pub async fn mark_proof_submitted(
@@ -1001,6 +1412,38 @@ fn parse_chain_transaction_row(
         confirmed_at: row.try_get("confirmed_at")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn parse_chain_automation_action_row(
+    row: sqlx::postgres::PgRow,
+) -> Result<ChainAutomationActionRow, ChainPgError> {
+    Ok(ChainAutomationActionRow {
+        id: row.try_get("id")?,
+        network_id: row.try_get("network_id")?,
+        action_type: row.try_get("action_type")?,
+        target_type: row.try_get("target_type")?,
+        target_id: row.try_get("target_id")?,
+        target_uid_hash: row.try_get("target_uid_hash")?,
+        payload: row.try_get("payload")?,
+        payload_hash: row.try_get("payload_hash")?,
+        status: row.try_get("status")?,
+        executable_after: row.try_get("executable_after")?,
+        expires_at: row.try_get("expires_at")?,
+        anchor_id: row.try_get("anchor_id")?,
+        tx_hash: row.try_get("tx_hash")?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn parse_merkle_source_row(row: sqlx::postgres::PgRow) -> Result<MerkleSourceRow, ChainPgError> {
+    Ok(MerkleSourceRow {
+        source_id: row.try_get("source_id")?,
+        source_event_id: row.try_get("source_event_id")?,
+        occurred_at: row.try_get("occurred_at")?,
+        canonical_payload: row.try_get("canonical_payload")?,
     })
 }
 

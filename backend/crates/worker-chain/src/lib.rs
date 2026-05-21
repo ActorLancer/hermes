@@ -1,11 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{env, sync::Arc};
 
 use anyhow::Context;
 use infra_chain_evm::{AlloyEvmClient, EvmNetworkConfig};
 use infra_chain_merkle::{
-    CanonicalJsonHasher, ChainHashDomain, GlobalSaltManager, MerkleProofGenerator,
-    MerkleProofVerifier, MerkleTreeBuilder, PayloadHashService, SaltManagerEnvRefs,
-    SubjectHashService,
+    CanonicalJsonHasher, GlobalSaltManager, MerkleProofGenerator, MerkleProofVerifier,
+    MerkleTreeBuilder, PayloadHashService, SaltManagerEnvRefs, SubjectHashService,
 };
 use infra_chain_postgres::ChainPostgresRepository;
 use infra_config::AppConfig;
@@ -49,21 +48,14 @@ impl ChainRuntime {
         let evm = AlloyEvmClient::new(EvmNetworkConfig {
             chain_id: network.chain_id,
             rpc_url: network.rpc_url.clone(),
+            anchor_private_key: env::var(&config.chain_anchor.wallets.anchor.private_key_env)
+                .with_context(|| {
+                    format!(
+                        "missing chain anchor private key env '{}'",
+                        config.chain_anchor.wallets.anchor.private_key_env
+                    )
+                })?,
         });
-
-        let mut domain_salts = HashMap::new();
-        for domain in [
-            ChainHashDomain::Asset,
-            ChainHashDomain::Version,
-            ChainHashDomain::Quality,
-            ChainHashDomain::License,
-            ChainHashDomain::Grant,
-            ChainHashDomain::Delivery,
-            ChainHashDomain::Usage,
-            ChainHashDomain::Audit,
-        ] {
-            domain_salts.insert(domain, domain.as_str().to_string());
-        }
 
         let salt_manager = Arc::new(
             GlobalSaltManager::from_env(&SaltManagerEnvRefs {
@@ -77,7 +69,6 @@ impl ChainRuntime {
                 usage_salt_env: config.chain_anchor.salt_manager.usage_salt_env.clone(),
                 audit_salt_env: config.chain_anchor.salt_manager.audit_salt_env.clone(),
             })
-            .or_else(|_| GlobalSaltManager::new("local-root-key".to_string(), domain_salts))
             .context("build global salt manager")?,
         );
 

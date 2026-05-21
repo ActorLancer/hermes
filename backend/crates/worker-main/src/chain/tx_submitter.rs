@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use alloy::primitives::keccak256;
+use alloy::primitives::{Address, U256};
 use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
@@ -8,7 +8,7 @@ use infra_chain_postgres::{ChainAnchorJobStatus, CreateTransactionInput};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::ChainHandlerServices;
+use super::{ChainHandlerServices, calldata::build_job_call};
 
 #[derive(Clone)]
 pub struct ChainTransactionSubmitterHandler {
@@ -28,7 +28,10 @@ impl EventHandler for ChainTransactionSubmitterHandler {
     }
 
     fn interested_subjects(&self) -> &'static [&'static str] {
-        &["hermes.*.chain.anchor.job_created.v1"]
+        &[
+            "hermes.*.chain.anchor.job_created.v1",
+            "hermes.*.chain.anchor.requested.v1",
+        ]
     }
 
     async fn handle(
@@ -36,14 +39,14 @@ impl EventHandler for ChainTransactionSubmitterHandler {
         _ctx: HandlerContext,
         event: EventEnvelope,
     ) -> Result<HandlerResult, HandlerError> {
-        let job_id = event
+        let requested_job_id = event
             .payload
             .get("job_id")
             .and_then(|v| v.as_str())
-            .and_then(|v| Uuid::parse_str(v).ok())
-            .ok_or_else(|| HandlerError::InvalidPayload("missing job_id".to_string()))?;
+            .and_then(|v| Uuid::parse_str(v).ok());
 
-        let lock_key = self.services.redis_key_tx_submit(job_id);
+        let job_id_for_lock = requested_job_id.unwrap_or(event.event_id);
+        let lock_key = self.services.redis_key_tx_submit(job_id_for_lock);
         let acquired = self
             .services
             .redis_lock(
@@ -54,7 +57,7 @@ impl EventHandler for ChainTransactionSubmitterHandler {
             .await?;
         if !acquired {
             return Ok(HandlerResult::Skipped(format!(
-                "tx submit lock already exists for job {job_id}"
+                "tx submit lock already exists for job {job_id_for_lock}"
             )));
         }
 
@@ -77,44 +80,76 @@ impl EventHandler for ChainTransactionSubmitterHandler {
                 ));
             }
 
-            let Some(job) = self
-                .services
-                .repo
-                .get_job(job_id)
-                .await
-                .map_err(|e| HandlerError::Transient(e.to_string()))?
-            else {
-                return Ok(HandlerResult::Skipped(format!("job {job_id} not found")));
+            let job = if let Some(job_id) = requested_job_id {
+                let Some(job) = self
+                    .services
+                    .repo
+                    .get_job(job_id)
+                    .await
+                    .map_err(|e| HandlerError::Transient(e.to_string()))?
+                else {
+                    return Ok(HandlerResult::Skipped(format!("job {job_id} not found")));
+                };
+                job
+            } else {
+                let worker_id = format!(
+                    "{}-{}",
+                    self.services.chain_anchor.worker_id_prefix, event.event_id
+                );
+                let Some(job) = self
+                    .services
+                    .repo
+                    .lock_next_job(
+                        &worker_id,
+                        self.services.chain_anchor.job_lock_seconds as i64,
+                    )
+                    .await
+                    .map_err(|e| HandlerError::Transient(e.to_string()))?
+                else {
+                    return Ok(HandlerResult::Skipped(
+                        "no ready chain job found".to_string(),
+                    ));
+                };
+                job
             };
 
             if !matches!(job.status.as_str(), "pending" | "retrying" | "locked") {
                 return Ok(HandlerResult::Skipped(format!(
-                    "job {job_id} status {} not submit-ready",
-                    job.status
+                    "job {} status {} not submit-ready",
+                    job.id, job.status
                 )));
             }
 
-            let to_address = job
-                .payload
-                .get("contract_address")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    HandlerError::InvalidPayload("missing contract_address".to_string())
-                })?
-                .to_string();
-            let method_name = job
-                .payload
-                .get("contract_method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown_method")
-                .to_string();
-
-            let tx_hash = format!(
-                "0x{}",
-                hex::encode(keccak256(
-                    format!("{}:{}", job.id, event.event_id).as_bytes()
-                ))
-            );
+            let from = self
+                .services
+                .chain_anchor
+                .wallets
+                .anchor
+                .address
+                .parse::<Address>()
+                .map_err(|e| {
+                    HandlerError::InvalidPayload(format!("invalid anchor wallet address: {e}"))
+                })?;
+            let nonce = self
+                .services
+                .evm
+                .get_transaction_count(from)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            let call = build_job_call(&self.services, &job)?;
+            let submission = self
+                .services
+                .evm
+                .submit_write(&infra_chain_evm::EvmWriteRequest {
+                    from,
+                    to: call.to,
+                    data: call.data.clone(),
+                    value_wei: U256::ZERO,
+                    nonce: Some(nonce),
+                })
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            let tx_hash = submission.tx_hash;
 
             let tx_create_result = self
                 .services
@@ -124,20 +159,26 @@ impl EventHandler for ChainTransactionSubmitterHandler {
                     anchor_id: job.anchor_id,
                     job_id: Some(job.id),
                     from_address: self.services.chain_anchor.wallets.anchor.address.clone(),
-                    to_address,
-                    nonce: i64::from(job.attempts.max(0)),
+                    to_address: format!("{:#x}", call.to),
+                    nonce: nonce as i64,
                     tx_hash: tx_hash.clone(),
-                    method_name,
+                    method_name: call.method_name.clone(),
                     calldata_hash: format!(
                         "0x{}",
-                        hex::encode(keccak256(job.payload.to_string().as_bytes()))
+                        hex::encode(alloy::primitives::keccak256(call.data.as_ref()))
                     ),
                     value_wei: "0".to_string(),
                 })
                 .await
                 .map_err(|e| HandlerError::Transient(e.to_string()));
             self.services.redis_unlock(&nonce_lock_key).await;
-            tx_create_result?;
+            let transaction_id = tx_create_result?;
+
+            self.services
+                .repo
+                .create_transaction_attempt(transaction_id, &tx_hash)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
             self.services
                 .repo
@@ -149,6 +190,26 @@ impl EventHandler for ChainTransactionSubmitterHandler {
                 self.services
                     .repo
                     .mark_anchor_submitted(anchor_id, &tx_hash)
+                    .await
+                    .map_err(|e| HandlerError::Transient(e.to_string()))?;
+            }
+            if let Some(license_id) = call.license_id
+                && let Some(proof) = self
+                    .services
+                    .repo
+                    .get_latest_license_proof(license_id)
+                    .await
+                    .map_err(|e| HandlerError::Transient(e.to_string()))?
+            {
+                let contract_address = format!("{:#x}", call.to);
+                self.services
+                    .repo
+                    .mark_proof_submitted(
+                        proof.id,
+                        self.services.default_network.chain_id as i64,
+                        &contract_address,
+                        &tx_hash,
+                    )
                     .await
                     .map_err(|e| HandlerError::Transient(e.to_string()))?;
             }

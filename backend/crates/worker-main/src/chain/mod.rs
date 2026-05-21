@@ -1,17 +1,18 @@
 mod automation;
+mod calldata;
 mod event_indexer;
 mod job_creator;
 mod merkle_batch;
 mod receipt_poller;
 mod tx_submitter;
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 use app_worker::{HandlerError, HandlerResult};
 use infra_chain_evm::{AlloyEvmClient, EvmNetworkConfig};
 use infra_chain_merkle::{
-    CanonicalJsonHasher, ChainHashDomain, GlobalSaltManager, PayloadHashService,
-    SaltManagerEnvRefs, SubjectHashService,
+    CanonicalJsonHasher, GlobalSaltManager, PayloadHashService, SaltManagerEnvRefs,
+    SubjectHashService,
 };
 use infra_chain_postgres::ChainPostgresRepository;
 use infra_config::{ChainAnchorConfig, ChainContractsConfig, ChainNetworkConfig};
@@ -19,7 +20,6 @@ use infra_redis::RedisState;
 use serde_json::Value;
 use sqlx::Row;
 use tokio::sync::RwLock;
-use tracing::warn;
 use uuid::Uuid;
 
 pub use automation::{ChainAutomationExecutorHandler, ChainAutomationSchedulerHandler};
@@ -63,17 +63,7 @@ impl ChainHandlerServices {
                 )
             })?;
 
-        let mut domain_salts = HashMap::new();
-        domain_salts.insert(ChainHashDomain::Asset, "asset".to_string());
-        domain_salts.insert(ChainHashDomain::Version, "version".to_string());
-        domain_salts.insert(ChainHashDomain::Quality, "quality".to_string());
-        domain_salts.insert(ChainHashDomain::License, "license".to_string());
-        domain_salts.insert(ChainHashDomain::Grant, "grant".to_string());
-        domain_salts.insert(ChainHashDomain::Delivery, "delivery".to_string());
-        domain_salts.insert(ChainHashDomain::Usage, "usage".to_string());
-        domain_salts.insert(ChainHashDomain::Audit, "audit".to_string());
-
-        let salt_manager = match GlobalSaltManager::from_env(&SaltManagerEnvRefs {
+        let salt_manager = GlobalSaltManager::from_env(&SaltManagerEnvRefs {
             root_key_env: chain_anchor.salt_manager.root_key_env.clone(),
             asset_salt_env: chain_anchor.salt_manager.asset_salt_env.clone(),
             version_salt_env: chain_anchor.salt_manager.version_salt_env.clone(),
@@ -83,14 +73,16 @@ impl ChainHandlerServices {
             delivery_salt_env: chain_anchor.salt_manager.delivery_salt_env.clone(),
             usage_salt_env: chain_anchor.salt_manager.usage_salt_env.clone(),
             audit_salt_env: chain_anchor.salt_manager.audit_salt_env.clone(),
-        }) {
-            Ok(v) => v,
-            Err(err) => {
-                warn!(error = %err, "chain salt env missing, fallback to local deterministic salts");
-                GlobalSaltManager::new("local-chain-root".to_string(), domain_salts)
-                    .map_err(|e| e.to_string())?
-            }
-        };
+        })
+        .map_err(|e| e.to_string())?;
+
+        let anchor_private_key =
+            env::var(&chain_anchor.wallets.anchor.private_key_env).map_err(|_| {
+                format!(
+                    "missing chain anchor private key env '{}'",
+                    chain_anchor.wallets.anchor.private_key_env
+                )
+            })?;
 
         let salt_manager = Arc::new(salt_manager);
         let subject_hash_service = Arc::new(SubjectHashService::new(salt_manager.clone()));
@@ -100,6 +92,7 @@ impl ChainHandlerServices {
         let evm = Arc::new(AlloyEvmClient::new(EvmNetworkConfig {
             chain_id: default_network.chain_id,
             rpc_url: default_network.rpc_url.clone(),
+            anchor_private_key,
         }));
 
         Ok(Self {

@@ -1,6 +1,9 @@
 use alloy::{
-    primitives::{Address, B256, Bytes, FixedBytes, U256, keccak256},
+    network::TransactionBuilder,
+    primitives::{Address, B256, Bytes, U256},
     providers::{Provider, ProviderBuilder},
+    rpc::types::TransactionRequest,
+    signers::local::PrivateKeySigner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -10,6 +13,7 @@ use thiserror::Error;
 pub struct EvmNetworkConfig {
     pub chain_id: u64,
     pub rpc_url: String,
+    pub anchor_private_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +44,7 @@ pub struct AlloyEvmClient {
     rpc_url: String,
     expected_chain_id: u64,
     http: reqwest::Client,
+    anchor_private_key: String,
 }
 
 impl AlloyEvmClient {
@@ -48,6 +53,7 @@ impl AlloyEvmClient {
             rpc_url: config.rpc_url,
             expected_chain_id: config.chain_id,
             http: reqwest::Client::new(),
+            anchor_private_key: config.anchor_private_key,
         }
     }
 
@@ -90,21 +96,44 @@ impl AlloyEvmClient {
         &self,
         req: &EvmWriteRequest,
     ) -> Result<EvmSubmissionResult, EvmClientError> {
-        // MVP uses lightweight eth_call-like payload hash fallback for reproducible idempotency
-        // when full signer/broadcast is not yet wired per contract ABI.
-        let payload = json!({
-            "from": format!("{:#x}", req.from),
-            "to": format!("{:#x}", req.to),
-            "data": format!("0x{}", hex::encode(req.data.as_ref())),
-            "value": req.value_wei.to_string(),
-            "nonce": req.nonce,
-        });
+        let signer: PrivateKeySigner = self
+            .anchor_private_key
+            .parse()
+            .map_err(|e| EvmClientError::Rpc(format!("invalid anchor private key: {e}")))?;
+        let rpc_url = self
+            .rpc_url
+            .parse()
+            .map_err(|e| EvmClientError::Rpc(format!("invalid rpc url: {e}")))?;
+        let provider = ProviderBuilder::new().wallet(signer).connect_http(rpc_url);
 
+        let mut tx = TransactionRequest::default()
+            .with_from(req.from)
+            .with_to(req.to)
+            .with_chain_id(self.expected_chain_id)
+            .with_input(req.data.clone())
+            .with_value(req.value_wei);
+        if let Some(nonce) = req.nonce {
+            tx = tx.with_nonce(nonce);
+        }
+
+        let pending = provider
+            .send_transaction(tx)
+            .await
+            .map_err(|e| EvmClientError::Rpc(e.to_string()))?;
+        let tx_hash = format!("{:#x}", *pending.tx_hash());
+
+        Ok(EvmSubmissionResult {
+            tx_hash,
+            used_fallback_hash: false,
+        })
+    }
+
+    pub async fn get_transaction_count(&self, address: Address) -> Result<u64, EvmClientError> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "eth_sendTransaction",
-            "params": [payload]
+            "method": "eth_getTransactionCount",
+            "params": [format!("{:#x}", address), "pending"]
         });
 
         let resp = self
@@ -114,26 +143,21 @@ impl AlloyEvmClient {
             .send()
             .await
             .map_err(|e| EvmClientError::Rpc(e.to_string()))?;
-
         let value: serde_json::Value = resp
             .json()
             .await
             .map_err(|e| EvmClientError::Rpc(e.to_string()))?;
-
-        if let Some(tx_hash) = value.get("result").and_then(|v| v.as_str()) {
-            return Ok(EvmSubmissionResult {
-                tx_hash: tx_hash.to_string(),
-                used_fallback_hash: false,
-            });
+        if let Some(err) = value.get("error") {
+            return Err(EvmClientError::Rpc(err.to_string()));
         }
-
-        // Some local nodes disable eth_sendTransaction without unlocked account.
-        // Keep deterministic fallback hash for upstream idempotent state machine.
-        let fallback = deterministic_hash(&body);
-        Ok(EvmSubmissionResult {
-            tx_hash: format!("0x{}", hex::encode(fallback)),
-            used_fallback_hash: true,
-        })
+        let nonce_hex = value
+            .get("result")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                EvmClientError::Rpc("eth_getTransactionCount missing result".to_string())
+            })?;
+        u64::from_str_radix(nonce_hex.trim_start_matches("0x"), 16)
+            .map_err(|e| EvmClientError::Rpc(e.to_string()))
     }
 
     pub async fn get_transaction_receipt(
@@ -168,9 +192,10 @@ impl AlloyEvmClient {
     }
 }
 
-fn deterministic_hash(value: &serde_json::Value) -> FixedBytes<32> {
+#[cfg(test)]
+fn deterministic_hash(value: &serde_json::Value) -> alloy::primitives::FixedBytes<32> {
     let canonical = serde_json::to_vec(value).unwrap_or_default();
-    keccak256(canonical)
+    alloy::primitives::keccak256(canonical)
 }
 
 pub fn parse_b256(hex_value: &str) -> Result<B256, EvmClientError> {

@@ -26,6 +26,7 @@ contract ContractAutomationExecutor is HermesRoles, ReentrancyGuard {
     error ActionExpired(bytes32 actionUidHash, uint64 expiresAt);
     error ActionAlreadyExecuted(bytes32 actionUidHash);
     error PayloadHashMismatch(bytes32 expectedHash, bytes32 actualHash);
+    error UnsupportedActionType(bytes32 actionTypeHash);
 
     event AutomationActionScheduled(
         bytes32 indexed actionUidHash,
@@ -53,6 +54,9 @@ contract ContractAutomationExecutor is HermesRoles, ReentrancyGuard {
         _requireNonZeroHash(actionTypeHash);
         _requireNonZeroHash(targetUidHash);
         _requireNonZeroHash(payloadHash);
+        if (!_isSupportedActionType(actionTypeHash)) {
+            revert UnsupportedActionType(actionTypeHash);
+        }
         if (expiresAt > 0 && expiresAt < executableAfter) {
             revert InvalidRange(executableAfter, expiresAt);
         }
@@ -117,5 +121,14 @@ contract ContractAutomationExecutor is HermesRoles, ReentrancyGuard {
             revert NotFound(actionUidHash);
         }
         return action;
+    }
+
+    function _isSupportedActionType(bytes32 actionTypeHash) internal pure returns (bool) {
+        return actionTypeHash == keccak256("expire_license")
+            || actionTypeHash == keccak256("exhaust_grant")
+            || actionTypeHash == keccak256("suspend_asset_grants")
+            || actionTypeHash == keccak256("revoke_disputed_license")
+            || actionTypeHash == keccak256("anchor_usage_batch")
+            || actionTypeHash == keccak256("anchor_audit_batch");
     }
 }

@@ -333,19 +333,23 @@ services:
         restart: unless-stopped
         entrypoint: []
         command: >
-            anvil --host 0.0.0.0 --port 8545 --chain-id ${ANVIL_CHAIN_ID:-31337}
+            anvil --host 0.0.0.0 --port 8545 --chain-id 31337
+            # anvil --host 0.0.0.0 --port 8545 --chain-id ${ANVIL_CHAIN_ID:-31337}
         healthcheck:
             test:
                 [
                     "CMD-SHELL",
                     "cast chain-id --rpc-url http://127.0.0.1:8545 | grep -q '^31337$'",
                 ]
-            interval: 10s
-            timeout: 5s
-            retries: 10
+            interval: 10s # Check every 10 seconds
+            timeout: 5s # Timeout after 5 seconds
+            retries: 10 # Retry up to 10 times
         ports:
-            - "${ANVIL_HOST_PORT:-8545}:8545"
+            - "8545:8545"
+            # - "${ANVIL_HOST_PORT:-8545}:8545"
         volumes:
+            # 目前不会自动让 Anvil 状态持久化
+            # anvil --host 0.0.0.0 --port 8545 --chain-id 31337 --state /data/anvil-state.json
             - anvil_data:/data
         networks:
             - dtp-net
@@ -353,18 +357,18 @@ services:
     contract-deployer:
         image: ghcr.io/foundry-rs/foundry:latest
         container_name: dtp-contract-deployer
-        profiles: ["chain"]
-        restart: "no"
+        profiles: ["chain"] # 仅在 chain 配置中运行，docker compose --profile chain up contract-deployer
+        restart: "no" # 执行完就退出，不自动重启
         depends_on:
             anvil:
                 condition: service_healthy
-        working_dir: /workspace/contracts
+        working_dir: /workspace/contracts # 容器工作目录
         entrypoint: ["/bin/sh", "-lc"]
-        command:
+        command: # 运行部署脚本，并广播交易到 Anvil
             - >
-              forge build &&
-              forge script script/DeployLocal.s.sol --rpc-url http://anvil:8545 --broadcast
-        volumes:
+                forge build &&
+                forge script script/DeployLocal.s.sol --rpc-url http://anvil:8545 --broadcast
+        volumes: # 将本地的 contracts 目录挂载到容器的 /workspace 目录
             - ./:/workspace
         networks:
             - dtp-net

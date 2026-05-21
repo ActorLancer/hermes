@@ -88,6 +88,7 @@ use infra_pii::{
 use infra_redis::connect_redis;
 use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
+use serde_json::json;
 use sqlx::Row;
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing::{error, info, warn};
@@ -407,6 +408,20 @@ pub async fn run_embedded(
                 exporter,
                 config.metering.export_batch_size,
                 config.metering.export_interval_ms,
+                shutdown_rx.clone(),
+            )));
+        }
+        if config.chain_anchor.enabled {
+            maintenance_handles.push(tokio::spawn(run_chain_receipt_poll_tick_scheduler(
+                pool.clone(),
+                env.clone(),
+                (config.chain_anchor.receipt_poll_interval_seconds * 1000).max(1000),
+                shutdown_rx.clone(),
+            )));
+            maintenance_handles.push(tokio::spawn(run_chain_automation_tick_scheduler(
+                pool.clone(),
+                env.clone(),
+                config.chain_anchor.poll_interval_ms.max(1000),
                 shutdown_rx.clone(),
             )));
         }
@@ -739,6 +754,104 @@ async fn process_metering_export_jobs_once(
     }
 
     Ok(processed)
+}
+
+async fn run_chain_receipt_poll_tick_scheduler(
+    pool: sqlx::PgPool,
+    env: String,
+    interval_ms: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if let Err(e) = insert_system_outbox_event(&pool, &env, "chain.receipt.poll.tick.v1", "chain_scheduler", None, json!({})).await {
+                    error!(error=?e, "chain receipt poll tick scheduler iteration failed");
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("chain receipt poll tick scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_chain_automation_tick_scheduler(
+    pool: sqlx::PgPool,
+    env: String,
+    interval_ms: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
+    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if let Err(e) = insert_system_outbox_event(
+                    &pool,
+                    &env,
+                    "chain.automation.execute.tick.v1",
+                    "chain_scheduler",
+                    None,
+                    json!({}),
+                ).await {
+                    error!(error=?e, "chain automation tick scheduler iteration failed");
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    info!("chain automation tick scheduler stopping");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn insert_system_outbox_event(
+    pool: &sqlx::PgPool,
+    env: &str,
+    event_type: &str,
+    aggregate_type: &str,
+    aggregate_id: Option<Uuid>,
+    payload: serde_json::Value,
+) -> anyhow::Result<()> {
+    let subject = format!("hermes.{env}.{event_type}");
+    sqlx::query(
+        r#"
+        INSERT INTO outbox_events (
+            id, event_type, event_version, subject,
+            aggregate_type, aggregate_id,
+            actor_user_id, payload, metadata,
+            status, max_attempts, attempts,
+            next_attempt_at, occurred_at,
+            created_at, updated_at
+        ) VALUES (
+            $1,$2,1,$3,
+            $4,$5,
+            NULL,$6,'{}'::jsonb,
+            'pending',10,0,
+            NOW(),NOW(),
+            NOW(),NOW()
+        )
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(event_type)
+    .bind(subject)
+    .bind(aggregate_type)
+    .bind(aggregate_id)
+    .bind(payload)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1205,7 +1318,42 @@ mod tests {
     #[tokio::test]
     async fn default_registry_contract_subjects_match() {
         let mut registry = HandlerRegistry::default();
-        let cfg = AppConfig::load().expect("config");
+        let mut cfg = AppConfig::load().expect("config");
+        let pk_env = "TEST_CHAIN_ANCHOR_PRIVATE_KEY";
+        let salt_root = "TEST_CHAIN_SALT_ROOT";
+        let salt_asset = "TEST_CHAIN_SALT_ASSET";
+        let salt_version = "TEST_CHAIN_SALT_VERSION";
+        let salt_quality = "TEST_CHAIN_SALT_QUALITY";
+        let salt_license = "TEST_CHAIN_SALT_LICENSE";
+        let salt_grant = "TEST_CHAIN_SALT_GRANT";
+        let salt_delivery = "TEST_CHAIN_SALT_DELIVERY";
+        let salt_usage = "TEST_CHAIN_SALT_USAGE";
+        let salt_audit = "TEST_CHAIN_SALT_AUDIT";
+        unsafe {
+            std::env::set_var(
+                pk_env,
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            );
+            std::env::set_var(salt_root, "root");
+            std::env::set_var(salt_asset, "asset");
+            std::env::set_var(salt_version, "version");
+            std::env::set_var(salt_quality, "quality");
+            std::env::set_var(salt_license, "license");
+            std::env::set_var(salt_grant, "grant");
+            std::env::set_var(salt_delivery, "delivery");
+            std::env::set_var(salt_usage, "usage");
+            std::env::set_var(salt_audit, "audit");
+        }
+        cfg.chain_anchor.wallets.anchor.private_key_env = pk_env.to_string();
+        cfg.chain_anchor.salt_manager.root_key_env = salt_root.to_string();
+        cfg.chain_anchor.salt_manager.asset_salt_env = salt_asset.to_string();
+        cfg.chain_anchor.salt_manager.version_salt_env = salt_version.to_string();
+        cfg.chain_anchor.salt_manager.quality_salt_env = salt_quality.to_string();
+        cfg.chain_anchor.salt_manager.license_salt_env = salt_license.to_string();
+        cfg.chain_anchor.salt_manager.grant_salt_env = salt_grant.to_string();
+        cfg.chain_anchor.salt_manager.delivery_salt_env = salt_delivery.to_string();
+        cfg.chain_anchor.salt_manager.usage_salt_env = salt_usage.to_string();
+        cfg.chain_anchor.salt_manager.audit_salt_env = salt_audit.to_string();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/worker_main_registry_test")
             .expect("lazy pool");

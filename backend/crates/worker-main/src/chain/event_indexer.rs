@@ -1,3 +1,4 @@
+use alloy::primitives::keccak256;
 use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
@@ -93,7 +94,9 @@ impl EventHandler for ChainEventIndexerHandler {
                 .and_then(|v| v.first())
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            let event_name = format!("{}:{}", contract_key, event_signature);
+            let event_name = decode_event_name(contract_key.as_str(), event_signature)
+                .unwrap_or_else(|| format!("{}:{}", contract_key, event_signature));
+            let decoded_args = decode_event_args(&log);
 
             self.services
                 .repo
@@ -107,7 +110,7 @@ impl EventHandler for ChainEventIndexerHandler {
                     block_number,
                     block_hash: block_hash.to_string(),
                     log_index,
-                    decoded_args: json!({"topics": log.get("topics").cloned().unwrap_or(Value::Null)}),
+                    decoded_args,
                     raw_log: log,
                 })
                 .await
@@ -193,4 +196,95 @@ fn detect_contract_key<'a>(services: &'a ChainHandlerServices, address: &str) ->
 
 fn hex_to_i64(value: &str) -> Option<i64> {
     i64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+}
+
+fn decode_event_name(contract_key: &str, signature_hash: &str) -> Option<String> {
+    let known = [
+        (
+            "DataVersionAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint64)",
+            "DataVersionAnchored",
+        ),
+        (
+            "QualityProfileAnchored(bytes32,bytes32,bytes32,bytes32,uint16,uint64)",
+            "QualityProfileAnchored",
+        ),
+        (
+            "LicenseAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint64,uint64,uint64)",
+            "LicenseAnchored",
+        ),
+        (
+            "AccessGrantAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint64,uint64,uint64)",
+            "AccessGrantAnchored",
+        ),
+        (
+            "DownloadProofAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,uint64,uint64)",
+            "DownloadProofAnchored",
+        ),
+        (
+            "UsageBatchAnchored(bytes32,bytes32,bytes32,uint64,uint64,uint32,bytes32,uint64)",
+            "UsageBatchAnchored",
+        ),
+        (
+            "AutomationActionScheduled(bytes32,bytes32,bytes32,bytes32,uint64,uint64)",
+            "AutomationActionScheduled",
+        ),
+        (
+            "AutomationActionExecuted(bytes32,bytes32,uint64)",
+            "AutomationActionExecuted",
+        ),
+        (
+            "DisputeEvidenceAnchored(bytes32,bytes32,bytes32,bytes32,bytes32,uint64)",
+            "DisputeEvidenceAnchored",
+        ),
+        (
+            "AssetCertificateMinted(uint256,bytes32,bytes32,bytes32,bytes32,address)",
+            "AssetCertificateMinted",
+        ),
+    ];
+
+    let normalized = signature_hash.to_ascii_lowercase();
+    for (sig, name) in known {
+        if format!("0x{}", hex::encode(keccak256(sig.as_bytes()))).to_ascii_lowercase()
+            == normalized
+        {
+            return Some(format!("{contract_key}:{name}"));
+        }
+    }
+    None
+}
+
+fn decode_event_args(log: &Value) -> Value {
+    let topics = log
+        .get("topics")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let indexed = topics
+        .iter()
+        .skip(1)
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+
+    let data_words = log
+        .get("data")
+        .and_then(|v| v.as_str())
+        .map(split_data_words)
+        .unwrap_or_default();
+
+    json!({
+        "indexed_topics": indexed,
+        "data_words": data_words,
+    })
+}
+
+fn split_data_words(data_hex: &str) -> Vec<String> {
+    let raw = data_hex.trim_start_matches("0x");
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.as_bytes()
+        .chunks(64)
+        .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+        .map(|word| format!("0x{}", word))
+        .collect()
 }

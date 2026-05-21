@@ -5,7 +5,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use sqlx::{Column, Row};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -789,41 +788,47 @@ pub async fn admin_build_merkle_batch(
     AdminUser(_): AdminUser,
     Json(req): Json<BuildMerkleBatchRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let source_filter = req.source_filter.unwrap_or_else(|| json!({}));
-    let mut hasher = Sha256::new();
-    hasher.update(source_filter.to_string().as_bytes());
-    let source_filter_hash = format!("0x{}", hex::encode(hasher.finalize()));
+    let requested_event_id = Uuid::now_v7();
+    let payload = json!({
+      "batch_type": req.batch_type,
+      "period_start": req.period_start,
+      "period_end": req.period_end,
+      "source_table": req.source_table,
+      "source_filter": req.source_filter.unwrap_or_else(|| json!({})),
+      "request_id": requested_event_id,
+    });
+    let env = format!("{:?}", state.config.app.app_env).to_lowercase();
+    let subject = format!("hermes.{env}.chain.merkle_batch.build.requested.v1");
 
-    let row = sqlx::query(
+    sqlx::query(
         r#"
-        INSERT INTO chain_merkle_batches (
-          id, network_id,
-          batch_type, period_start, period_end,
-          source_table, source_filter, source_filter_hash,
-          leaf_count, merkle_root, manifest_hash,
-          status, anchor_id, created_at, anchored_at
+        INSERT INTO outbox_events (
+            id, event_type, event_version, subject,
+            aggregate_type, aggregate_id,
+            actor_user_id, payload, metadata,
+            status, max_attempts, attempts,
+            next_attempt_at, occurred_at, created_at, updated_at
         ) VALUES (
-          gen_random_uuid(),
-          (SELECT id FROM chain_networks ORDER BY created_at ASC LIMIT 1),
-          $1, $2, $3,
-          $4, $5, $6,
-          0, '0x', '0x',
-          'created', NULL, NOW(), NULL
+            $1, 'chain.merkle_batch.build.requested.v1', 1, $2,
+            'chain_merkle_batch_request', NULL,
+            NULL, $3, '{}'::jsonb,
+            'pending', 10, 0,
+            NOW(), NOW(), NOW(), NOW()
         )
-        RETURNING id, batch_type, period_start, period_end, status
         "#,
     )
-    .bind(req.batch_type)
-    .bind(req.period_start)
-    .bind(req.period_end)
-    .bind(req.source_table)
-    .bind(source_filter)
-    .bind(source_filter_hash)
-    .fetch_one(sqlx_pool(&state)?)
+    .bind(requested_event_id)
+    .bind(subject)
+    .bind(payload)
+    .execute(sqlx_pool(&state)?)
     .await
     .map_err(|_| ApiError::InternalServerError)?;
 
-    Ok(Json(row_to_json(&row)))
+    Ok(Json(json!({
+      "request_id": requested_event_id,
+      "event_type": "chain.merkle_batch.build.requested.v1",
+      "status": "accepted"
+    })))
 }
 
 pub async fn admin_list_events(
