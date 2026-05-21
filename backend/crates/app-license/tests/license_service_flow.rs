@@ -1387,3 +1387,224 @@ async fn download_session_status_allows_streaming() {
             .expect("fetch updated status");
     assert_eq!(status, "streaming");
 }
+
+#[tokio::test]
+#[serial]
+async fn seller_can_list_provider_connections_and_endpoints() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(100)).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let providers = service
+        .list_api_provider_connections_for_seller(seeded.seller_id, None)
+        .await
+        .expect("list providers");
+    assert!(
+        !providers.is_empty(),
+        "expected at least one provider connection"
+    );
+
+    let endpoints = service
+        .list_api_endpoint_specs_for_seller(seeded.seller_id, providers[0].id)
+        .await
+        .expect("list endpoints");
+    assert!(!endpoints.is_empty(), "expected at least one endpoint");
+}
+
+#[tokio::test]
+#[serial]
+async fn admin_listing_interfaces_return_delivery_api_and_usage_rows() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(
+        &pool,
+        "paid",
+        "download_and_api",
+        Some(30),
+        Some(5),
+        Some(50),
+    )
+    .await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let download_grant_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM access_grants WHERE order_item_id = $1 AND grant_type = 'download'::access_grant_type LIMIT 1",
+    )
+    .bind(seeded.order_item_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch download grant");
+    let api_grant_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM access_grants WHERE order_item_id = $1 AND grant_type = 'api'::access_grant_type LIMIT 1",
+    )
+    .bind(seeded.order_item_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch api grant");
+    let entitlement_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM download_entitlements WHERE grant_id = $1 LIMIT 1")
+            .bind(download_grant_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch download entitlement");
+    let api_entitlement_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM api_entitlements WHERE grant_id = $1 LIMIT 1")
+            .bind(api_grant_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch api entitlement");
+    let endpoint_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM api_endpoint_specs WHERE seller_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(seeded.seller_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch endpoint");
+
+    let download_log_id = Uuid::now_v7();
+    let download_request_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        r#"
+        INSERT INTO delivery_download_access_logs (
+            id, grant_id, entitlement_id, buyer_id, seller_id, asset_id, asset_version_id,
+            request_id, status, bytes_sent, method, path, http_status, created_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,
+            (SELECT asset_id FROM access_grants WHERE id=$2),
+            (SELECT asset_version_id FROM access_grants WHERE id=$2),
+            $6,'completed',1024,'GET','/api/v1/delivery/downloads/{token}',200,NOW()
+        )
+        "#,
+    )
+    .bind(download_log_id)
+    .bind(download_grant_id)
+    .bind(entitlement_id)
+    .bind(seeded.buyer_id)
+    .bind(seeded.seller_id)
+    .bind(download_request_id.clone())
+    .execute(&pool)
+    .await
+    .expect("insert delivery log");
+
+    let api_log_id = Uuid::now_v7();
+    let api_request_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        r#"
+        INSERT INTO api_call_access_logs (
+            id, request_id, grant_id, entitlement_id, endpoint_id, buyer_id, seller_id,
+            asset_id, provider_mode, method, path, status, http_status, charged, charge_units,
+            rows_returned, bytes_returned, latency_ms, created_at, completed_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,$6,$7,
+            (SELECT asset_id FROM access_grants WHERE id=$3),
+            'hosted','POST','/api/v1/gateway/apis/test_hosted','completed',200,true,1,
+            10,1024,12,NOW(),NOW()
+        )
+        "#,
+    )
+    .bind(api_log_id)
+    .bind(api_request_id.clone())
+    .bind(api_grant_id)
+    .bind(api_entitlement_id)
+    .bind(endpoint_id)
+    .bind(seeded.buyer_id)
+    .bind(seeded.seller_id)
+    .execute(&pool)
+    .await
+    .expect("insert api log");
+
+    let usage_id = Uuid::now_v7();
+    let usage_event_id = format!("evt_{}", Uuid::now_v7().as_simple());
+    sqlx::query(
+        r#"
+        INSERT INTO usage_events (
+            id, event_id, event_type, subject_type, subject_id, buyer_id, seller_id, asset_id, grant_id,
+            usage_unit, usage_value, source, request_id, occurred_at, payload, exported_to_metering, created_at
+        ) VALUES (
+            $1,$2,'api.call.completed','access_grant',$3,$4,$5,(SELECT asset_id FROM access_grants WHERE id=$3),$3,
+            'api_call',1,'gateway',$6,NOW(),$7::jsonb,false,NOW()
+        )
+        "#,
+    )
+    .bind(usage_id)
+    .bind(usage_event_id)
+    .bind(api_grant_id)
+    .bind(seeded.buyer_id)
+    .bind(seeded.seller_id)
+    .bind(api_request_id)
+    .bind(serde_json::json!({"rows_returned":10,"endpoint_id":endpoint_id}))
+    .execute(&pool)
+    .await
+    .expect("insert usage event");
+
+    let admin_download_logs = service
+        .list_download_access_logs_admin(
+            1,
+            20,
+            Some(download_grant_id),
+            Some(seeded.buyer_id),
+            None,
+            None,
+        )
+        .await
+        .expect("list admin download logs");
+    assert!(
+        admin_download_logs.iter().any(|v| v.id == download_log_id),
+        "inserted delivery log should be returned"
+    );
+
+    let admin_api_logs = service
+        .list_api_call_access_logs_admin(
+            1,
+            20,
+            Some(api_grant_id),
+            Some(endpoint_id),
+            Some(seeded.buyer_id),
+            Some(seeded.seller_id),
+            Some("completed".to_string()),
+        )
+        .await
+        .expect("list admin api logs");
+    assert!(
+        admin_api_logs.iter().any(|v| v.id == api_log_id),
+        "inserted api log should be returned"
+    );
+
+    let usage_events = service
+        .list_usage_events_admin(
+            1,
+            20,
+            Some(api_grant_id),
+            Some(seeded.buyer_id),
+            Some(seeded.seller_id),
+            None,
+            Some("api.call.completed".to_string()),
+        )
+        .await
+        .expect("list usage events");
+    assert!(
+        usage_events.iter().any(|v| v.id == usage_id),
+        "inserted usage event should be returned"
+    );
+}

@@ -237,6 +237,39 @@ impl LicenseService {
         })
     }
 
+    pub async fn list_api_provider_connections_for_seller(
+        &self,
+        seller_id: Uuid,
+        asset_id: Option<Uuid>,
+    ) -> AppLicenseResult<Vec<ApiProviderConnectionSummary>> {
+        let mut query = ents::api_provider_connections::Entity::find()
+            .filter(ents::api_provider_connections::Column::SellerId.eq(seller_id));
+        if let Some(v) = asset_id {
+            query = query.filter(ents::api_provider_connections::Column::AssetId.eq(v));
+        }
+        let models = query
+            .order_by_desc(ents::api_provider_connections::Column::CreatedAt)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+        Ok(models
+            .into_iter()
+            .map(|m| ApiProviderConnectionSummary {
+                id: m.id,
+                seller_id: m.seller_id,
+                asset_id: m.asset_id,
+                provider_mode: m.provider_mode,
+                name: m.name,
+                base_url: m.base_url,
+                auth_type: m.auth_type,
+                status: m.status,
+                health_status: m.health_status,
+                created_at: m.created_at,
+                updated_at: m.updated_at,
+            })
+            .collect())
+    }
+
     pub async fn create_api_endpoint_spec_for_seller(
         &self,
         seller_id: Uuid,
@@ -508,6 +541,200 @@ impl LicenseService {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    pub async fn list_api_endpoint_specs_for_seller(
+        &self,
+        seller_id: Uuid,
+        provider_connection_id: Uuid,
+    ) -> AppLicenseResult<Vec<ApiEndpointSpecSummary>> {
+        let provider = ents::api_provider_connections::Entity::find_by_id(provider_connection_id)
+            .one(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?
+            .ok_or(AppLicenseError::NotFound)?;
+        if provider.seller_id != seller_id {
+            return Err(AppLicenseError::Forbidden);
+        }
+        let models = ents::api_endpoint_specs::Entity::find()
+            .filter(
+                ents::api_endpoint_specs::Column::ProviderConnectionId.eq(provider_connection_id),
+            )
+            .order_by_desc(ents::api_endpoint_specs::Column::CreatedAt)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        let mut out = Vec::with_capacity(models.len());
+        for m in models {
+            let active_template = ents::api_hosted_query_templates::Entity::find()
+                .filter(ents::api_hosted_query_templates::Column::EndpointId.eq(m.id))
+                .filter(ents::api_hosted_query_templates::Column::Status.eq("active"))
+                .order_by_desc(ents::api_hosted_query_templates::Column::TemplateVersion)
+                .one(&self.orm)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            let active_policy = ents::api_proxy_policies::Entity::find()
+                .filter(ents::api_proxy_policies::Column::EndpointId.eq(m.id))
+                .filter(ents::api_proxy_policies::Column::Status.eq("active"))
+                .order_by_desc(ents::api_proxy_policies::Column::PolicyVersion)
+                .one(&self.orm)
+                .await
+                .map_err(|_| AppLicenseError::Internal)?;
+            out.push(ApiEndpointSpecSummary {
+                id: m.id,
+                provider_connection_id: m.provider_connection_id,
+                asset_id: m.asset_id,
+                seller_id: m.seller_id,
+                endpoint_key: m.endpoint_key,
+                title: m.title,
+                description: m.description,
+                provider_mode: m.provider_mode,
+                public_path: m.public_path,
+                method: m.method,
+                active_template_id: active_template.as_ref().map(|t| t.id),
+                active_template_version: active_template.as_ref().map(|t| t.template_version),
+                active_policy_id: active_policy.as_ref().map(|p| p.id),
+                active_policy_version: active_policy.as_ref().map(|p| p.policy_version),
+                status: m.status,
+                created_at: m.created_at,
+                updated_at: m.updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_api_call_access_logs_admin(
+        &self,
+        page: i64,
+        page_size: i64,
+        grant_id: Option<Uuid>,
+        endpoint_id: Option<Uuid>,
+        buyer_id: Option<Uuid>,
+        seller_id: Option<Uuid>,
+        status: Option<String>,
+    ) -> AppLicenseResult<Vec<ApiCallAccessLogSummary>> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1) * page_size;
+        let mut query = ents::api_call_access_logs::Entity::find();
+        if let Some(v) = grant_id {
+            query = query.filter(ents::api_call_access_logs::Column::GrantId.eq(v));
+        }
+        if let Some(v) = endpoint_id {
+            query = query.filter(ents::api_call_access_logs::Column::EndpointId.eq(v));
+        }
+        if let Some(v) = buyer_id {
+            query = query.filter(ents::api_call_access_logs::Column::BuyerId.eq(v));
+        }
+        if let Some(v) = seller_id {
+            query = query.filter(ents::api_call_access_logs::Column::SellerId.eq(v));
+        }
+        if let Some(v) = status {
+            query = query.filter(ents::api_call_access_logs::Column::Status.eq(v));
+        }
+        let models = query
+            .order_by_desc(ents::api_call_access_logs::Column::CreatedAt)
+            .limit(page_size as u64)
+            .offset(offset as u64)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        Ok(models
+            .into_iter()
+            .map(|m| ApiCallAccessLogSummary {
+                id: m.id,
+                request_id: m.request_id,
+                gateway_request_id: m.gateway_request_id,
+                grant_id: m.grant_id,
+                entitlement_id: m.entitlement_id,
+                endpoint_id: m.endpoint_id,
+                buyer_id: m.buyer_id,
+                seller_id: m.seller_id,
+                asset_id: m.asset_id,
+                provider_mode: m.provider_mode,
+                method: m.method,
+                path: m.path,
+                status: m.status,
+                http_status: m.http_status,
+                provider_http_status: m.provider_http_status,
+                charged: m.charged,
+                charge_units: m.charge_units,
+                rows_returned: m.rows_returned,
+                bytes_returned: m.bytes_returned,
+                latency_ms: m.latency_ms,
+                provider_latency_ms: m.provider_latency_ms,
+                deny_reason: m.deny_reason,
+                failure_code: m.failure_code,
+                failure_message: m.failure_message,
+                trace_id: m.trace_id,
+                created_at: m.created_at,
+                completed_at: m.completed_at,
+            })
+            .collect())
+    }
+
+    pub async fn list_usage_events_admin(
+        &self,
+        page: i64,
+        page_size: i64,
+        grant_id: Option<Uuid>,
+        buyer_id: Option<Uuid>,
+        seller_id: Option<Uuid>,
+        asset_id: Option<Uuid>,
+        event_type: Option<String>,
+    ) -> AppLicenseResult<Vec<UsageEventSummary>> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1) * page_size;
+        let mut query = ents::usage_events::Entity::find();
+        if let Some(v) = grant_id {
+            query = query.filter(ents::usage_events::Column::GrantId.eq(v));
+        }
+        if let Some(v) = buyer_id {
+            query = query.filter(ents::usage_events::Column::BuyerId.eq(v));
+        }
+        if let Some(v) = seller_id {
+            query = query.filter(ents::usage_events::Column::SellerId.eq(v));
+        }
+        if let Some(v) = asset_id {
+            query = query.filter(ents::usage_events::Column::AssetId.eq(v));
+        }
+        if let Some(v) = event_type {
+            query = query.filter(ents::usage_events::Column::EventType.eq(v));
+        }
+        let models = query
+            .order_by_desc(ents::usage_events::Column::OccurredAt)
+            .limit(page_size as u64)
+            .offset(offset as u64)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        Ok(models
+            .into_iter()
+            .map(|m| UsageEventSummary {
+                id: m.id,
+                event_id: m.event_id,
+                event_type: m.event_type,
+                subject_type: m.subject_type,
+                subject_id: m.subject_id,
+                buyer_id: m.buyer_id,
+                seller_id: m.seller_id,
+                asset_id: m.asset_id,
+                grant_id: m.grant_id,
+                usage_unit: m.usage_unit,
+                usage_value: m.usage_value,
+                source: m.source,
+                request_id: m.request_id,
+                occurred_at: m.occurred_at,
+                payload: m.payload,
+                exported_to_metering: m.exported_to_metering,
+                exported_at: m.exported_at,
+                created_at: m.created_at,
+            })
+            .collect())
     }
 
     pub async fn check_access(

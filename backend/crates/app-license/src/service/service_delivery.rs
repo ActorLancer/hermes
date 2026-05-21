@@ -86,6 +86,61 @@ impl LicenseService {
             .collect())
     }
 
+    pub async fn list_download_access_logs_admin(
+        &self,
+        page: i64,
+        page_size: i64,
+        grant_id: Option<Uuid>,
+        buyer_id: Option<Uuid>,
+        seller_id: Option<Uuid>,
+        status: Option<String>,
+    ) -> AppLicenseResult<Vec<DownloadAccessLogSummary>> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1) * page_size;
+        let mut query = ents::delivery_download_access_logs::Entity::find();
+        if let Some(v) = grant_id {
+            query = query.filter(ents::delivery_download_access_logs::Column::GrantId.eq(v));
+        }
+        if let Some(v) = buyer_id {
+            query = query.filter(ents::delivery_download_access_logs::Column::BuyerId.eq(v));
+        }
+        if let Some(v) = seller_id {
+            query = query.filter(ents::delivery_download_access_logs::Column::SellerId.eq(v));
+        }
+        if let Some(v) = status {
+            query = query.filter(ents::delivery_download_access_logs::Column::Status.eq(v));
+        }
+        let models = query
+            .order_by_desc(ents::delivery_download_access_logs::Column::CreatedAt)
+            .limit(page_size as u64)
+            .offset(offset as u64)
+            .all(&self.orm)
+            .await
+            .map_err(|_| AppLicenseError::Internal)?;
+
+        Ok(models
+            .into_iter()
+            .map(|m| DownloadAccessLogSummary {
+                id: m.id,
+                session_id: m.session_id,
+                grant_id: m.grant_id,
+                entitlement_id: m.entitlement_id,
+                asset_id: m.asset_id,
+                asset_version_id: m.asset_version_id,
+                request_id: m.request_id,
+                status: m.status,
+                http_status: m.http_status,
+                bytes_sent: m.bytes_sent,
+                deny_reason: m.deny_reason,
+                failure_code: m.failure_code,
+                failure_message: m.failure_message,
+                created_at: m.created_at,
+                completed_at: m.completed_at,
+            })
+            .collect())
+    }
+
     pub async fn issue_download_token(
         &self,
         buyer_id: Uuid,

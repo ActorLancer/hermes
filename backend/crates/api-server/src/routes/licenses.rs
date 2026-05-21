@@ -1,10 +1,10 @@
 use app_license::{
     AccessCheckInput, AccessCheckResult, AccessGrantSummary, ApiAccessKeySummary,
-    ApiEndpointSpecSummary, ApiProviderConnectionSummary, AppLicenseError,
+    ApiCallAccessLogSummary, ApiEndpointSpecSummary, ApiProviderConnectionSummary, AppLicenseError,
     CreateApiAccessKeyResponse, CreateApiEndpointSpecInput, CreateApiProviderConnectionInput,
     CreateTokenResponse, DownloadAccessLogSummary, DownloadEntitlementSummary,
     DownloadTokenIssueResponse, GatewayInvokeInput, LicenseEventSummary, LicenseSummary,
-    LicenseTokenSummary,
+    LicenseTokenSummary, UsageEventSummary,
 };
 use axum::{
     Json, Router,
@@ -55,6 +55,43 @@ pub struct AccessGrantListQuery {
 pub struct DownloadLogListQuery {
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize, ToSchema)]
+pub struct SellerProviderListQuery {
+    pub asset_id: Option<Uuid>,
+}
+
+#[derive(Debug, serde::Deserialize, ToSchema)]
+pub struct AdminDownloadLogListQuery {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub grant_id: Option<Uuid>,
+    pub buyer_id: Option<Uuid>,
+    pub seller_id: Option<Uuid>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, ToSchema)]
+pub struct AdminApiCallLogListQuery {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub grant_id: Option<Uuid>,
+    pub endpoint_id: Option<Uuid>,
+    pub buyer_id: Option<Uuid>,
+    pub seller_id: Option<Uuid>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, ToSchema)]
+pub struct AdminUsageEventListQuery {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub grant_id: Option<Uuid>,
+    pub buyer_id: Option<Uuid>,
+    pub seller_id: Option<Uuid>,
+    pub asset_id: Option<Uuid>,
+    pub event_type: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, ToSchema)]
@@ -158,10 +195,13 @@ pub fn seller_license_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/licenses", get(list_seller_licenses))
         .route("/licenses/{license_id}", get(get_seller_license))
-        .route("/access/providers", post(create_seller_provider_connection))
+        .route(
+            "/access/providers",
+            get(list_seller_provider_connections).post(create_seller_provider_connection),
+        )
         .route(
             "/access/providers/{provider_id}/endpoints",
-            post(create_seller_endpoint_spec),
+            get(list_seller_endpoint_specs).post(create_seller_endpoint_spec),
         )
         .with_state(state)
 }
@@ -194,6 +234,9 @@ pub fn admin_license_router(state: AppState) -> Router<AppState> {
             "/access-grants/{grant_id}/revoke",
             post(revoke_admin_access_grant),
         )
+        .route("/delivery/download-logs", get(list_admin_download_logs))
+        .route("/gateway/api-call-logs", get(list_admin_api_call_logs))
+        .route("/usage/events", get(list_admin_usage_events))
         .with_state(state)
 }
 
@@ -856,6 +899,34 @@ pub async fn create_seller_provider_connection(
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/seller/access/providers",
+    tag = "seller-licenses",
+    security(("bearerAuth" = [])),
+    params(("asset_id"=Option<Uuid>, Query)),
+    responses((status=200, body=[ApiProviderConnectionSummary]))
+)]
+pub async fn list_seller_provider_connections(
+    State(state): State<AppState>,
+    SellerUser(user): SellerUser,
+    Query(q): Query<SellerProviderListQuery>,
+) -> Result<Json<Vec<ApiProviderConnectionSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "seller:license:read_related",
+        ResourceKind::License,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .list_api_provider_connections_for_seller(user.user_id, q.asset_id)
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
     post,
     path = "/api/v1/seller/access/providers/{provider_id}/endpoints",
     tag = "seller-licenses",
@@ -880,6 +951,34 @@ pub async fn create_seller_endpoint_spec(
     .await?;
     let out = license_service(&state)?
         .create_api_endpoint_spec_for_seller(user.user_id, provider_id, req)
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/seller/access/providers/{provider_id}/endpoints",
+    tag = "seller-licenses",
+    security(("bearerAuth" = [])),
+    params(("provider_id"=Uuid, Path)),
+    responses((status=200, body=[ApiEndpointSpecSummary]))
+)]
+pub async fn list_seller_endpoint_specs(
+    State(state): State<AppState>,
+    SellerUser(user): SellerUser,
+    Path(provider_id): Path<Uuid>,
+) -> Result<Json<Vec<ApiEndpointSpecSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "seller:license:read_related",
+        ResourceKind::License,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .list_api_endpoint_specs_for_seller(user.user_id, provider_id)
         .await
         .map_err(map_license_error)?;
     Ok(Json(out))
@@ -1194,6 +1293,136 @@ pub async fn revoke_admin_access_grant(
             req.reason,
             request_id,
             correlation_id,
+        )
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/delivery/download-logs",
+    tag = "admin-access-grants",
+    security(("bearerAuth" = [])),
+    params(
+        ("page"=Option<i64>, Query),
+        ("page_size"=Option<i64>, Query),
+        ("grant_id"=Option<Uuid>, Query),
+        ("buyer_id"=Option<Uuid>, Query),
+        ("seller_id"=Option<Uuid>, Query),
+        ("status"=Option<String>, Query)
+    ),
+    responses((status=200, body=[DownloadAccessLogSummary]))
+)]
+pub async fn list_admin_download_logs(
+    State(state): State<AppState>,
+    AdminUser(user): AdminUser,
+    Query(q): Query<AdminDownloadLogListQuery>,
+) -> Result<Json<Vec<DownloadAccessLogSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "admin:access_grant:list",
+        ResourceKind::Admin,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .list_download_access_logs_admin(
+            q.page.unwrap_or(1),
+            q.page_size.unwrap_or(50),
+            q.grant_id,
+            q.buyer_id,
+            q.seller_id,
+            q.status,
+        )
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/gateway/api-call-logs",
+    tag = "admin-access-grants",
+    security(("bearerAuth" = [])),
+    params(
+        ("page"=Option<i64>, Query),
+        ("page_size"=Option<i64>, Query),
+        ("grant_id"=Option<Uuid>, Query),
+        ("endpoint_id"=Option<Uuid>, Query),
+        ("buyer_id"=Option<Uuid>, Query),
+        ("seller_id"=Option<Uuid>, Query),
+        ("status"=Option<String>, Query)
+    ),
+    responses((status=200, body=[ApiCallAccessLogSummary]))
+)]
+pub async fn list_admin_api_call_logs(
+    State(state): State<AppState>,
+    AdminUser(user): AdminUser,
+    Query(q): Query<AdminApiCallLogListQuery>,
+) -> Result<Json<Vec<ApiCallAccessLogSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "admin:access_grant:list",
+        ResourceKind::Admin,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .list_api_call_access_logs_admin(
+            q.page.unwrap_or(1),
+            q.page_size.unwrap_or(50),
+            q.grant_id,
+            q.endpoint_id,
+            q.buyer_id,
+            q.seller_id,
+            q.status,
+        )
+        .await
+        .map_err(map_license_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/usage/events",
+    tag = "admin-access-grants",
+    security(("bearerAuth" = [])),
+    params(
+        ("page"=Option<i64>, Query),
+        ("page_size"=Option<i64>, Query),
+        ("grant_id"=Option<Uuid>, Query),
+        ("buyer_id"=Option<Uuid>, Query),
+        ("seller_id"=Option<Uuid>, Query),
+        ("asset_id"=Option<Uuid>, Query),
+        ("event_type"=Option<String>, Query)
+    ),
+    responses((status=200, body=[UsageEventSummary]))
+)]
+pub async fn list_admin_usage_events(
+    State(state): State<AppState>,
+    AdminUser(user): AdminUser,
+    Query(q): Query<AdminUsageEventListQuery>,
+) -> Result<Json<Vec<UsageEventSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "admin:access_grant:list",
+        ResourceKind::Admin,
+        None,
+    )
+    .await?;
+    let out = license_service(&state)?
+        .list_usage_events_admin(
+            q.page.unwrap_or(1),
+            q.page_size.unwrap_or(50),
+            q.grant_id,
+            q.buyer_id,
+            q.seller_id,
+            q.asset_id,
+            q.event_type,
         )
         .await
         .map_err(map_license_error)?;

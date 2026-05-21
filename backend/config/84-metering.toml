@@ -1,5 +1,7 @@
+# 用量计量 / Metering 模块配置，用来控制平台是否记录“访问、调用、下载、
+# 授权使用”等用量事件，以及这些事件是否导出到外部计量系统，例如 OpenMeter。
 [metering]
-enabled = true
+enabled = true  # 是否启用用量导出调用器
 provider = "noop" # noop | openmeter
 export_batch_size = 100
 export_interval_ms = 30000

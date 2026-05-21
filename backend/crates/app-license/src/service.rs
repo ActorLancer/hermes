@@ -214,6 +214,59 @@ pub struct DownloadAccessLogSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApiCallAccessLogSummary {
+    pub id: Uuid,
+    pub request_id: String,
+    pub gateway_request_id: Option<Uuid>,
+    pub grant_id: Uuid,
+    pub entitlement_id: Uuid,
+    pub endpoint_id: Uuid,
+    pub buyer_id: Uuid,
+    pub seller_id: Uuid,
+    pub asset_id: Uuid,
+    pub provider_mode: String,
+    pub method: String,
+    pub path: String,
+    pub status: String,
+    pub http_status: Option<i32>,
+    pub provider_http_status: Option<i32>,
+    pub charged: bool,
+    pub charge_units: i64,
+    pub rows_returned: Option<i64>,
+    pub bytes_returned: Option<i64>,
+    pub latency_ms: Option<i64>,
+    pub provider_latency_ms: Option<i64>,
+    pub deny_reason: Option<String>,
+    pub failure_code: Option<String>,
+    pub failure_message: Option<String>,
+    pub trace_id: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UsageEventSummary {
+    pub id: Uuid,
+    pub event_id: String,
+    pub event_type: String,
+    pub subject_type: String,
+    pub subject_id: Uuid,
+    pub buyer_id: Option<Uuid>,
+    pub seller_id: Option<Uuid>,
+    pub asset_id: Option<Uuid>,
+    pub grant_id: Option<Uuid>,
+    pub usage_unit: String,
+    pub usage_value: i64,
+    pub source: String,
+    pub request_id: Option<String>,
+    pub occurred_at: OffsetDateTime,
+    pub payload: Value,
+    pub exported_to_metering: bool,
+    pub exported_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ApiAccessKeySummary {
     pub id: Uuid,
     pub grant_id: Uuid,
