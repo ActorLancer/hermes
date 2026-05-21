@@ -79,47 +79,54 @@ impl CanonicalJsonHasher {
 
 #[derive(Debug, Clone)]
 pub struct CanonicalFieldPolicy {
-    volatile_fields: Vec<&'static str>,
-    sensitive_fields: Vec<&'static str>,
+    volatile_fields: Vec<String>,
+    sensitive_fields: Vec<String>,
 }
 
 impl Default for CanonicalFieldPolicy {
     fn default() -> Self {
         Self {
             volatile_fields: vec![
-                "created_at",
-                "updated_at",
-                "occurred_at",
-                "submitted_at",
-                "confirmed_at",
-                "anchored_at",
-                "trace_id",
-                "request_id",
-                "correlation_id",
-                "event_id",
-                "idempotency_key",
-                "updated_by",
+                "created_at".to_string(),
+                "updated_at".to_string(),
+                "occurred_at".to_string(),
+                "submitted_at".to_string(),
+                "confirmed_at".to_string(),
+                "anchored_at".to_string(),
+                "trace_id".to_string(),
+                "request_id".to_string(),
+                "correlation_id".to_string(),
+                "event_id".to_string(),
+                "idempotency_key".to_string(),
+                "updated_by".to_string(),
             ],
             sensitive_fields: vec![
-                "buyer_id",
-                "seller_id",
-                "api_key",
-                "token",
-                "credential",
-                "secret",
-                "private_key",
-                "password",
+                "buyer_id".to_string(),
+                "seller_id".to_string(),
+                "api_key".to_string(),
+                "token".to_string(),
+                "credential".to_string(),
+                "secret".to_string(),
+                "private_key".to_string(),
+                "password".to_string(),
             ],
         }
     }
 }
 
 impl CanonicalFieldPolicy {
+    pub fn new(volatile_fields: Vec<String>, sensitive_fields: Vec<String>) -> Self {
+        Self {
+            volatile_fields,
+            sensitive_fields,
+        }
+    }
+
     pub fn should_exclude(&self, key: &str) -> bool {
         let key = key.to_ascii_lowercase();
         self.volatile_fields
             .iter()
-            .any(|needle| key == *needle || key.ends_with(needle))
+            .any(|needle| key == needle.as_str() || key.ends_with(needle))
             || self
                 .sensitive_fields
                 .iter()

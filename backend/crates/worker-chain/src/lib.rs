@@ -3,8 +3,9 @@ use std::{env, sync::Arc};
 use anyhow::Context;
 use infra_chain_evm::{AlloyEvmClient, EvmNetworkConfig};
 use infra_chain_merkle::{
-    CanonicalJsonHasher, GlobalSaltManager, MerkleProofGenerator, MerkleProofVerifier,
-    MerkleTreeBuilder, PayloadHashService, SaltManagerEnvRefs, SubjectHashService,
+    CanonicalFieldPolicy, CanonicalJsonHasher, GlobalSaltManager, MerkleProofGenerator,
+    MerkleProofVerifier, MerkleTreeBuilder, PayloadHashService, SaltManagerEnvRefs,
+    SubjectHashService,
 };
 use infra_chain_postgres::ChainPostgresRepository;
 use infra_config::AppConfig;
@@ -73,9 +74,32 @@ impl ChainRuntime {
         );
 
         let subject_hash_service = Arc::new(SubjectHashService::new(salt_manager.clone()));
-        let payload_hash_service = Arc::new(PayloadHashService::new(
+        let canonical_policy = if config
+            .chain_anchor
+            .canonical_policy
+            .volatile_fields
+            .is_empty()
+            || config
+                .chain_anchor
+                .canonical_policy
+                .sensitive_fields
+                .is_empty()
+        {
+            CanonicalFieldPolicy::default()
+        } else {
+            CanonicalFieldPolicy::new(
+                config.chain_anchor.canonical_policy.volatile_fields.clone(),
+                config
+                    .chain_anchor
+                    .canonical_policy
+                    .sensitive_fields
+                    .clone(),
+            )
+        };
+        let payload_hash_service = Arc::new(PayloadHashService::with_policy(
             CanonicalJsonHasher,
             salt_manager.clone(),
+            canonical_policy,
         ));
 
         Ok(Self {

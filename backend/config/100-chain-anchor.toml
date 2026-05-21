@@ -1,5 +1,6 @@
 [chain_anchor]
 enabled = true
+register_in_worker_main = false
 # default_network selects the configured network key below.
 default_network = "anvil_local"
 worker_id_prefix = "chain-worker"
@@ -43,3 +44,29 @@ grant_salt_env = "CHAIN_SALT_GRANT"
 delivery_salt_env = "CHAIN_SALT_DELIVERY"
 usage_salt_env = "CHAIN_SALT_USAGE"
 audit_salt_env = "CHAIN_SALT_AUDIT"
+
+[chain_anchor.canonical_policy]
+volatile_fields = [
+  "created_at",
+  "updated_at",
+  "occurred_at",
+  "submitted_at",
+  "confirmed_at",
+  "anchored_at",
+  "trace_id",
+  "request_id",
+  "correlation_id",
+  "event_id",
+  "idempotency_key",
+  "updated_by",
+]
+sensitive_fields = [
+  "buyer_id",
+  "seller_id",
+  "api_key",
+  "token",
+  "credential",
+  "secret",
+  "private_key",
+  "password",
+]

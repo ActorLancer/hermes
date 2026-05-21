@@ -11,8 +11,8 @@ use std::{env, sync::Arc, time::Duration};
 use app_worker::{HandlerError, HandlerResult};
 use infra_chain_evm::{AlloyEvmClient, EvmNetworkConfig};
 use infra_chain_merkle::{
-    CanonicalJsonHasher, GlobalSaltManager, PayloadHashService, SaltManagerEnvRefs,
-    SubjectHashService,
+    CanonicalFieldPolicy, CanonicalJsonHasher, GlobalSaltManager, PayloadHashService,
+    SaltManagerEnvRefs, SubjectHashService,
 };
 use infra_chain_postgres::ChainPostgresRepository;
 use infra_config::{ChainAnchorConfig, ChainContractsConfig, ChainNetworkConfig};
@@ -86,8 +86,21 @@ impl ChainHandlerServices {
 
         let salt_manager = Arc::new(salt_manager);
         let subject_hash_service = Arc::new(SubjectHashService::new(salt_manager.clone()));
-        let payload_hash_service =
-            Arc::new(PayloadHashService::new(CanonicalJsonHasher, salt_manager));
+        let canonical_policy = if chain_anchor.canonical_policy.volatile_fields.is_empty()
+            || chain_anchor.canonical_policy.sensitive_fields.is_empty()
+        {
+            CanonicalFieldPolicy::default()
+        } else {
+            CanonicalFieldPolicy::new(
+                chain_anchor.canonical_policy.volatile_fields.clone(),
+                chain_anchor.canonical_policy.sensitive_fields.clone(),
+            )
+        };
+        let payload_hash_service = Arc::new(PayloadHashService::with_policy(
+            CanonicalJsonHasher,
+            salt_manager,
+            canonical_policy,
+        ));
 
         let evm = Arc::new(AlloyEvmClient::new(EvmNetworkConfig {
             chain_id: default_network.chain_id,

@@ -200,8 +200,15 @@ pub struct ChainSaltManagerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ChainCanonicalPolicyConfig {
+    pub volatile_fields: Vec<String>,
+    pub sensitive_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ChainAnchorConfig {
     pub enabled: bool,
+    pub register_in_worker_main: bool,
     pub default_network: String,
     pub worker_id_prefix: String,
     pub poll_interval_ms: u64,
@@ -213,6 +220,7 @@ pub struct ChainAnchorConfig {
     pub wallets: ChainWalletsConfig,
     pub networks: HashMap<String, ChainNetworkConfig>,
     pub salt_manager: ChainSaltManagerConfig,
+    pub canonical_policy: ChainCanonicalPolicyConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

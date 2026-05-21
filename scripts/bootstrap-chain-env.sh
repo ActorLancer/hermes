@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 当前脚本所在目录
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# 项目根目录
 REPO_DIR=$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)
 BACKEND_ENV_FILE="${REPO_DIR}/backend/.env"
 BACKEND_ENV_EXAMPLE="${REPO_DIR}/backend/.env.example"
 BEGIN_MARKER="# >>> HERMES CHAIN WALLETS BEGIN >>>"
 END_MARKER="# <<< HERMES CHAIN WALLETS END <<<"
 
+# 默认的 Anvil 助记词，确保每次运行脚本时生成的地址和私钥保持一致，方便测试和开发
 ANVIL_MNEMONIC_DEFAULT="test test test test test test test test test test test junk"
+
+# Anvil 默认链 ID是 31337，默认 RPC 端口是 8545
+# 从环境变量获取 Anvil 配置，如果没有设置则使用默认值
 ANVIL_CHAIN_ID_VALUE="${ANVIL_CHAIN_ID:-31337}"
 ANVIL_HOST_PORT_VALUE="${ANVIL_HOST_PORT:-8545}"
 ANVIL_RPC_URL_VALUE="${ANVIL_RPC_URL:-http://127.0.0.1:${ANVIL_HOST_PORT_VALUE}}"
 ANVIL_MNEMONIC_VALUE="${ANVIL_MNEMONIC:-${ANVIL_MNEMONIC_DEFAULT}}"
 
+# 检查依赖工具是否存在
 require_tool() {
     local tool="$1"
     command -v "${tool}" >/dev/null 2>&1 || {
@@ -22,6 +29,7 @@ require_tool() {
     }
 }
 
+# 确保 backend/.env 文件存在，如果不存在则从 .env.example 复制一份
 ensure_backend_env_file() {
     if [[ -f "${BACKEND_ENV_FILE}" ]]; then
         return
@@ -56,6 +64,7 @@ replace_managed_block() {
     mv "${tmp_file}" "${file}"
 }
 
+# 使用 cast 工具从助记词派生私钥
 derive_private_key() {
     local index="$1"
     cast wallet private-key --mnemonic "${ANVIL_MNEMONIC_VALUE}" --mnemonic-index "${index}" \
@@ -63,6 +72,7 @@ derive_private_key() {
         | tr -d '\r'
 }
 
+# 使用 cast 工具从私钥计算钱包地址
 private_key_to_address() {
     local private_key="$1"
     cast wallet address --private-key "${private_key}" \
@@ -70,6 +80,7 @@ private_key_to_address() {
         | tr -d '\r'
 }
 
+# 使用 SHA256 哈希函数，如果系统上有 sha256sum 或 shasum 工具，则使用它们来计算输入字符串的哈希值
 hash_with_sha256() {
     local input="$1"
     if command -v sha256sum >/dev/null 2>&1; then

@@ -5,13 +5,16 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REPO_DIR="$(cd "$ROOT_DIR/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EMAIL_FILE="$REPO_DIR/services-go/tbox/email_test"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 
 API_BASE="${API_BASE:-http://127.0.0.1:8080}"
 PG_URL="${PG_URL:-postgresql://postgres:postgres@localhost:15432/data_trading}"
 API_LOG="${API_LOG:-/tmp/hermes-api-phase75-full-e2e.log}"
 WORKER_LOG="${WORKER_LOG:-/tmp/hermes-worker-phase75-full-e2e.log}"
+CHAIN_WORKER_LOG="${CHAIN_WORKER_LOG:-/tmp/hermes-chain-worker-phase75-full-e2e.log}"
 API_PID_FILE="${API_PID_FILE:-/tmp/hermes-api-phase75-full-e2e.pid}"
 WORKER_PID_FILE="${WORKER_PID_FILE:-/tmp/hermes-worker-phase75-full-e2e.pid}"
+CHAIN_WORKER_PID_FILE="${CHAIN_WORKER_PID_FILE:-/tmp/hermes-chain-worker-phase75-full-e2e.pid}"
 TBOX_MAIL_FALLBACK_COUNT_FILE="${TBOX_MAIL_FALLBACK_COUNT_FILE:-/tmp/tbox_mail_fallback_count}"
 
 SELLER_USERNAME="${SELLER_USERNAME:-p75_full_seller}"
@@ -62,19 +65,21 @@ start_services() {
   (cd "$REPO_DIR" && docker compose --profile gateway up -d etcd apisix >/dev/null)
   make -C "$REPO_DIR" dev-stack-check >/dev/null
 
-  (cd "$ROOT_DIR" && cargo run -p cli -- db migrate reset >/dev/null)
-  pass "db migrate reset completed"
-
-  (cd "$ROOT_DIR" && cargo build -p cli >/dev/null)
-  local hermes_bin="$ROOT_DIR/target/debug/hermes-backend"
+  local hermes_bin="$TARGET_DIR/debug/hermes-backend"
+  local chain_worker_bin="$TARGET_DIR/debug/worker-chain"
   [[ -x "$hermes_bin" ]] || fail "hermes backend binary not found: $hermes_bin"
+  [[ -x "$chain_worker_bin" ]] || fail "chain worker binary not found: $chain_worker_bin"
+  (cd "$ROOT_DIR" && "$hermes_bin" db migrate reset >/dev/null)
+  pass "db migrate reset completed"
 
   pkill -f '[h]ermes-backend serve' >/dev/null 2>&1 || true
   pkill -f '[h]ermes-backend worker --role all' >/dev/null 2>&1 || true
+  pkill -f '[w]orker-chain' >/dev/null 2>&1 || true
 
   : > "$API_LOG"
   : > "$WORKER_LOG"
-  rm -f "$API_PID_FILE" "$WORKER_PID_FILE"
+  : > "$CHAIN_WORKER_LOG"
+  rm -f "$API_PID_FILE" "$WORKER_PID_FILE" "$CHAIN_WORKER_PID_FILE"
   (
     cd "$ROOT_DIR"
     nohup env APP__CAPTCHA__ENABLED=false LAKEHOUSE_ENABLED=true "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
@@ -85,15 +90,22 @@ start_services() {
     nohup env APP__WORKER__HEALTH_ENABLED=false DLQ_WATCHER_ENABLED=true OUTBOX_RELAY_POLL_INTERVAL_MS=500 LAKEHOUSE_ENABLED=true "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
     echo $! >"$WORKER_PID_FILE"
   )
+  (
+    cd "$ROOT_DIR"
+    nohup env CHAIN_WORKER_ROLE=all APP__WORKER__HEALTH_ENABLED=false OUTBOX_RELAY_ENABLED=false DLQ_WATCHER_ENABLED=false "$chain_worker_bin" >"$CHAIN_WORKER_LOG" 2>&1 < /dev/null &
+    echo $! >"$CHAIN_WORKER_PID_FILE"
+  )
 
-  local api_pid worker_pid
+  local api_pid worker_pid chain_worker_pid
   api_pid="$(cat "$API_PID_FILE" 2>/dev/null || true)"
   worker_pid="$(cat "$WORKER_PID_FILE" 2>/dev/null || true)"
+  chain_worker_pid="$(cat "$CHAIN_WORKER_PID_FILE" 2>/dev/null || true)"
   local i
   for i in $(seq 1 80); do
-    if [[ -n "$api_pid" && -n "$worker_pid" ]] \
+    if [[ -n "$api_pid" && -n "$worker_pid" && -n "$chain_worker_pid" ]] \
       && ps -p "$api_pid" >/dev/null 2>&1 \
       && ps -p "$worker_pid" >/dev/null 2>&1 \
+      && ps -p "$chain_worker_pid" >/dev/null 2>&1 \
       && curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1; then
       pass "api ready"
       return 0
@@ -103,16 +115,19 @@ start_services() {
 
   tail -n 120 "$API_LOG" >&2 || true
   tail -n 120 "$WORKER_LOG" >&2 || true
-  fail "api/worker not ready in time"
+  tail -n 120 "$CHAIN_WORKER_LOG" >&2 || true
+  fail "api/worker/chain-worker not ready in time"
 }
 
 ensure_runtime_ready() {
-  local api_pid worker_pid
+  local api_pid worker_pid chain_worker_pid
   api_pid="$(cat "$API_PID_FILE" 2>/dev/null || true)"
   worker_pid="$(cat "$WORKER_PID_FILE" 2>/dev/null || true)"
-  if [[ -n "$api_pid" && -n "$worker_pid" ]] \
+  chain_worker_pid="$(cat "$CHAIN_WORKER_PID_FILE" 2>/dev/null || true)"
+  if [[ -n "$api_pid" && -n "$worker_pid" && -n "$chain_worker_pid" ]] \
     && ps -p "$api_pid" >/dev/null 2>&1 \
     && ps -p "$worker_pid" >/dev/null 2>&1 \
+    && ps -p "$chain_worker_pid" >/dev/null 2>&1 \
     && curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1; then
     return 0
   fi
@@ -135,6 +150,7 @@ run_script() {
     warn "${script} failed, dumping api/worker logs tail"
     tail -n 120 "$API_LOG" >&2 || true
     tail -n 120 "$WORKER_LOG" >&2 || true
+    tail -n 120 "$CHAIN_WORKER_LOG" >&2 || true
     fail "${script} failed"
   fi
   pass "${script} passed"
@@ -219,6 +235,7 @@ echo
 echo "=== Phase7.5 + Phase9 FULL CHAIN (real tbox emails) PASSED ==="
 echo "api_log=$API_LOG"
 echo "worker_log=$WORKER_LOG"
+echo "chain_worker_log=$CHAIN_WORKER_LOG"
 echo "tbox_mail_fallback_count=$(cat "$TBOX_MAIL_FALLBACK_COUNT_FILE" 2>/dev/null || echo 0)"
 
 

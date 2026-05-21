@@ -411,7 +411,7 @@ pub async fn run_embedded(
                 shutdown_rx.clone(),
             )));
         }
-        if config.chain_anchor.enabled {
+        if config.chain_anchor.enabled && config.chain_anchor.register_in_worker_main {
             maintenance_handles.push(tokio::spawn(run_chain_receipt_poll_tick_scheduler(
                 pool.clone(),
                 env.clone(),
@@ -924,7 +924,7 @@ fn build_handler_registry_state(
     registry
         .register(Arc::new(FileScanRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
-    if chain_anchor_config.enabled {
+    if chain_anchor_config.enabled && chain_anchor_config.register_in_worker_main {
         let chain_services = ChainHandlerServices::new(
             pool.clone(),
             redis_state.clone(),

@@ -542,6 +542,8 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("chain_anchor.enabled", false)
             .map_err(ConfigError::Build)?
+            .set_default("chain_anchor.register_in_worker_main", false)
+            .map_err(ConfigError::Build)?
             .set_default("chain_anchor.default_network", "anvil_local")
             .map_err(ConfigError::Build)?
             .set_default("chain_anchor.worker_id_prefix", "chain-worker")
@@ -651,6 +653,38 @@ impl AppConfig {
             .set_default(
                 "chain_anchor.salt_manager.audit_salt_env",
                 "CHAIN_SALT_AUDIT",
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.canonical_policy.volatile_fields",
+                vec![
+                    "created_at",
+                    "updated_at",
+                    "occurred_at",
+                    "submitted_at",
+                    "confirmed_at",
+                    "anchored_at",
+                    "trace_id",
+                    "request_id",
+                    "correlation_id",
+                    "event_id",
+                    "idempotency_key",
+                    "updated_by",
+                ],
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "chain_anchor.canonical_policy.sensitive_fields",
+                vec![
+                    "buyer_id",
+                    "seller_id",
+                    "api_key",
+                    "token",
+                    "credential",
+                    "secret",
+                    "private_key",
+                    "password",
+                ],
             )
             .map_err(ConfigError::Build)?
             .set_default(
@@ -1425,6 +1459,11 @@ impl AppConfig {
         builder = override_if_set(builder, "CHAIN_ANCHOR_ENABLED", "chain_anchor.enabled")?;
         builder = override_if_set(
             builder,
+            "CHAIN_REGISTER_IN_WORKER_MAIN",
+            "chain_anchor.register_in_worker_main",
+        )?;
+        builder = override_if_set(
+            builder,
             "CHAIN_ANCHOR_DEFAULT_NETWORK",
             "chain_anchor.default_network",
         )?;
@@ -2196,6 +2235,28 @@ impl AppConfig {
             "chain_anchor.worker_id_prefix",
             &self.chain_anchor.worker_id_prefix,
         )?;
+        if self
+            .chain_anchor
+            .canonical_policy
+            .volatile_fields
+            .is_empty()
+        {
+            return Err(ConfigError::Validation {
+                field: "chain_anchor.canonical_policy.volatile_fields",
+                reason: "must contain at least one field".to_string(),
+            });
+        }
+        if self
+            .chain_anchor
+            .canonical_policy
+            .sensitive_fields
+            .is_empty()
+        {
+            return Err(ConfigError::Validation {
+                field: "chain_anchor.canonical_policy.sensitive_fields",
+                reason: "must contain at least one field".to_string(),
+            });
+        }
         require_positive_u64(
             "chain_anchor.poll_interval_ms",
             self.chain_anchor.poll_interval_ms,
