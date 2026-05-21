@@ -426,6 +426,105 @@ services:
         networks:
             - dtp-net
 
+    gateway-api-server:
+        image: rust:1.95-bookworm
+        container_name: dtp-gateway-api-server
+        profiles: ["gateway"]
+        restart: unless-stopped
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            nats:
+                condition: service_healthy
+            minio:
+                condition: service_healthy
+            mailpit:
+                condition: service_started
+            lakekeeper:
+                condition: service_healthy
+            clickhouse:
+                condition: service_healthy
+        working_dir: /workspace/backend
+        env_file:
+            - ./backend/.env
+        environment:
+            APP__HTTP__HOST: 0.0.0.0
+            APP__HTTP__PORT: 8080
+            APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
+            APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
+            APP__NATS__URL: nats://nats:4222
+            APP__MAIL__MAILPIT__SMTP_HOST: mailpit
+            APP__MAIL__MAILPIT__HTTP_BASE_URL: http://mailpit:8025
+            APP__STORAGE__S3__ENDPOINT: http://minio:9000
+            APP__PII__ANALYZER_URL: http://presidio-analyzer:3000
+            APP__PII__ANONYMIZER_URL: http://presidio-anonymizer:3000
+            APP__LAKEHOUSE__LAKEKEEPER_CATALOG_URL: http://lakekeeper:8181/catalog
+            APP__LAKEHOUSE__LAKEKEEPER_MANAGEMENT_URL: http://lakekeeper:8181/management
+            APP__LAKEHOUSE__CLICKHOUSE_URL: http://clickhouse:8123
+            APP__GATEWAY__APISIX__SYNC_ENABLED: "true"
+            APP__GATEWAY__APISIX__ADMIN_URL: ${GATEWAY_APISIX_ADMIN_URL_INTERNAL:-http://apisix:9180}
+            APP__GATEWAY__APISIX__ADMIN_KEY: ${GATEWAY_APISIX_ADMIN_KEY:-hermes-apisix-admin-key}
+            APP__GATEWAY__APISIX__UPSTREAM_URL: ${GATEWAY_APISIX_UPSTREAM_URL_INTERNAL:-http://gateway-api-server:8080}
+        command: ["cargo", "run", "-p", "cli", "--", "serve"]
+        ports:
+            - "${API_SERVER_HOST_PORT:-18080}:8080"
+        volumes:
+            - ./:/workspace
+        healthcheck:
+            test:
+                [
+                    "CMD-SHELL",
+                    "curl -fsS http://127.0.0.1:8080/health/ready > /dev/null",
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+            start_period: 60s
+        networks:
+            - dtp-net
+
+    gateway-worker-main:
+        image: rust:1.95-bookworm
+        container_name: dtp-gateway-worker-main
+        profiles: ["gateway"]
+        restart: unless-stopped
+        depends_on:
+            postgres:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            nats:
+                condition: service_healthy
+            gateway-api-server:
+                condition: service_healthy
+        working_dir: /workspace/backend
+        env_file:
+            - ./backend/.env
+        environment:
+            APP__WORKER__HEALTH_ENABLED: "false"
+            APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
+            APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
+            APP__NATS__URL: nats://nats:4222
+            APP__MAIL__MAILPIT__SMTP_HOST: mailpit
+            APP__MAIL__MAILPIT__HTTP_BASE_URL: http://mailpit:8025
+            APP__STORAGE__S3__ENDPOINT: http://minio:9000
+            APP__PII__ANALYZER_URL: http://presidio-analyzer:3000
+            APP__PII__ANONYMIZER_URL: http://presidio-anonymizer:3000
+            APP__LAKEHOUSE__LAKEKEEPER_CATALOG_URL: http://lakekeeper:8181/catalog
+            APP__LAKEHOUSE__LAKEKEEPER_MANAGEMENT_URL: http://lakekeeper:8181/management
+            APP__LAKEHOUSE__CLICKHOUSE_URL: http://clickhouse:8123
+            APP__GATEWAY__APISIX__SYNC_ENABLED: "true"
+            APP__GATEWAY__APISIX__ADMIN_URL: ${GATEWAY_APISIX_ADMIN_URL_INTERNAL:-http://apisix:9180}
+            APP__GATEWAY__APISIX__ADMIN_KEY: ${GATEWAY_APISIX_ADMIN_KEY:-hermes-apisix-admin-key}
+            APP__GATEWAY__APISIX__UPSTREAM_URL: ${GATEWAY_APISIX_UPSTREAM_URL_INTERNAL:-http://gateway-api-server:8080}
+        command: ["cargo", "run", "-p", "worker-main", "--", "--role", "all"]
+        volumes:
+            - ./:/workspace
+        networks:
+            - dtp-net
+
     etcd:
         image: gcr.io/etcd-development/etcd:v3.5.30
         container_name: dtp-etcd
@@ -473,12 +572,19 @@ services:
                 condition: service_healthy
         environment:
             APISIX_STAND_ALONE: "false"
+            GATEWAY_APISIX_ADMIN_KEY: ${GATEWAY_APISIX_ADMIN_KEY:-hermes-apisix-admin-key}
         ports:
             - "${APISIX_HTTP_HOST_PORT:-19080}:9080"
             - "${APISIX_HTTPS_HOST_PORT:-19443}:9443"
             - "${APISIX_ADMIN_HOST_PORT:-19180}:9180"
+        entrypoint: ["/bin/sh", "-ec"]
+        command:
+            - |
+              /usr/local/apisix/conf/render-config.sh
+              exec /docker-entrypoint.sh docker-start
         volumes:
-            - ./infra/docker/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+            - ./infra/docker/apisix/config.yaml.tpl:/usr/local/apisix/conf/config.yaml.tpl:ro
+            - ./infra/docker/apisix/render-config.sh:/usr/local/apisix/conf/render-config.sh:ro
         extra_hosts:
             - "host.docker.internal:host-gateway"
         healthcheck:

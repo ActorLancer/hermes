@@ -24,5 +24,5 @@ deployment:
 
     admin_key:
       - name: "admin"
-        key: "hermes-apisix-admin-key"
+        key: "__GATEWAY_APISIX_ADMIN_KEY__"
         role: admin

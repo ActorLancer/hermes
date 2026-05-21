@@ -6,7 +6,7 @@ COMPOSE := docker compose
 CARGO := cargo
 PKG ?= api-server
 
-.PHONY: help dev-stack-up dev-stack-down dev-stack-logs dev-stack-check \
+.PHONY: help dev-stack-up dev-stack-down dev-stack-logs dev-stack-check gateway-up gateway-config-check \
 	backend-check backend-test backend-fmt backend-clippy backend-run \
 	chain-env chain-deploy chain-up chain-down
 
@@ -28,6 +28,13 @@ dev-stack-logs: ## Tail dependency logs
 
 dev-stack-check: ## Verify dependency health and connectivity
 	./scripts/check-dev-stack.sh
+
+gateway-up: ## Start APISIX gateway profile (etcd + apisix + api + worker)
+	./scripts/bootstrap-chain-env.sh
+	$(COMPOSE) --profile gateway up -d etcd apisix gateway-api-server gateway-worker-main
+
+gateway-config-check: ## Check gateway config drift (static + runtime when running)
+	./scripts/check-gateway-config-drift.sh
 
 backend-check: ## Run cargo check for the Rust workspace
 	cd $(BACKEND_DIR) && $(CARGO) check --workspace
