@@ -116,6 +116,7 @@ pub fn build_router(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use app_authz::DefaultAuthorizationService;
+    use app_license::LicenseService;
     use axum::{
         body::Body,
         http::{HeaderValue, Request, StatusCode},
@@ -172,6 +173,12 @@ mod tests {
             .expect("redis connection should succeed");
         let redis_state = redis.expect("redis should be enabled");
         let sqlx_pool = db.sqlx.clone().expect("sqlx should be enabled");
+        let license_service = LicenseService::new(
+            sqlx_pool.clone(),
+            Some(redis_state.clone()),
+            app_config.nats.environment.clone(),
+            app_config.license.clone(),
+        );
         let repos = SqlxAuthRepositories::new(sqlx_pool.clone());
         let auth_service = app_auth::AuthService {
             users: std::sync::Arc::new(repos.clone()),
@@ -253,6 +260,7 @@ mod tests {
         .with_marketplace_service(app_marketplace::MarketplaceService {
             repo: Arc::new(repos),
         })
+        .with_license_service(license_service)
         .with_payment_service(app_payment::PaymentService {
             pool: sqlx_pool,
             redis: Some(redis_state),
@@ -385,6 +393,133 @@ mod tests {
             .await
             .expect("response should be returned");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn me_licenses_without_token_returns_401() {
+        let app = build_router(test_state().await);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/me/licenses")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn me_licenses_with_buyer_token_returns_200() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_me_licenses", "buyer").await;
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(
+                user_id,
+                "buyer_me_licenses",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/me/licenses")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_licenses_with_buyer_token_returns_403() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_admin_licenses", "buyer").await;
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(
+                user_id,
+                "buyer_admin_licenses",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/admin/licenses")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn buyer_license_invalid_uuid_returns_400() {
+        let state = test_state().await;
+        let user_id = Uuid::now_v7();
+        seed_user(&state, user_id, "buyer_invalid_license_id", "buyer").await;
+        let session_id = Uuid::now_v7();
+        let jti = Uuid::now_v7();
+        let (token, _) = state
+            .auth_service
+            .token_issuer
+            .issue_access_token(
+                user_id,
+                "buyer_invalid_license_id",
+                "buyer",
+                session_id,
+                jti,
+                "active",
+                true,
+            )
+            .await
+            .expect("issue token");
+
+        let app = build_router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/licenses/not-a-uuid")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("response should be returned");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -118,7 +118,9 @@ run_step "14_phase9_rate_limit_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_
 run_step "15_phase9_zero_fallback_audit" "cd '$SCRIPT_DIR' && bash ./phase9_chain_zero_fallback_audit.sh"
 run_step "16_phase9_event_consistency" "cd '$SCRIPT_DIR' && bash ./phase9_chain_event_consistency.sh"
 run_step "17_phase9_contract_cache_checks" "cd '$SCRIPT_DIR' && set -a && source ../../.env && set +a && bash ./phase9_chain_contract_cache_checks.sh"
-run_step "18_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
+run_step "18_phase9_worker_chain_runtime_e2e" "cd '$SCRIPT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' bash ./phase9_worker_chain_runtime_e2e.sh"
+run_step "19_phase9_chain_privacy_attack_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_privacy_attack_checks.sh"
+run_step "20_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
 
 {
   echo

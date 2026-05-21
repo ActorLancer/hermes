@@ -56,9 +56,11 @@ jobs:
         working-directory: backend
         run: cargo test -p worker-chain
 
-      - name: M3 infra-chain-evm anvil integration
+      - name: M3 infra-chain-evm anvil integrations
         working-directory: backend
-        run: cargo test -p infra-chain-evm --test anvil_integration -- --nocapture
+        run: |
+          cargo test -p infra-chain-evm --test anvil_integration -- --nocapture
+          cargo test -p infra-chain-evm --test anvil_revert_integration -- --nocapture
 
       - name: M5 worker-main event indexer tests
         working-directory: backend
@@ -69,4 +71,29 @@ jobs:
           bash -n backend/tests/scripts/license_access_proxy_e2e.sh
           bash -n backend/tests/scripts/phase75_full_chain_real_email_e2e.sh
           bash -n backend/tests/scripts/phase9_acceptance_driver.sh
+          bash -n backend/tests/scripts/phase9_worker_chain_runtime_e2e.sh
+          bash -n backend/tests/scripts/phase9_chain_privacy_attack_checks.sh
           bash -n scripts/deploy-local-contracts.sh
+
+      - name: M4 runtime preflight
+        run: |
+          command -v python3 >/dev/null
+          command -v ss >/dev/null
+          test -f services-go/tbox/email_test
+
+      - name: M4 full chain real e2e
+        env:
+          ALLOW_SKIP_CHAIN_WORKER: "0"
+          MOCK_PROXY_STRICT: "1"
+          MOCK_PROXY_ALLOW_SKIP: "0"
+        run: |
+          bash backend/tests/scripts/phase75_full_chain_real_email_e2e.sh
+
+      - name: P9 acceptance driver
+        env:
+          MARK_DOC: "0"
+          ALLOW_SKIP_CHAIN_WORKER: "0"
+          MOCK_PROXY_STRICT: "1"
+          MOCK_PROXY_ALLOW_SKIP: "0"
+        run: |
+          bash backend/tests/scripts/phase9_acceptance_driver.sh
