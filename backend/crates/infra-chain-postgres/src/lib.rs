@@ -1113,6 +1113,13 @@ impl ChainPostgresRepository {
         input: &CreateLicenseProofInput,
     ) -> Result<Uuid, ChainPgError> {
         let mut tx = self.pool.begin().await?;
+        let previous_proof_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT current_chain_proof_id FROM licenses WHERE id = $1 FOR UPDATE",
+        )
+        .bind(input.license_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
         let proof_id = create_license_proof_tx(&mut tx, input).await?;
 
         sqlx::query(
@@ -1130,6 +1137,18 @@ impl ChainPostgresRepository {
         .bind(proof_id)
         .execute(&mut *tx)
         .await?;
+
+        if let Some(previous_proof_id) = previous_proof_id
+            && previous_proof_id != proof_id
+        {
+            self.mark_proof_superseded_tx(
+                &mut tx,
+                previous_proof_id,
+                "replaced_by_new_proof",
+                Some("newer license proof superseded this proof"),
+            )
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(proof_id)
@@ -1407,6 +1426,32 @@ impl ChainPostgresRepository {
         Ok(())
     }
 
+    pub async fn mark_proof_reorged(
+        &self,
+        proof_id: Uuid,
+        reason: &str,
+        message: Option<&str>,
+    ) -> Result<(), ChainPgError> {
+        let mut tx = self.pool.begin().await?;
+        self.mark_proof_reorged_tx(&mut tx, proof_id, reason, message)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn mark_proof_superseded(
+        &self,
+        proof_id: Uuid,
+        reason: &str,
+        message: Option<&str>,
+    ) -> Result<(), ChainPgError> {
+        let mut tx = self.pool.begin().await?;
+        self.mark_proof_superseded_tx(&mut tx, proof_id, reason, message)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn update_proof_status_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -1460,6 +1505,119 @@ impl ChainPostgresRepository {
         .await?;
 
         Ok(())
+    }
+
+    async fn mark_proof_reorged_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        proof_id: Uuid,
+        reason: &str,
+        message: Option<&str>,
+    ) -> Result<(), ChainPgError> {
+        let from_status = self.current_proof_status_tx(tx, proof_id).await?;
+        let Some(from_status) = from_status else {
+            return Err(ChainPgError::NotFound(format!(
+                "proof {proof_id} not found"
+            )));
+        };
+        if from_status == "reorged" {
+            return Ok(());
+        }
+
+        let detail = message.unwrap_or(reason);
+        self.update_proof_status_tx(
+            tx,
+            proof_id,
+            Some(from_status.as_str()),
+            "reorged",
+            Some(reason),
+            Some(detail),
+            Some(serde_json::json!({
+                "error_code": reason,
+                "error_message": detail,
+            })),
+        )
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE chain_proof_records
+            SET error_code = $2,
+                error_message = $3,
+                failed_at = NOW(),
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(proof_id)
+        .bind(reason)
+        .bind(detail)
+        .execute(&mut **tx)
+        .await?;
+
+        self.update_license_projection_status_tx(tx, proof_id, "reorged")
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_proof_superseded_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        proof_id: Uuid,
+        reason: &str,
+        message: Option<&str>,
+    ) -> Result<(), ChainPgError> {
+        let from_status = self.current_proof_status_tx(tx, proof_id).await?;
+        let Some(from_status) = from_status else {
+            return Err(ChainPgError::NotFound(format!(
+                "proof {proof_id} not found"
+            )));
+        };
+        if from_status == "superseded" {
+            return Ok(());
+        }
+
+        self.update_proof_status_tx(
+            tx,
+            proof_id,
+            Some(from_status.as_str()),
+            "superseded",
+            Some(reason),
+            message,
+            Some(serde_json::json!({
+                "reason": reason,
+                "message": message,
+            })),
+        )
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE chain_proof_records
+            SET updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(proof_id)
+        .execute(&mut **tx)
+        .await?;
+
+        self.update_license_projection_status_tx(tx, proof_id, "superseded")
+            .await?;
+        Ok(())
+    }
+
+    async fn current_proof_status_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        proof_id: Uuid,
+    ) -> Result<Option<String>, ChainPgError> {
+        let status =
+            sqlx::query_scalar::<_, String>("SELECT status FROM chain_proof_records WHERE id = $1")
+                .bind(proof_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        Ok(status)
     }
 
     async fn update_license_projection_status_tx(

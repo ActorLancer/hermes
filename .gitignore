@@ -33,3 +33,4 @@ contracts/out/
 contracts/lib/
 contracts/cache/
 contracts/broadcast/DeployLocal.s.sol/31337/
+docs/verification/evidence/

@@ -104,6 +104,8 @@ pub enum LicenseChainStatus {
     Submitted,
     Confirmed,
     Failed,
+    Reorged,
+    Superseded,
 }
 
 impl LicenseChainStatus {
@@ -115,6 +117,9 @@ impl LicenseChainStatus {
                 | (Self::Pending, Self::Failed)
                 | (Self::Submitted, Self::Confirmed)
                 | (Self::Submitted, Self::Failed)
+                | (Self::Confirmed, Self::Reorged)
+                | (Self::Confirmed, Self::Superseded)
+                | (Self::Reorged, Self::Pending)
                 | (Self::Failed, Self::Pending)
         )
     }
@@ -126,6 +131,8 @@ impl LicenseChainStatus {
             Self::Submitted => "submitted",
             Self::Confirmed => "confirmed",
             Self::Failed => "failed",
+            Self::Reorged => "reorged",
+            Self::Superseded => "superseded",
         }
     }
 }
@@ -317,6 +324,8 @@ mod tests {
         assert_eq!(LicenseChainStatus::Submitted.as_str(), "submitted");
         assert_eq!(LicenseChainStatus::Confirmed.as_str(), "confirmed");
         assert_eq!(LicenseChainStatus::Failed.as_str(), "failed");
+        assert_eq!(LicenseChainStatus::Reorged.as_str(), "reorged");
+        assert_eq!(LicenseChainStatus::Superseded.as_str(), "superseded");
     }
 
     #[test]
@@ -341,6 +350,27 @@ mod tests {
                 LicenseChainStatus::Pending
             )
             .is_err()
+        );
+        assert!(
+            ensure_license_chain_transition(
+                LicenseChainStatus::Confirmed,
+                LicenseChainStatus::Reorged
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_license_chain_transition(
+                LicenseChainStatus::Confirmed,
+                LicenseChainStatus::Superseded
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_license_chain_transition(
+                LicenseChainStatus::Reorged,
+                LicenseChainStatus::Pending
+            )
+            .is_ok()
         );
     }
 

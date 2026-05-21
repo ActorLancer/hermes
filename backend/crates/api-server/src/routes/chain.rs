@@ -631,11 +631,15 @@ pub async fn admin_list_contracts(
     let rows = sqlx::query(
         r#"
         SELECT
-          id, contract_key, contract_name, contract_version,
-          abi_json, bytecode_hash, source_hash, compiler_version,
-          status, created_at, updated_at
-        FROM chain_contracts
-        ORDER BY created_at DESC
+          c.id, c.contract_key, c.contract_name, c.contract_version,
+          c.abi_json, c.bytecode_hash, c.source_hash, c.compiler_version,
+          c.status, c.created_at, c.updated_at,
+          COALESCE(COUNT(d.id), 0) AS deployment_count
+        FROM chain_contracts c
+        LEFT JOIN chain_contract_deployments d
+          ON d.contract_id = c.id
+        GROUP BY c.id
+        ORDER BY c.created_at DESC
         "#,
     )
     .fetch_all(sqlx_pool(&state)?)
@@ -650,6 +654,36 @@ pub async fn admin_import_contract(
     AdminUser(_admin): AdminUser,
     Json(req): Json<ImportContractRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let contract_key = req.contract_key.trim().to_string();
+    let contract_name = req.contract_name.trim().to_string();
+    let contract_version = req.contract_version.trim().to_string();
+    if !is_valid_contract_identifier(&contract_key) {
+        return Err(ApiError::unprocessable_entity(
+            "invalid contract_key: only [a-z0-9_], length 1..64".to_string(),
+        ));
+    }
+    if contract_name.is_empty() || contract_name.len() > 128 {
+        return Err(ApiError::unprocessable_entity(
+            "invalid contract_name: length must be 1..128".to_string(),
+        ));
+    }
+    if !is_valid_contract_version(&contract_version) {
+        return Err(ApiError::unprocessable_entity(
+            "invalid contract_version: only [A-Za-z0-9._-], length 1..64".to_string(),
+        ));
+    }
+    validate_abi_json(&req.abi_json)?;
+    let status = req.status.unwrap_or_else(|| "active".to_string());
+    let normalized_status = status.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized_status.as_str(),
+        "draft" | "active" | "deprecated"
+    ) {
+        return Err(ApiError::unprocessable_entity(
+            "invalid status: allowed values are draft|active|deprecated".to_string(),
+        ));
+    }
+
     let row = sqlx::query(
         r#"
         INSERT INTO chain_contracts (
@@ -674,14 +708,14 @@ pub async fn admin_import_contract(
         RETURNING id, contract_key, contract_name, contract_version, status
         "#,
     )
-    .bind(&req.contract_key)
-    .bind(&req.contract_name)
-    .bind(&req.contract_version)
+    .bind(contract_key)
+    .bind(contract_name)
+    .bind(contract_version)
     .bind(req.abi_json)
     .bind(req.bytecode_hash)
     .bind(req.source_hash)
     .bind(req.compiler_version)
-    .bind(req.status.unwrap_or_else(|| "active".to_string()))
+    .bind(normalized_status)
     .fetch_one(sqlx_pool(&state)?)
     .await
     .map_err(|_| ApiError::InternalServerError)?;
@@ -1126,6 +1160,70 @@ fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
     let mut out = [0_u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn is_valid_contract_identifier(input: &str) -> bool {
+    if input.is_empty() || input.len() > 64 {
+        return false;
+    }
+    input
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_valid_contract_version(input: &str) -> bool {
+    if input.is_empty() || input.len() > 64 {
+        return false;
+    }
+    input
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+fn validate_abi_json(abi_json: &Value) -> Result<(), ApiError> {
+    let Some(items) = abi_json.as_array() else {
+        return Err(ApiError::unprocessable_entity(
+            "abi_json must be a JSON array".to_string(),
+        ));
+    };
+    if items.is_empty() {
+        return Err(ApiError::unprocessable_entity(
+            "abi_json must not be empty".to_string(),
+        ));
+    }
+    for (idx, entry) in items.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            return Err(ApiError::unprocessable_entity(format!(
+                "abi_json[{idx}] must be an object"
+            )));
+        };
+        let Some(item_type) = obj.get("type").and_then(|v| v.as_str()) else {
+            return Err(ApiError::unprocessable_entity(format!(
+                "abi_json[{idx}].type is required"
+            )));
+        };
+        if !matches!(
+            item_type,
+            "constructor" | "function" | "event" | "fallback" | "receive" | "error"
+        ) {
+            return Err(ApiError::unprocessable_entity(format!(
+                "abi_json[{idx}].type is invalid"
+            )));
+        }
+        if matches!(item_type, "function" | "event" | "error")
+            && obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .is_none()
+        {
+            return Err(ApiError::unprocessable_entity(format!(
+                "abi_json[{idx}].name is required for type={item_type}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn extract_client_ip(headers: &HeaderMap) -> String {

@@ -47,6 +47,7 @@ chrono.workspace = true
 secrecy.workspace = true
 reqwest.workspace = true
 redis.workspace = true
+ethabi = "18.0.0"
 
 [lib]
 name = "worker_main"
@@ -55,3 +56,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "worker-main"
 path = "src/main.rs"
+
+[dev-dependencies]
+serial_test = "3.2.0"

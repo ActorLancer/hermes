@@ -25,6 +25,8 @@ fi
 MOCK_PROXY_BASE_URL="${MOCK_PROXY_BASE_URL:-http://127.0.0.1:${MOCK_PROXY_PORT}}"
 MOCK_PROXY_SCRIPT="/tmp/hermes_proxy_mock_${RUN_TAG}.py"
 MOCK_PROXY_PID_FILE="/tmp/hermes_proxy_mock_${RUN_TAG}.pid"
+MOCK_PROXY_STRICT="${MOCK_PROXY_STRICT:-1}"
+MOCK_PROXY_ALLOW_SKIP="${MOCK_PROXY_ALLOW_SKIP:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../../.env"
@@ -48,8 +50,37 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
 step() { echo; echo "== $1 =="; }
 
+skip_case() {
+  warn "$1"
+  echo "[SKIP] license_access_proxy_e2e: $1"
+  exit 0
+}
+
+proxy_allow_skip() {
+  [[ "$MOCK_PROXY_STRICT" != "1" && "$MOCK_PROXY_ALLOW_SKIP" == "1" ]]
+}
+
+mock_proxy_port_in_use() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn | awk '{print $4}' | grep -Eq "(^|:)${MOCK_PROXY_PORT}$"
+    return $?
+  fi
+  return 1
+}
+
 start_proxy_mock_server() {
-  command -v python3 >/dev/null 2>&1 || fail "python3 required for proxy mock server"
+  if ! command -v python3 >/dev/null 2>&1; then
+    if proxy_allow_skip; then
+      skip_case "python3 unavailable (MOCK_PROXY_STRICT=${MOCK_PROXY_STRICT}, MOCK_PROXY_ALLOW_SKIP=${MOCK_PROXY_ALLOW_SKIP})"
+    fi
+    fail "python3 required for proxy mock server (MOCK_PROXY_STRICT=${MOCK_PROXY_STRICT})"
+  fi
+  if mock_proxy_port_in_use; then
+    if proxy_allow_skip; then
+      skip_case "mock proxy port ${MOCK_PROXY_PORT} already in use (MOCK_PROXY_STRICT=${MOCK_PROXY_STRICT}, MOCK_PROXY_ALLOW_SKIP=${MOCK_PROXY_ALLOW_SKIP})"
+    fi
+    fail "mock proxy port ${MOCK_PROXY_PORT} already in use (MOCK_PROXY_STRICT=${MOCK_PROXY_STRICT})"
+  fi
   cat >"${MOCK_PROXY_SCRIPT}" <<'PY'
 import json
 import time

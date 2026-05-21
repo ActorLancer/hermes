@@ -1091,6 +1091,168 @@ async fn license_chain_projection_is_driven_by_proof_status_updates() {
 
 #[tokio::test]
 #[serial]
+async fn license_proof_superseded_and_reorged_update_projection() {
+    let (pool, _service, cfg) = setup().await;
+    let repo = ChainPostgresRepository::new(pool.clone());
+    let seeded = seed_order(&pool, "paid", "api", Some(30), None, Some(1000)).await;
+    let source_event_id = Uuid::now_v7();
+    let license_service = LicenseService::new(
+        pool.clone(),
+        None,
+        cfg.nats.environment.clone(),
+        cfg.license.clone(),
+    );
+    license_service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id,
+            event_id: source_event_id,
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let license_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM licenses WHERE order_item_id = $1 LIMIT 1")
+            .bind(seeded.order_item_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch license id");
+
+    let first_proof_id = repo
+        .create_license_proof(&CreateLicenseProofInput {
+            license_id,
+            subject_version: 1,
+            proof_type: "license_issued".to_string(),
+            proof_hash: "0x5555555555555555555555555555555555555555555555555555555555555555"
+                .to_string(),
+            payload_hash: "0x6666666666666666666666666666666666666666666666666666666666666666"
+                .to_string(),
+            idempotency_key: format!("test-proof-superseded-1:{license_id}"),
+        })
+        .await
+        .expect("create first proof");
+    repo.mark_proof_submitted(
+        first_proof_id,
+        31337,
+        "0x0000000000000000000000000000000000000001",
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    )
+    .await
+    .expect("mark first proof submitted");
+    repo.mark_proof_confirmed(
+        first_proof_id,
+        456,
+        Some("0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"),
+        1,
+    )
+    .await
+    .expect("mark first proof confirmed");
+
+    let second_proof_id = repo
+        .create_license_proof(&CreateLicenseProofInput {
+            license_id,
+            subject_version: 2,
+            proof_type: "license_issued".to_string(),
+            proof_hash: "0x7777777777777777777777777777777777777777777777777777777777777777"
+                .to_string(),
+            payload_hash: "0x8888888888888888888888888888888888888888888888888888888888888888"
+                .to_string(),
+            idempotency_key: format!("test-proof-superseded-2:{license_id}"),
+        })
+        .await
+        .expect("create second proof");
+
+    let license_row = sqlx::query(
+        "SELECT current_chain_proof_id, chain_status::text AS chain_status FROM licenses WHERE id = $1",
+    )
+    .bind(license_id)
+    .fetch_one(&pool)
+    .await
+    .expect("select license projection after second proof");
+    assert_eq!(
+        license_row.get::<Option<Uuid>, _>("current_chain_proof_id"),
+        Some(second_proof_id)
+    );
+    assert_eq!(license_row.get::<String, _>("chain_status"), "pending");
+
+    let first_status: String =
+        sqlx::query_scalar("SELECT status FROM chain_proof_records WHERE id = $1")
+            .bind(first_proof_id)
+            .fetch_one(&pool)
+            .await
+            .expect("select first proof status");
+    assert_eq!(first_status, "superseded");
+
+    let superseded_event: String = sqlx::query_scalar(
+        r#"
+        SELECT to_status
+        FROM chain_proof_status_events
+        WHERE proof_id = $1
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(first_proof_id)
+    .fetch_one(&pool)
+    .await
+    .expect("select superseded event");
+    assert_eq!(superseded_event, "superseded");
+
+    repo.mark_proof_submitted(
+        second_proof_id,
+        31337,
+        "0x0000000000000000000000000000000000000001",
+        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    )
+    .await
+    .expect("mark second proof submitted");
+    repo.mark_proof_confirmed(
+        second_proof_id,
+        789,
+        Some("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        1,
+    )
+    .await
+    .expect("mark second proof confirmed");
+    repo.mark_proof_reorged(
+        second_proof_id,
+        "chain_reorg",
+        Some("receipt_missing_after_confirmation"),
+    )
+    .await
+    .expect("mark second proof reorged");
+
+    let license_row =
+        sqlx::query("SELECT chain_status::text AS chain_status FROM licenses WHERE id = $1")
+            .bind(license_id)
+            .fetch_one(&pool)
+            .await
+            .expect("select license reorged projection");
+    assert_eq!(license_row.get::<String, _>("chain_status"), "reorged");
+
+    let reorged_row = sqlx::query(
+        "SELECT status, error_code, error_message FROM chain_proof_records WHERE id = $1",
+    )
+    .bind(second_proof_id)
+    .fetch_one(&pool)
+    .await
+    .expect("select reorged proof row");
+    assert_eq!(reorged_row.get::<String, _>("status"), "reorged");
+    assert_eq!(
+        reorged_row.get::<Option<String>, _>("error_code"),
+        Some("chain_reorg".to_string())
+    );
+    assert_eq!(
+        reorged_row.get::<Option<String>, _>("error_message"),
+        Some("receipt_missing_after_confirmation".to_string())
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn license_event_type_enum_accepts_chain_synced_value() {
     let (pool, _service, _cfg) = setup().await;
     let value: String =

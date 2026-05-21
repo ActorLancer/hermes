@@ -1,0 +1,72 @@
+name: p9-m1-m5-validation
+
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "contracts/**"
+      - "scripts/**"
+      - "docs/verification/**"
+      - ".github/workflows/p9-m1-m5.yml"
+  push:
+    branches: ["main", "master"]
+    paths:
+      - "backend/**"
+      - "contracts/**"
+      - "scripts/**"
+      - "docs/verification/**"
+      - ".github/workflows/p9-m1-m5.yml"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Start local stack
+        run: |
+          make dev-stack-up
+          make dev-stack-check
+
+      - name: Rust fmt
+        working-directory: backend
+        run: cargo fmt --all --check
+
+      - name: Rust clippy (workspace)
+        working-directory: backend
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: M1 infra-chain-postgres tests
+        working-directory: backend
+        run: cargo test -p infra-chain-postgres
+
+      - name: M2 worker-chain tests
+        working-directory: backend
+        run: cargo test -p worker-chain
+
+      - name: M3 infra-chain-evm anvil integration
+        working-directory: backend
+        run: cargo test -p infra-chain-evm --test anvil_integration -- --nocapture
+
+      - name: M5 worker-main event indexer tests
+        working-directory: backend
+        run: cargo test -p worker-main event_indexer -- --nocapture
+
+      - name: Script syntax checks
+        run: |
+          bash -n backend/tests/scripts/license_access_proxy_e2e.sh
+          bash -n backend/tests/scripts/phase75_full_chain_real_email_e2e.sh
+          bash -n backend/tests/scripts/phase9_acceptance_driver.sh
+          bash -n scripts/deploy-local-contracts.sh

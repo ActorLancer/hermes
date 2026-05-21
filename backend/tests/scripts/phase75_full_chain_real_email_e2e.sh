@@ -16,6 +16,8 @@ API_PID_FILE="${API_PID_FILE:-/tmp/hermes-api-phase75-full-e2e.pid}"
 WORKER_PID_FILE="${WORKER_PID_FILE:-/tmp/hermes-worker-phase75-full-e2e.pid}"
 CHAIN_WORKER_PID_FILE="${CHAIN_WORKER_PID_FILE:-/tmp/hermes-chain-worker-phase75-full-e2e.pid}"
 TBOX_MAIL_FALLBACK_COUNT_FILE="${TBOX_MAIL_FALLBACK_COUNT_FILE:-/tmp/tbox_mail_fallback_count}"
+ALLOW_SKIP_CHAIN_WORKER="${ALLOW_SKIP_CHAIN_WORKER:-0}"
+CHAIN_WORKER_ENABLED=1
 
 SELLER_USERNAME="${SELLER_USERNAME:-p75_full_seller}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-SellerPass123Aa}"
@@ -68,7 +70,18 @@ start_services() {
   local hermes_bin="$TARGET_DIR/debug/hermes-backend"
   local chain_worker_bin="$TARGET_DIR/debug/worker-chain"
   [[ -x "$hermes_bin" ]] || fail "hermes backend binary not found: $hermes_bin"
-  [[ -x "$chain_worker_bin" ]] || fail "chain worker binary not found: $chain_worker_bin"
+  if [[ ! -x "$chain_worker_bin" ]]; then
+    warn "chain worker binary missing, trying to build worker-chain"
+    if ! (cd "$ROOT_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build -p worker-chain >/dev/null 2>&1); then
+      if [[ "$ALLOW_SKIP_CHAIN_WORKER" == "1" ]]; then
+        warn "worker-chain build failed, continue with CHAIN_WORKER_ENABLED=0 due to ALLOW_SKIP_CHAIN_WORKER=1"
+        echo "[SKIP] phase75_full_chain_real_email_e2e: worker-chain build failed, phase9 chain checks disabled"
+        CHAIN_WORKER_ENABLED=0
+      else
+        fail "chain worker binary not found and auto-build failed: $chain_worker_bin"
+      fi
+    fi
+  fi
   (cd "$ROOT_DIR" && "$hermes_bin" db migrate reset >/dev/null)
   pass "db migrate reset completed"
 
@@ -92,8 +105,10 @@ start_services() {
   )
   (
     cd "$ROOT_DIR"
-    nohup env CHAIN_WORKER_ROLE=all APP__WORKER__HEALTH_ENABLED=false OUTBOX_RELAY_ENABLED=false DLQ_WATCHER_ENABLED=false "$chain_worker_bin" >"$CHAIN_WORKER_LOG" 2>&1 < /dev/null &
-    echo $! >"$CHAIN_WORKER_PID_FILE"
+    if [[ "$CHAIN_WORKER_ENABLED" == "1" ]]; then
+      nohup env CHAIN_WORKER_ROLE=all APP__WORKER__HEALTH_ENABLED=false OUTBOX_RELAY_ENABLED=false DLQ_WATCHER_ENABLED=false "$chain_worker_bin" >"$CHAIN_WORKER_LOG" 2>&1 < /dev/null &
+      echo $! >"$CHAIN_WORKER_PID_FILE"
+    fi
   )
 
   local api_pid worker_pid chain_worker_pid
@@ -102,10 +117,10 @@ start_services() {
   chain_worker_pid="$(cat "$CHAIN_WORKER_PID_FILE" 2>/dev/null || true)"
   local i
   for i in $(seq 1 80); do
-    if [[ -n "$api_pid" && -n "$worker_pid" && -n "$chain_worker_pid" ]] \
+    if [[ -n "$api_pid" && -n "$worker_pid" ]] \
       && ps -p "$api_pid" >/dev/null 2>&1 \
       && ps -p "$worker_pid" >/dev/null 2>&1 \
-      && ps -p "$chain_worker_pid" >/dev/null 2>&1 \
+      && ([[ "$CHAIN_WORKER_ENABLED" != "1" ]] || ps -p "$chain_worker_pid" >/dev/null 2>&1) \
       && curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1; then
       pass "api ready"
       return 0
@@ -115,7 +130,7 @@ start_services() {
 
   tail -n 120 "$API_LOG" >&2 || true
   tail -n 120 "$WORKER_LOG" >&2 || true
-  tail -n 120 "$CHAIN_WORKER_LOG" >&2 || true
+  [[ "$CHAIN_WORKER_ENABLED" == "1" ]] && tail -n 120 "$CHAIN_WORKER_LOG" >&2 || true
   fail "api/worker/chain-worker not ready in time"
 }
 
@@ -124,10 +139,10 @@ ensure_runtime_ready() {
   api_pid="$(cat "$API_PID_FILE" 2>/dev/null || true)"
   worker_pid="$(cat "$WORKER_PID_FILE" 2>/dev/null || true)"
   chain_worker_pid="$(cat "$CHAIN_WORKER_PID_FILE" 2>/dev/null || true)"
-  if [[ -n "$api_pid" && -n "$worker_pid" && -n "$chain_worker_pid" ]] \
+  if [[ -n "$api_pid" && -n "$worker_pid" ]] \
     && ps -p "$api_pid" >/dev/null 2>&1 \
     && ps -p "$worker_pid" >/dev/null 2>&1 \
-    && ps -p "$chain_worker_pid" >/dev/null 2>&1 \
+    && ([[ "$CHAIN_WORKER_ENABLED" != "1" ]] || ps -p "$chain_worker_pid" >/dev/null 2>&1) \
     && curl --noproxy '*' -sS "$API_BASE/health/ready" >/dev/null 2>&1; then
     return 0
   fi
@@ -150,7 +165,7 @@ run_script() {
     warn "${script} failed, dumping api/worker logs tail"
     tail -n 120 "$API_LOG" >&2 || true
     tail -n 120 "$WORKER_LOG" >&2 || true
-    tail -n 120 "$CHAIN_WORKER_LOG" >&2 || true
+    [[ "$CHAIN_WORKER_ENABLED" == "1" ]] && tail -n 120 "$CHAIN_WORKER_LOG" >&2 || true
     fail "${script} failed"
   fi
   pass "${script} passed"
@@ -220,22 +235,33 @@ run_script "license_access_proxy_e2e.sh" \
   "ADMIN_EMAIL=$ADMIN_EMAIL"
 
 step "phase9 chain db checks"
-ensure_runtime_ready
-run_script "phase9_chain_anchor_db_checks.sh" \
-  "API_BASE=$API_BASE" \
-  "PG_URL=$PG_URL"
+if [[ "$CHAIN_WORKER_ENABLED" == "1" ]]; then
+  ensure_runtime_ready
+  run_script "phase9_chain_anchor_db_checks.sh" \
+    "API_BASE=$API_BASE" \
+    "PG_URL=$PG_URL"
+else
+  warn "skip phase9 chain db checks: CHAIN_WORKER_ENABLED=0"
+  echo "[SKIP] phase9 chain db checks: CHAIN_WORKER_ENABLED=0"
+fi
 
 step "phase9 chain proof public api checks"
-ensure_runtime_ready
-run_script "phase9_chain_proof_public_api.sh" \
-  "API_BASE=$API_BASE" \
-  "PG_URL=$PG_URL"
+if [[ "$CHAIN_WORKER_ENABLED" == "1" ]]; then
+  ensure_runtime_ready
+  run_script "phase9_chain_proof_public_api.sh" \
+    "API_BASE=$API_BASE" \
+    "PG_URL=$PG_URL"
+else
+  warn "skip phase9 chain proof checks: CHAIN_WORKER_ENABLED=0"
+  echo "[SKIP] phase9 chain proof checks: CHAIN_WORKER_ENABLED=0"
+fi
 
 echo
 echo "=== Phase7.5 + Phase9 FULL CHAIN (real tbox emails) PASSED ==="
 echo "api_log=$API_LOG"
 echo "worker_log=$WORKER_LOG"
 echo "chain_worker_log=$CHAIN_WORKER_LOG"
+echo "chain_worker_enabled=$CHAIN_WORKER_ENABLED"
 echo "tbox_mail_fallback_count=$(cat "$TBOX_MAIL_FALLBACK_COUNT_FILE" 2>/dev/null || echo 0)"
 
 

@@ -27,6 +27,27 @@ impl ChainReceiptPollerHandler {
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
         let Some(receipt) = receipt else {
+            if let Some(tx) = self
+                .services
+                .repo
+                .get_transaction_by_hash(tx_hash)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?
+                && tx.status == "confirmed"
+            {
+                self.handle_confirmed_tx_reorg(
+                    tx_hash,
+                    tx.anchor_id,
+                    tx.job_id,
+                    "receipt_missing_after_confirmation",
+                )
+                .await?;
+                return Ok(Some(json!({
+                    "tx_hash": tx_hash,
+                    "status": "reorged",
+                    "reason": "receipt_missing_after_confirmation",
+                })));
+            }
             return Ok(None);
         };
 
@@ -469,6 +490,116 @@ impl ChainReceiptPollerHandler {
             "tx_hash": tx_hash,
             "status": "failed",
         })))
+    }
+
+    async fn handle_confirmed_tx_reorg(
+        &self,
+        tx_hash: &str,
+        anchor_id: Option<Uuid>,
+        job_id: Option<Uuid>,
+        reason: &str,
+    ) -> Result<(), HandlerError> {
+        self.services
+            .repo
+            .mark_transaction_failed(tx_hash, reason)
+            .await
+            .map_err(|e| HandlerError::Transient(e.to_string()))?;
+        self.services
+            .repo
+            .mark_transaction_attempt_failed(tx_hash, reason)
+            .await
+            .map_err(|e| HandlerError::Transient(e.to_string()))?;
+
+        if let Some(anchor_id) = anchor_id {
+            self.services
+                .repo
+                .mark_anchor_failed(anchor_id, "reorged", reason)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+
+            if let Some(anchor) = self
+                .services
+                .repo
+                .get_anchor(anchor_id)
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?
+                && anchor.subject_type == "license"
+                && let Some(proof) = self
+                    .services
+                    .repo
+                    .get_latest_license_proof(anchor.subject_id)
+                    .await
+                    .map_err(|e| HandlerError::Transient(e.to_string()))?
+            {
+                self.services
+                    .repo
+                    .mark_proof_reorged(proof.id, "chain_reorg", Some(reason))
+                    .await
+                    .map_err(|e| HandlerError::Transient(e.to_string()))?;
+                self.services
+                    .emit_chain_outbox(
+                        "license.chain_reorged.v1",
+                        "license",
+                        Some(anchor.subject_id),
+                        json!({
+                            "license_id": anchor.subject_id,
+                            "proof_id": proof.id,
+                            "anchor_id": anchor_id,
+                            "tx_hash": tx_hash,
+                            "error_code": "chain_reorg",
+                            "reason": reason,
+                            "chain_status": "reorged",
+                        }),
+                    )
+                    .await?;
+            }
+        }
+
+        if let Some(job_id) = job_id {
+            self.services
+                .repo
+                .mark_job_status(
+                    job_id,
+                    ChainAnchorJobStatus::Retrying,
+                    Some(reason),
+                    Some(self.services.chain_anchor.retry.initial_backoff_seconds as i64),
+                )
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+        }
+
+        self.services
+            .emit_chain_outbox(
+                "chain.tx.failed.v1",
+                "chain_transaction",
+                None,
+                json!({
+                    "tx_hash": tx_hash,
+                    "anchor_id": anchor_id,
+                    "job_id": job_id,
+                    "reason": reason,
+                    "status": "reorged",
+                }),
+            )
+            .await?;
+
+        if let Some(anchor_id) = anchor_id {
+            self.services
+                .emit_chain_outbox(
+                    "chain.anchor.failed.v1",
+                    "chain_anchor",
+                    Some(anchor_id),
+                    json!({
+                        "anchor_id": anchor_id,
+                        "tx_hash": tx_hash,
+                        "reason": reason,
+                        "status": "reorged",
+                    }),
+                )
+                .await?;
+        }
+
+        Ok(())
     }
 }
 

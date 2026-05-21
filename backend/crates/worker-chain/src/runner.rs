@@ -58,11 +58,6 @@ fn parse_role(value: Option<String>) -> ChainWorkerRole {
 }
 
 pub async fn run_chain_worker(config: AppConfig) -> anyhow::Result<()> {
-    let role = parse_role(std::env::var("CHAIN_WORKER_ROLE").ok());
-    let consumer_name = std::env::var("CHAIN_WORKER_CONSUMER")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_shutdown_tx = shutdown_tx.clone();
     let signal_task = tokio::spawn(async move {
@@ -70,6 +65,21 @@ pub async fn run_chain_worker(config: AppConfig) -> anyhow::Result<()> {
         info!(reason=%reason, "worker-chain shutdown signal received");
         let _ = signal_shutdown_tx.send(true);
     });
+
+    let result = run_chain_worker_until_shutdown(config, shutdown_rx).await;
+    let _ = shutdown_tx.send(true);
+    signal_task.abort();
+    result
+}
+
+pub async fn run_chain_worker_until_shutdown(
+    config: AppConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let role = parse_role(std::env::var("CHAIN_WORKER_ROLE").ok());
+    let consumer_name = std::env::var("CHAIN_WORKER_CONSUMER")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
 
     let db = connect_database(&config.database)
         .await
@@ -246,13 +256,11 @@ pub async fn run_chain_worker(config: AppConfig) -> anyhow::Result<()> {
         }
     }
 
-    let _ = shutdown_tx.send(true);
     for handle in maintenance_handles {
         if let Err(e) = handle.await {
             error!(error=?e, "worker-chain maintenance scheduler join failed");
         }
     }
-    signal_task.abort();
     Ok(())
 }
 

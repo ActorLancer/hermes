@@ -15,6 +15,31 @@ PHASE9_CARGO_TARGET_DIR="${PHASE9_CARGO_TARGET_DIR:-/tmp/hermes-phase9-target}"
 
 mkdir -p "$LOG_DIR" "$EVIDENCE_DIR"
 
+declare -a STEP_RESULTS=()
+declare -a STEP_REASONS=()
+declare -a STEP_LOGS=()
+declare -a STEP_NAMES=()
+
+record_step_result() {
+  local step_id="$1"
+  local result="$2"
+  local reason="$3"
+  local log_file="$4"
+  STEP_NAMES+=("$step_id")
+  STEP_RESULTS+=("$result")
+  STEP_REASONS+=("$reason")
+  STEP_LOGS+=("$log_file")
+}
+
+print_summary() {
+  echo
+  echo "== Phase9 Acceptance Summary =="
+  local i
+  for i in "${!STEP_NAMES[@]}"; do
+    echo "- ${STEP_NAMES[$i]}: ${STEP_RESULTS[$i]} (${STEP_REASONS[$i]})"
+  done
+}
+
 run_cmd() {
   local step_id="$1"
   local cmd="$2"
@@ -23,10 +48,22 @@ run_cmd() {
   echo "== ${step_id} =="
   echo "cmd: ${cmd}"
   if ! bash -lc "$cmd" >"$log_file" 2>&1; then
+    local fail_reason
+    fail_reason="$(tail -n 40 "$log_file" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-220)"
+    record_step_result "$step_id" "FAIL" "${fail_reason:-command_failed}" "$log_file"
     echo "[FAIL] ${step_id}" >&2
     tail -n 120 "$log_file" >&2 || true
+    print_summary >&2
     exit 1
   fi
+  if grep -q "\[SKIP\]" "$log_file"; then
+    local skip_reason
+    skip_reason="$(grep -m1 "\[SKIP\]" "$log_file" | sed 's/.*\[SKIP\][[:space:]]*//')"
+    record_step_result "$step_id" "SKIP" "${skip_reason:-script_reported_skip}" "$log_file"
+    echo "[SKIP] ${step_id} - ${skip_reason:-script reported skip}"
+    return 0
+  fi
+  record_step_result "$step_id" "PASS" "ok" "$log_file"
   echo "[PASS] ${step_id}"
 }
 
@@ -71,6 +108,13 @@ run_cmd "14_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
   echo "- 12 phase9 db checks: ${LOG_DIR}/12_phase9_db_checks.log"
   echo "- 13 phase9 public proof api: ${LOG_DIR}/13_phase9_public_proof_api.log"
   echo "- 14 workspace check: ${LOG_DIR}/14_workspace_check.log"
+  echo
+  echo "## Structured Results"
+  i=0
+  while [[ "$i" -lt "${#STEP_NAMES[@]}" ]]; do
+    echo "- ${STEP_NAMES[$i]}: ${STEP_RESULTS[$i]} (${STEP_REASONS[$i]})"
+    i=$((i + 1))
+  done
 } >>"$EVIDENCE_FILE"
 
 if [[ "$MARK_DOC" == "1" ]]; then
@@ -108,6 +152,7 @@ EOF
 fi
 
 echo
+print_summary
 echo "Phase 9 acceptance completed."
 echo "run_id=${RUN_ID}"
 echo "evidence_file=${EVIDENCE_FILE}"

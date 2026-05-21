@@ -2,6 +2,7 @@ use alloy::primitives::keccak256;
 use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
+use ethabi::{Event, RawLog, Token};
 use infra_chain_postgres::InsertContractEventInput;
 use serde_json::{Value, json};
 
@@ -71,8 +72,7 @@ impl EventHandler for ChainEventIndexerHandler {
             }
             let contract_key = detect_contract_key(&self.services, contract_address)
                 .await?
-                .unwrap_or("unknown_contract")
-                .to_string();
+                .unwrap_or_else(|| "unknown_contract".to_string());
 
             let block_number = log
                 .get("blockNumber")
@@ -95,9 +95,18 @@ impl EventHandler for ChainEventIndexerHandler {
                 .and_then(|v| v.first())
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            let event_name = decode_event_name(contract_key.as_str(), event_signature)
-                .unwrap_or_else(|| format!("{}:{}", contract_key, event_signature));
-            let decoded_args = decode_event_args(&log);
+            let abi_json = load_contract_abi(&self.services, contract_key.as_str()).await?;
+            let (event_name, decoded_args) = abi_json
+                .as_ref()
+                .and_then(|abi| {
+                    decode_event_with_abi(contract_key.as_str(), event_signature, &log, abi)
+                })
+                .unwrap_or_else(|| {
+                    let event_name = decode_event_name(contract_key.as_str(), event_signature)
+                        .unwrap_or_else(|| format!("{}:{}", contract_key, event_signature));
+                    let decoded_args = decode_event_args_fallback(&log);
+                    (event_name, decoded_args)
+                });
 
             self.services
                 .repo
@@ -138,10 +147,31 @@ impl EventHandler for ChainEventIndexerHandler {
     }
 }
 
-async fn detect_contract_key<'a>(
-    services: &'a ChainHandlerServices,
+async fn load_contract_abi(
+    services: &ChainHandlerServices,
+    contract_key: &str,
+) -> Result<Option<Value>, HandlerError> {
+    let row = sqlx::query_scalar::<_, Value>(
+        r#"
+        SELECT abi_json
+        FROM chain_contracts
+        WHERE contract_key = $1
+          AND status IN ('active', 'draft')
+        ORDER BY updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(contract_key)
+    .fetch_optional(services.repo.pool())
+    .await
+    .map_err(|e| HandlerError::Transient(e.to_string()))?;
+    Ok(row)
+}
+
+async fn detect_contract_key(
+    services: &ChainHandlerServices,
     address: &str,
-) -> Result<Option<&'a str>, HandlerError> {
+) -> Result<Option<String>, HandlerError> {
     let input = address.to_ascii_lowercase();
 
     let pairs = [
@@ -195,7 +225,7 @@ async fn detect_contract_key<'a>(
             services
                 .cache_contract_address(services.default_network.chain_id, key, value)
                 .await?;
-            return Ok(Some(key));
+            return Ok(Some(key.to_string()));
         }
     }
 
@@ -218,8 +248,34 @@ async fn detect_contract_key<'a>(
             .await?
             && cached.to_ascii_lowercase() == input
         {
-            return Ok(Some(key));
+            return Ok(Some(key.to_string()));
         }
+    }
+
+    if let Some(from_db) = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT c.contract_key
+        FROM chain_contract_deployments d
+        JOIN chain_contracts c ON c.id = d.contract_id
+        JOIN chain_networks n ON n.id = d.network_id
+        WHERE lower(d.address) = lower($1)
+          AND n.chain_id = $2
+          AND c.status IN ('active', 'draft')
+          AND d.status IN ('deployed', 'verified')
+        ORDER BY d.updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(address)
+    .bind(services.default_network.chain_id as i64)
+    .fetch_optional(services.repo.pool())
+    .await
+    .map_err(|e| HandlerError::Transient(e.to_string()))?
+    {
+        services
+            .cache_contract_address(services.default_network.chain_id, &from_db, address)
+            .await?;
+        return Ok(Some(from_db));
     }
 
     Ok(None)
@@ -284,7 +340,82 @@ fn decode_event_name(contract_key: &str, signature_hash: &str) -> Option<String>
     None
 }
 
-fn decode_event_args(log: &Value) -> Value {
+fn decode_event_with_abi(
+    contract_key: &str,
+    signature_hash: &str,
+    log: &Value,
+    abi_json: &Value,
+) -> Option<(String, Value)> {
+    let abi_entries = abi_json.as_array()?;
+    let normalized_signature = signature_hash.to_ascii_lowercase();
+    for entry in abi_entries {
+        if entry.get("type").and_then(|v| v.as_str()) != Some("event") {
+            continue;
+        }
+        let event: Event = serde_json::from_value(entry.clone()).ok()?;
+        let event_signature = format!("0x{}", hex::encode(event.signature().as_bytes()));
+        if event_signature.to_ascii_lowercase() != normalized_signature {
+            continue;
+        }
+
+        let topics = log
+            .get("topics")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .filter_map(parse_topic)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let data = log
+            .get("data")
+            .and_then(|v| v.as_str())
+            .and_then(parse_hex_bytes)
+            .unwrap_or_default();
+        let parsed = event.parse_log(RawLog { topics, data }).ok()?;
+        let mut args = serde_json::Map::new();
+        for param in parsed.params {
+            args.insert(param.name, token_to_json(&param.value));
+        }
+        return Some((
+            format!("{contract_key}:{}", event.name),
+            Value::Object(args),
+        ));
+    }
+    None
+}
+
+fn parse_topic(hex_value: &str) -> Option<ethabi::ethereum_types::H256> {
+    let bytes = parse_hex_bytes(hex_value)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    Some(ethabi::ethereum_types::H256::from_slice(&bytes))
+}
+
+fn parse_hex_bytes(hex_value: &str) -> Option<Vec<u8>> {
+    hex::decode(hex_value.trim_start_matches("0x")).ok()
+}
+
+fn token_to_json(token: &Token) -> Value {
+    match token {
+        Token::Address(address) => Value::String(format!("{:#x}", address)),
+        Token::FixedBytes(bytes) | Token::Bytes(bytes) => {
+            Value::String(format!("0x{}", hex::encode(bytes)))
+        }
+        Token::Int(value) | Token::Uint(value) => Value::String(value.to_string()),
+        Token::Bool(value) => Value::Bool(*value),
+        Token::String(value) => Value::String(value.clone()),
+        Token::FixedArray(items) | Token::Array(items) => {
+            Value::Array(items.iter().map(token_to_json).collect())
+        }
+        Token::Tuple(items) => Value::Array(items.iter().map(token_to_json).collect()),
+    }
+}
+
+fn decode_event_args_fallback(log: &Value) -> Value {
     let topics = log
         .get("topics")
         .and_then(|v| v.as_array())
@@ -318,4 +449,73 @@ fn split_data_words(data_hex: &str) -> Vec<String> {
         .filter_map(|chunk| std::str::from_utf8(chunk).ok())
         .map(|word| format!("0x{}", word))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::keccak256;
+
+    use super::decode_event_with_abi;
+
+    fn topic_from_address(address: &str) -> String {
+        let raw = address.trim_start_matches("0x").to_ascii_lowercase();
+        format!("0x{}{}", "0".repeat(64 - raw.len()), raw)
+    }
+
+    #[test]
+    fn decode_event_with_abi_uses_structured_fields() {
+        let abi = serde_json::json!([
+            {
+                "anonymous": false,
+                "inputs": [
+                    {"indexed": true, "internalType": "address", "name": "from", "type": "address"},
+                    {"indexed": true, "internalType": "address", "name": "to", "type": "address"},
+                    {"indexed": false, "internalType": "uint256", "name": "value", "type": "uint256"}
+                ],
+                "name": "Transfer",
+                "type": "event"
+            }
+        ]);
+        let sig = format!(
+            "0x{}",
+            hex::encode(keccak256("Transfer(address,address,uint256)".as_bytes()))
+        );
+        let from = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+        let to = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+        let data = format!("0x{:064x}", 42_u64);
+        let log = serde_json::json!({
+            "topics": [sig, topic_from_address(from), topic_from_address(to)],
+            "data": data,
+        });
+
+        let (event_name, decoded) = decode_event_with_abi(
+            "erc20",
+            &format!(
+                "0x{}",
+                hex::encode(keccak256("Transfer(address,address,uint256)".as_bytes()))
+            ),
+            &log,
+            &abi,
+        )
+        .expect("decode with ABI");
+
+        assert_eq!(event_name, "erc20:Transfer");
+        assert_eq!(
+            decoded
+                .get("from")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            from
+        );
+        assert_eq!(
+            decoded
+                .get("to")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            to
+        );
+        assert_eq!(decoded.get("value").and_then(|v| v.as_str()), Some("42"),);
+    }
 }

@@ -135,27 +135,58 @@ impl ChainHandlerServices {
 
         let row = sqlx::query(
             r#"
-            INSERT INTO chain_networks (
-                chain_key, chain_id, name,
-                rpc_url, explorer_base_url,
-                environment, status,
-                finality_confirmations, tx_timeout_seconds,
-                created_at, updated_at
-            ) VALUES (
-                $1,$2,$3,
-                $4,$5,
-                'local','active',
-                $6,$7,
-                NOW(),NOW()
+            WITH chosen_network AS (
+                SELECT id
+                FROM chain_networks
+                WHERE chain_id = $2 OR chain_key = $1
+                ORDER BY
+                    CASE WHEN chain_id = $2 THEN 0 ELSE 1 END,
+                    updated_at DESC
+                LIMIT 1
+            ),
+            cleanup_dupes AS (
+                DELETE FROM chain_networks
+                WHERE (chain_id = $2 OR chain_key = $1)
+                  AND id <> (SELECT id FROM chosen_network)
+            ),
+            update_existing_network AS (
+                UPDATE chain_networks
+                SET
+                    chain_key = $1,
+                    chain_id = $2,
+                    name = $3,
+                    rpc_url = $4,
+                    explorer_base_url = $5,
+                    environment = 'local',
+                    status = 'active',
+                    finality_confirmations = $6,
+                    tx_timeout_seconds = $7,
+                    updated_at = NOW()
+                WHERE id = (SELECT id FROM chosen_network)
+                RETURNING id
+            ),
+            insert_new_network AS (
+                INSERT INTO chain_networks (
+                    chain_key, chain_id, name,
+                    rpc_url, explorer_base_url,
+                    environment, status,
+                    finality_confirmations, tx_timeout_seconds,
+                    created_at, updated_at
+                )
+                SELECT
+                    $1, $2, $3,
+                    $4, $5,
+                    'local', 'active',
+                    $6, $7,
+                    NOW(), NOW()
+                WHERE NOT EXISTS (SELECT 1 FROM update_existing_network)
+                RETURNING id
             )
-            ON CONFLICT (chain_key)
-            DO UPDATE SET
-                chain_id = EXCLUDED.chain_id,
-                rpc_url = EXCLUDED.rpc_url,
-                explorer_base_url = EXCLUDED.explorer_base_url,
-                finality_confirmations = EXCLUDED.finality_confirmations,
-                updated_at = NOW()
-            RETURNING id
+            SELECT id
+            FROM update_existing_network
+            UNION ALL
+            SELECT id
+            FROM insert_new_network
             "#,
         )
         .bind(&self.default_network_key)

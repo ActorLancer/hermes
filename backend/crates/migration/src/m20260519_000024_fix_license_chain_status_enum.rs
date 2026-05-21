@@ -14,6 +14,8 @@ impl MigrationTrait for Migration {
                 has_issued BOOLEAN;
                 has_submitted BOOLEAN;
                 has_confirmed BOOLEAN;
+                has_reorged BOOLEAN;
+                has_superseded BOOLEAN;
             BEGIN
                 SELECT EXISTS (
                     SELECT 1
@@ -89,6 +91,8 @@ impl MigrationTrait for Migration {
                 has_issued BOOLEAN;
                 has_submitted BOOLEAN;
                 has_confirmed BOOLEAN;
+                has_reorged BOOLEAN;
+                has_superseded BOOLEAN;
             BEGIN
                 SELECT EXISTS (
                     SELECT 1
@@ -114,7 +118,23 @@ impl MigrationTrait for Migration {
                       AND e.enumlabel = 'confirmed'
                 ) INTO has_confirmed;
 
-                IF has_submitted OR has_confirmed THEN
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_enum e
+                    JOIN pg_type t ON t.oid = e.enumtypid
+                    WHERE t.typname = 'license_chain_status'
+                      AND e.enumlabel = 'reorged'
+                ) INTO has_reorged;
+
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_enum e
+                    JOIN pg_type t ON t.oid = e.enumtypid
+                    WHERE t.typname = 'license_chain_status'
+                      AND e.enumlabel = 'superseded'
+                ) INTO has_superseded;
+
+                IF has_submitted OR has_confirmed OR has_reorged OR has_superseded THEN
                     CREATE TYPE license_chain_status_v1 AS ENUM (
                         'not_required',
                         'pending',
@@ -131,6 +151,8 @@ impl MigrationTrait for Migration {
                         CASE chain_status::text
                             WHEN 'submitted' THEN 'issued'
                             WHEN 'confirmed' THEN 'issued'
+                            WHEN 'superseded' THEN 'issued'
+                            WHEN 'reorged' THEN 'failed'
                             ELSE chain_status::text
                         END::license_chain_status_v1
                     );

@@ -132,6 +132,10 @@ pub enum LicenseChainStatus {
     Confirmed,
     #[sea_orm(string_value = "failed")]
     Failed,
+    #[sea_orm(string_value = "reorged")]
+    Reorged,
+    #[sea_orm(string_value = "superseded")]
+    Superseded,
 }
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "license_event_type")]

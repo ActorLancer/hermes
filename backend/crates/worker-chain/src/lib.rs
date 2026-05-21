@@ -15,7 +15,7 @@ use tracing::info;
 
 mod runner;
 
-pub use runner::run_chain_worker;
+pub use runner::{run_chain_worker, run_chain_worker_until_shutdown};
 
 #[derive(Clone)]
 pub struct ChainRuntime {
