@@ -843,7 +843,7 @@ impl LicenseService {
         .await?;
 
         let updated = sqlx::query(
-            "UPDATE delivery_download_sessions SET status='consumed', consumed_at=NOW(), started_at=COALESCE(started_at, NOW()), updated_at=NOW() WHERE id=$1 AND status IN ('issued','accepted') AND consumed_at IS NULL RETURNING id",
+            "UPDATE delivery_download_sessions SET status='streaming', consumed_at=NOW(), started_at=COALESCE(started_at, NOW()), updated_at=NOW() WHERE id=$1 AND status IN ('issued','accepted') AND consumed_at IS NULL RETURNING id",
         )
         .bind(token_id)
         .fetch_optional(&mut *tx)

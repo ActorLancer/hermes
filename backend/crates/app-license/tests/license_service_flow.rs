@@ -1310,3 +1310,80 @@ async fn proxy_gateway_rejects_when_no_active_policy() {
         matches!(err, AppLicenseError::Unprocessable(msg) if msg.contains("proxy policy is not active"))
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn download_session_status_allows_streaming() {
+    let (pool, service, _cfg) = setup().await;
+    let seeded = seed_order(&pool, "paid", "download", Some(30), Some(2), None).await;
+
+    service
+        .issue_from_order_paid(OrderPaidEvent {
+            source_event_id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            order_id: seeded.order_id,
+            correlation_id: Some(Uuid::now_v7().to_string()),
+            request_id: Some(Uuid::now_v7().to_string()),
+            actor_user_id: Some(seeded.buyer_id),
+        })
+        .await
+        .expect("issue license");
+
+    let (grant_id, entitlement_id): (Uuid, Uuid) = sqlx::query_as(
+        r#"
+        SELECT g.id, e.id
+        FROM access_grants g
+        JOIN download_entitlements e ON e.grant_id = g.id
+        WHERE g.order_item_id = $1
+          AND g.grant_type = 'download'::access_grant_type
+        LIMIT 1
+        "#,
+    )
+    .bind(seeded.order_item_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch download grant + entitlement");
+
+    let _token = service
+        .issue_download_token(
+            seeded.buyer_id,
+            grant_id,
+            entitlement_id,
+            Some("127.0.0.1".to_string()),
+            Some("integration-test".to_string()),
+            Some(Uuid::now_v7().to_string()),
+        )
+        .await
+        .expect("issue download token");
+
+    let session_id: Uuid = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM delivery_download_sessions
+        WHERE grant_id = $1 AND entitlement_id = $2
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(grant_id)
+    .bind(entitlement_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch download session");
+
+    sqlx::query(
+        "UPDATE delivery_download_sessions SET status='streaming', updated_at=NOW() WHERE id=$1",
+    )
+    .bind(session_id)
+    .execute(&pool)
+    .await
+    .expect("streaming status should be allowed by CHECK constraint");
+
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM delivery_download_sessions WHERE id=$1")
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch updated status");
+    assert_eq!(status, "streaming");
+}

@@ -578,17 +578,44 @@ else
   api_log_cnt="0"
 fi
 outbox_download_completed_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type='download.completed.v1' and payload->>'grant_id'='${gr_download_id}';")"
+outbox_download_started_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type='download.started.v1' and payload->>'grant_id'='${gr_download_id}';")"
 outbox_download_denied_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type='download.denied.v1' and payload->>'grant_id'='${gr_download_id}';")"
 outbox_download_quota_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type in ('quota.reserved.v1','quota.confirmed.v1','quota.released.v1','quota.exhausted.v1') and payload->>'grant_id'='${gr_download_id}';")"
 outbox_api_call_cnt="$(psql "$PG_URL" -Atc "select count(1) from outbox_events where event_type in ('api.request.accepted.v1','api.request.denied.v1','api.call.started.v1','api.call.completed.v1','api.call.failed.v1') and payload->>'grant_id'='${api_grant_id}';")"
+
+download_session_completed_cnt="$(psql "$PG_URL" -Atc "
+  select count(1)
+  from delivery_download_sessions
+  where grant_id='${gr_download_id}'
+    and entitlement_id='${entitlement_id}'
+    and status='completed'
+    and started_at is not null
+    and consumed_at is not null
+    and completed_at is not null;
+")"
+download_status_check_has_streaming="$(psql "$PG_URL" -Atc "
+  select case
+    when pg_get_constraintdef(oid) ilike '%streaming%' then 1
+    else 0
+  end
+  from pg_constraint
+  where conrelid='delivery_download_sessions'::regclass
+    and contype='c'
+    and conname in ('ck_delivery_download_sessions_status','download_tokens_status_check')
+  order by conname desc
+  limit 1;
+")"
 [[ "${usage_dl_cnt:-0}" -ge 1 ]] || fail "download usage_events missing"
 [[ "${usage_api_cnt:-0}" -ge "${expected_api_usage_min:-1}" ]] || fail "api usage_events missing"
 [[ "${dl_log_cnt:-0}" -ge 1 ]] || fail "download_access_logs missing"
 [[ "${api_log_cnt:-0}" -ge 2 ]] || fail "api_call_logs missing"
 [[ "${outbox_download_completed_cnt:-0}" -ge 1 ]] || fail "download.completed.v1 outbox missing"
+[[ "${outbox_download_started_cnt:-0}" -ge 1 ]] || fail "download.started.v1 outbox missing"
 [[ "${outbox_download_denied_cnt:-0}" -ge 1 ]] || fail "download.denied.v1 outbox missing"
 [[ "${outbox_download_quota_cnt:-0}" -ge 2 ]] || fail "download quota outbox events missing"
 [[ "${outbox_api_call_cnt:-0}" -ge 3 ]] || fail "api request/call outbox events missing"
+[[ "${download_session_completed_cnt:-0}" -ge 1 ]] || fail "no completed download session with started/consumed/completed timestamps"
+[[ "${download_status_check_has_streaming:-0}" == "1" ]] || fail "delivery_download_sessions status CHECK does not include streaming"
 pass "usage and access logs recorded"
 
 echo "=== Phase7.5 License/Access + Delivery Foundation E2E passed ==="
