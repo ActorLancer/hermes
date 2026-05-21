@@ -14,6 +14,8 @@ use crate::routes::chain;
         chain::CreateNetworkRequest,
         chain::ImportContractRequest,
         chain::BuildMerkleBatchRequest,
+        chain::VerifyProofRequest,
+        chain::VerifyProofResponse,
     )),
     tags(
         (name = "chain-proof", description = "Public and buyer chain proof query APIs"),

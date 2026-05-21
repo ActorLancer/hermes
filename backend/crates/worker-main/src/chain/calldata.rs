@@ -121,13 +121,20 @@ pub fn build_job_call(
             )
         }
         "anchor_quality_profile" => {
-            let asset_id = uuid_in_payload(source_payload, &["asset_id"]).unwrap_or(Uuid::nil());
             let version_id = uuid_in_payload(source_payload, &["version_id", "asset_version_id"])?;
-            let asset_uid_hash = hash_uuid(services, ChainHashDomain::Asset, "asset", asset_id)
-                .unwrap_or(payload_hash);
+            let asset_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["asset_uid_hash"],
+                &["asset_id"],
+                ChainHashDomain::Asset,
+                "asset",
+                "asset hash",
+            )?;
             let version_uid_hash =
-                hash_uuid(services, ChainHashDomain::Version, "version", version_id)
-                    .unwrap_or(payload_hash);
+                hash_uuid(services, ChainHashDomain::Version, "version", version_id).ok_or_else(
+                    || HandlerError::InvalidPayload("version hash generation failed".to_string()),
+                )?;
             let score = uint_word(
                 job.payload
                     .get("score")
@@ -158,12 +165,55 @@ pub fn build_job_call(
         }
         "anchor_license" => {
             let license_id = uuid_in_payload(source_payload, &["license_id"])?;
-            let asset_id = uuid_in_payload(source_payload, &["asset_id"]).unwrap_or(Uuid::nil());
-            let version_id = uuid_in_payload(source_payload, &["asset_version_id", "version_id"])
-                .unwrap_or(Uuid::nil());
-            let order_id = uuid_in_payload(source_payload, &["order_id"]).unwrap_or(Uuid::nil());
-            let buyer_id = uuid_in_payload(source_payload, &["buyer_id"]).unwrap_or(Uuid::nil());
-            let seller_id = uuid_in_payload(source_payload, &["seller_id"]).unwrap_or(Uuid::nil());
+            let license_uid_hash =
+                hash_uuid(services, ChainHashDomain::License, "license", license_id).ok_or_else(
+                    || HandlerError::InvalidPayload("license hash generation failed".to_string()),
+                )?;
+            let order_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["order_uid_hash"],
+                &["order_id"],
+                ChainHashDomain::License,
+                "order",
+                "order hash",
+            )?;
+            let buyer_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["buyer_uid_hash"],
+                &[],
+                ChainHashDomain::License,
+                "buyer",
+                "buyer hash",
+            )?;
+            let seller_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["seller_uid_hash"],
+                &[],
+                ChainHashDomain::License,
+                "seller",
+                "seller hash",
+            )?;
+            let asset_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["asset_uid_hash"],
+                &["asset_id"],
+                ChainHashDomain::Asset,
+                "asset",
+                "asset hash",
+            )?;
+            let version_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["version_uid_hash"],
+                &["asset_version_id", "version_id"],
+                ChainHashDomain::Version,
+                "version",
+                "version hash",
+            )?;
             let valid_from = timestamp_in_payload(source_payload, "valid_from").unwrap_or(0);
             let valid_until =
                 timestamp_in_payload(source_payload, "valid_until").unwrap_or(valid_from);
@@ -171,18 +221,12 @@ pub fn build_job_call(
                 encode_static_call(
                     "anchorLicense(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint64,uint64)",
                     &[
-                        hash_uuid(services, ChainHashDomain::License, "license", license_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::License, "order", order_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::License, "buyer", buyer_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::License, "seller", seller_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::Asset, "asset", asset_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::Version, "version", version_id)
-                            .unwrap_or(payload_hash),
+                        license_uid_hash,
+                        order_uid_hash,
+                        buyer_uid_hash,
+                        seller_uid_hash,
+                        asset_uid_hash,
+                        version_uid_hash,
                         hash_text(
                             services,
                             ChainHashDomain::License,
@@ -206,8 +250,19 @@ pub fn build_job_call(
         }
         "anchor_access_grant" => {
             let grant_id = uuid_in_payload(source_payload, &["access_grant_id", "grant_id"])?;
-            let license_id =
-                uuid_in_payload(source_payload, &["license_id"]).unwrap_or(Uuid::nil());
+            let grant_uid_hash = hash_uuid(services, ChainHashDomain::Grant, "grant", grant_id)
+                .ok_or_else(|| {
+                    HandlerError::InvalidPayload("grant hash generation failed".to_string())
+                })?;
+            let license_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["license_uid_hash"],
+                &["license_id"],
+                ChainHashDomain::Grant,
+                "license",
+                "license hash",
+            )?;
             let valid_from = timestamp_in_payload(source_payload, "valid_from").unwrap_or(0);
             let valid_until =
                 timestamp_in_payload(source_payload, "valid_until").unwrap_or(valid_from);
@@ -215,10 +270,8 @@ pub fn build_job_call(
                 encode_static_call(
                     "anchorAccessGrant(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint64,uint64)",
                     &[
-                        hash_uuid(services, ChainHashDomain::Grant, "grant", grant_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::Grant, "license", license_id)
-                            .unwrap_or(payload_hash),
+                        grant_uid_hash,
+                        license_uid_hash,
                         hash_text(
                             services,
                             ChainHashDomain::Grant,
@@ -256,24 +309,47 @@ pub fn build_job_call(
         }
         "anchor_download_proof" => {
             let session_id = uuid_in_payload(source_payload, &["download_token_id", "session_id"])?;
-            let grant_id = uuid_in_payload(source_payload, &["grant_id"]).unwrap_or(Uuid::nil());
-            let asset_id = uuid_in_payload(source_payload, &["asset_id"]).unwrap_or(Uuid::nil());
-            let version_id =
-                uuid_in_payload(source_payload, &["asset_version_id"]).unwrap_or(Uuid::nil());
+            let session_uid_hash =
+                hash_uuid(services, ChainHashDomain::Delivery, "session", session_id).ok_or_else(
+                    || HandlerError::InvalidPayload("session hash generation failed".to_string()),
+                )?;
+            let grant_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["grant_uid_hash"],
+                &["grant_id"],
+                ChainHashDomain::Delivery,
+                "grant",
+                "grant hash",
+            )?;
+            let asset_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["asset_uid_hash"],
+                &["asset_id"],
+                ChainHashDomain::Asset,
+                "asset",
+                "asset hash",
+            )?;
+            let version_uid_hash = required_hash_from_payload_or_uuid(
+                services,
+                source_payload,
+                &["version_uid_hash"],
+                &["asset_version_id", "version_id"],
+                ChainHashDomain::Version,
+                "version",
+                "version hash",
+            )?;
             let completed_at = timestamp_in_payload(source_payload, "completed_at")
                 .unwrap_or_else(|| OffsetDateTime::now_utc().unix_timestamp() as u64);
             (
                 encode_static_call(
                     "anchorDownloadProof(bytes32,bytes32,bytes32,bytes32,bytes32,uint64)",
                     &[
-                        hash_uuid(services, ChainHashDomain::Delivery, "session", session_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::Delivery, "grant", grant_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::Asset, "asset", asset_id)
-                            .unwrap_or(payload_hash),
-                        hash_uuid(services, ChainHashDomain::Version, "version", version_id)
-                            .unwrap_or(payload_hash),
+                        session_uid_hash,
+                        grant_uid_hash,
+                        asset_uid_hash,
+                        version_uid_hash,
                         hash_text(
                             services,
                             ChainHashDomain::Delivery,
@@ -310,7 +386,9 @@ pub fn build_job_call(
                 .unwrap_or(1);
             let merkle_root = text_in_payload(source_payload, "merkle_root")
                 .and_then(|v| bytes32_from_hex(v).ok())
-                .unwrap_or(payload_hash);
+                .ok_or_else(|| {
+                    HandlerError::InvalidPayload("missing valid merkle_root".to_string())
+                })?;
             let manifest_hash = text_in_payload(source_payload, "manifest_hash")
                 .and_then(|v| bytes32_from_hex(v).ok())
                 .unwrap_or_else(|| {
@@ -463,6 +541,35 @@ fn hash_text(
             .hash_text(domain, namespace, value),
     )
     .ok()
+}
+
+fn required_hash_from_payload_or_uuid(
+    services: &ChainHandlerServices,
+    payload: &Value,
+    hash_keys: &[&str],
+    uuid_keys: &[&str],
+    domain: ChainHashDomain,
+    namespace: &str,
+    field_name: &str,
+) -> Result<[u8; 32], HandlerError> {
+    for key in hash_keys {
+        if let Some(hash) = text_in_payload(payload, key) {
+            return bytes32_from_hex(hash);
+        }
+    }
+
+    for key in uuid_keys {
+        if let Some(raw) = text_in_payload(payload, key)
+            && let Ok(uuid) = Uuid::parse_str(raw)
+            && let Some(bytes) = hash_uuid(services, domain, namespace, uuid)
+        {
+            return Ok(bytes);
+        }
+    }
+
+    Err(HandlerError::InvalidPayload(format!(
+        "missing required {field_name}"
+    )))
 }
 
 fn bytes32_from_hex(input: &str) -> Result<[u8; 32], HandlerError> {

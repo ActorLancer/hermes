@@ -108,13 +108,30 @@ impl ChainReceiptPollerHandler {
 
                     if matches!(
                         anchor.anchor_type.as_str(),
-                        "api_usage_batch" | "audit_batch"
+                        "api_usage_batch"
+                            | "download_usage_batch"
+                            | "order_payment"
+                            | "audit_batch"
                     ) {
                         self.services
                             .repo
                             .mark_merkle_batch_anchored_by_anchor(anchor_id)
                             .await
                             .map_err(|e| HandlerError::Transient(e.to_string()))?;
+                        self.services
+                            .emit_chain_outbox(
+                                "chain.merkle_batch.anchored.v1",
+                                "chain_merkle_batch",
+                                Some(anchor.subject_id),
+                                json!({
+                                    "batch_id": anchor.subject_id,
+                                    "anchor_id": anchor_id,
+                                    "anchor_type": anchor.anchor_type,
+                                    "tx_hash": tx_hash,
+                                    "block_number": block_number,
+                                }),
+                            )
+                            .await?;
                     }
 
                     if anchor.subject_type == "chain_automation_action" {
@@ -324,13 +341,28 @@ impl ChainReceiptPollerHandler {
 
                 if matches!(
                     anchor.anchor_type.as_str(),
-                    "api_usage_batch" | "audit_batch"
+                    "api_usage_batch" | "download_usage_batch" | "order_payment" | "audit_batch"
                 ) {
                     self.services
                         .repo
                         .mark_merkle_batch_failed_by_anchor(anchor_id)
                         .await
                         .map_err(|e| HandlerError::Transient(e.to_string()))?;
+                    self.services
+                        .emit_chain_outbox(
+                            "chain.merkle_batch.failed.v1",
+                            "chain_merkle_batch",
+                            Some(anchor.subject_id),
+                            json!({
+                                "batch_id": anchor.subject_id,
+                                "anchor_id": anchor_id,
+                                "anchor_type": anchor.anchor_type,
+                                "tx_hash": tx_hash,
+                                "error_code": "reverted",
+                                "reason": fail_reason,
+                            }),
+                        )
+                        .await?;
                 }
 
                 if anchor.subject_type == "chain_automation_action" {

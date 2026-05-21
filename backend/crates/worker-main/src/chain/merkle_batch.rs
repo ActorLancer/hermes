@@ -45,6 +45,9 @@ impl EventHandler for MerkleBatchBuilderHandler {
     fn interested_subjects(&self) -> &'static [&'static str] {
         &[
             "hermes.*.usage.recorded.v1",
+            "hermes.*.download.completed.v1",
+            "hermes.*.payment.succeeded.v1",
+            "hermes.*.license.*",
             "hermes.*.audit.log.created.v1",
             "hermes.*.chain.merkle_batch.build.requested.v1",
         ]
@@ -215,6 +218,14 @@ impl EventHandler for MerkleBatchBuilderHandler {
                 .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
             self.services
+                .cache_contract_address(
+                    self.services.default_network.chain_id,
+                    "usage_merkle_anchor",
+                    &self.services.chain_contracts.usage_merkle_anchor,
+                )
+                .await?;
+
+            self.services
                 .repo
                 .mark_merkle_batch_status(batch_id, "anchoring", Some(anchor_id))
                 .await
@@ -309,6 +320,30 @@ fn resolve_batch_kind(event: &EventEnvelope) -> Result<BatchKind, HandlerError> 
             contract_method: "anchorUsageBatch",
             hash_domain: ChainHashDomain::Usage,
         }),
+        "download.completed.v1" | "download_usage" => Ok(BatchKind {
+            batch_type: "download_usage",
+            anchor_type: "download_usage_batch",
+            job_type: "anchor_usage_batch",
+            source_table: "delivery_download_sessions",
+            contract_method: "anchorUsageBatch",
+            hash_domain: ChainHashDomain::Usage,
+        }),
+        "payment.succeeded.v1" | "payment_proof" => Ok(BatchKind {
+            batch_type: "payment_proof",
+            anchor_type: "order_payment",
+            job_type: "anchor_usage_batch",
+            source_table: "payments",
+            contract_method: "anchorUsageBatch",
+            hash_domain: ChainHashDomain::Audit,
+        }),
+        "license.state.v1" | "license_state" => Ok(BatchKind {
+            batch_type: "license_state",
+            anchor_type: "audit_batch",
+            job_type: "anchor_audit_batch",
+            source_table: "licenses",
+            contract_method: "anchorUsageBatch",
+            hash_domain: ChainHashDomain::Audit,
+        }),
         "audit.log.created.v1" | "audit_log" => Ok(BatchKind {
             batch_type: "audit_log",
             anchor_type: "audit_batch",
@@ -369,6 +404,21 @@ async fn load_source_rows(
         "api_usage" => services
             .repo
             .load_usage_merkle_source_rows(period_start, period_end, max_rows)
+            .await
+            .map_err(|e| HandlerError::Transient(e.to_string())),
+        "download_usage" => services
+            .repo
+            .load_download_usage_merkle_source_rows(period_start, period_end, max_rows)
+            .await
+            .map_err(|e| HandlerError::Transient(e.to_string())),
+        "payment_proof" => services
+            .repo
+            .load_payment_proof_merkle_source_rows(period_start, period_end, max_rows)
+            .await
+            .map_err(|e| HandlerError::Transient(e.to_string())),
+        "license_state" => services
+            .repo
+            .load_license_state_merkle_source_rows(period_start, period_end, max_rows)
             .await
             .map_err(|e| HandlerError::Transient(e.to_string())),
         "audit_log" => services

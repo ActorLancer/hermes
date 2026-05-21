@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use domain_events::EventEnvelope;
 use infra_chain_merkle::ChainHashDomain;
 use infra_chain_postgres::{CreateAnchorInput, CreateAnchorJobInput, CreateLicenseProofInput};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -83,9 +83,16 @@ impl EventHandler for ChainAnchorJobCreatorHandler {
 
         let result = async {
             let network_id = self.services.ensure_network_id().await?;
-            let sanitized = ChainHandlerServices::scrub_sensitive_payload(&event.payload);
+            let sanitized = enrich_anchor_payload(&self.services, &event.payload)?;
             let mut created = Vec::new();
             for plan in plans {
+                self.services
+                    .cache_contract_address(
+                        self.services.default_network.chain_id,
+                        plan.contract_key,
+                        &plan.contract_address,
+                    )
+                    .await?;
                 let subject_uid_hash = self.services.subject_hash_service.hash_uuid(
                     plan.subject_domain,
                     plan.subject_type,
@@ -343,4 +350,114 @@ fn uuid_in_payload(payload: &Value, keys: &[&str]) -> Result<Uuid, HandlerError>
         "missing uuid in payload for keys {:?}",
         keys
     )))
+}
+
+fn enrich_anchor_payload(
+    services: &ChainHandlerServices,
+    payload: &Value,
+) -> Result<Value, HandlerError> {
+    let mut out = ChainHandlerServices::scrub_sensitive_payload(payload);
+    let Some(obj) = out.as_object_mut() else {
+        return Ok(out);
+    };
+
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["asset_id"],
+        "asset_uid_hash",
+        ChainHashDomain::Asset,
+        "asset",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["asset_version_id", "version_id"],
+        "version_uid_hash",
+        ChainHashDomain::Version,
+        "version",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["license_id"],
+        "license_uid_hash",
+        ChainHashDomain::License,
+        "license",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["order_id"],
+        "order_uid_hash",
+        ChainHashDomain::License,
+        "order",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["access_grant_id", "grant_id"],
+        "grant_uid_hash",
+        ChainHashDomain::Grant,
+        "grant",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["download_token_id", "session_id"],
+        "download_session_uid_hash",
+        ChainHashDomain::Delivery,
+        "session",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["buyer_id"],
+        "buyer_uid_hash",
+        ChainHashDomain::License,
+        "buyer",
+    )?;
+    attach_hashed_uuid(
+        services,
+        payload,
+        obj,
+        &["seller_id"],
+        "seller_uid_hash",
+        ChainHashDomain::License,
+        "seller",
+    )?;
+    Ok(out)
+}
+
+fn attach_hashed_uuid(
+    services: &ChainHandlerServices,
+    raw: &Value,
+    out: &mut Map<String, Value>,
+    source_keys: &[&str],
+    target_key: &str,
+    domain: ChainHashDomain,
+    namespace: &str,
+) -> Result<(), HandlerError> {
+    if out.get(target_key).and_then(|v| v.as_str()).is_some() {
+        return Ok(());
+    }
+    for key in source_keys {
+        if let Some(val) = raw.get(*key).and_then(|v| v.as_str())
+            && let Ok(uuid) = Uuid::parse_str(val)
+        {
+            let hash = services
+                .subject_hash_service
+                .hash_uuid(domain, namespace, uuid);
+            out.insert(target_key.to_string(), Value::String(hash));
+            return Ok(());
+        }
+    }
+    Ok(())
 }

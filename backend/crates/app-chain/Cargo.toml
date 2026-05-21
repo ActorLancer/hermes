@@ -6,7 +6,9 @@ edition.workspace = true
 [dependencies]
 async-trait.workspace = true
 domain-chain = { path = "../domain-chain" }
+infra-chain-evm = { path = "../infra-chain-evm" }
 infra-chain-merkle = { path = "../infra-chain-merkle" }
+infra-chain-postgres = { path = "../infra-chain-postgres" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

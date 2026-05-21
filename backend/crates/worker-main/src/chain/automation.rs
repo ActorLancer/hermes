@@ -267,6 +267,14 @@ impl EventHandler for ChainAutomationExecutorHandler {
             .await
             .map_err(|e| HandlerError::Transient(e.to_string()))?;
 
+        self.services
+            .cache_contract_address(
+                self.services.default_network.chain_id,
+                "contract_automation_executor",
+                &self.services.chain_contracts.contract_automation_executor,
+            )
+            .await?;
+
         let job_id = self
             .services
             .repo
@@ -323,13 +331,27 @@ fn map_action_type(
     anchor: &infra_chain_postgres::ChainAnchorRow,
 ) -> Option<&'static str> {
     match event_type {
+        "chain.anchor.confirmed.v1" if anchor.subject_type == "license" => Some("expire_license"),
+        "chain.anchor.confirmed.v1" if anchor.subject_type == "access_grant" => {
+            Some("exhaust_grant")
+        }
+        "chain.anchor.failed.v1" if anchor.subject_type == "asset" => Some("suspend_asset_grants"),
         "chain.anchor.failed.v1" if anchor.subject_type == "license" => {
             Some("revoke_disputed_license")
         }
         "chain.anchor.confirmed.v1" if anchor.anchor_type == "api_usage_batch" => {
             Some("anchor_usage_batch")
         }
+        "chain.anchor.confirmed.v1" if anchor.anchor_type == "download_usage_batch" => {
+            Some("anchor_usage_batch")
+        }
+        "chain.anchor.confirmed.v1" if anchor.anchor_type == "order_payment" => {
+            Some("anchor_usage_batch")
+        }
         "chain.anchor.confirmed.v1" if anchor.anchor_type == "audit_batch" => {
+            Some("anchor_audit_batch")
+        }
+        "chain.anchor.confirmed.v1" if anchor.anchor_type == "license" => {
             Some("anchor_audit_batch")
         }
         _ => None,

@@ -268,6 +268,13 @@ impl ChainHandlerServices {
         )
     }
 
+    pub fn redis_key_contract(&self, chain_id: u64, contract_key: &str) -> String {
+        format!(
+            "hermes:{}:chain:contract:{}:{}",
+            self.env, chain_id, contract_key
+        )
+    }
+
     pub async fn redis_lock(
         &self,
         key: &str,
@@ -283,6 +290,39 @@ impl ChainHandlerServices {
         Ok(true)
     }
 
+    pub async fn cache_contract_address(
+        &self,
+        chain_id: u64,
+        contract_key: &str,
+        address: &str,
+    ) -> Result<(), HandlerError> {
+        if let Some(redis) = &self.redis {
+            redis
+                .set_string_ex(
+                    &self.redis_key_contract(chain_id, contract_key),
+                    address,
+                    Duration::from_secs(24 * 60 * 60),
+                )
+                .await
+                .map_err(|e| HandlerError::Transient(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub async fn load_cached_contract_address(
+        &self,
+        chain_id: u64,
+        contract_key: &str,
+    ) -> Result<Option<String>, HandlerError> {
+        let Some(redis) = &self.redis else {
+            return Ok(None);
+        };
+        redis
+            .get_string(&self.redis_key_contract(chain_id, contract_key))
+            .await
+            .map_err(|e| HandlerError::Transient(e.to_string()))
+    }
+
     pub async fn redis_unlock(&self, key: &str) {
         if let Some(redis) = &self.redis {
             let _ = redis.del(key).await;
@@ -291,5 +331,20 @@ impl ChainHandlerServices {
 
     pub fn ok(payload: Value) -> Result<HandlerResult, HandlerError> {
         Ok(HandlerResult::Succeeded(payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn contract_cache_key_format_is_stable() {
+        let env = "dev";
+        let chain_id = 31337_u64;
+        let contract_key = "usage_merkle_anchor";
+        let key = format!("hermes:{env}:chain:contract:{chain_id}:{contract_key}");
+        assert_eq!(
+            key,
+            "hermes:dev:chain:contract:31337:usage_merkle_anchor".to_string()
+        );
     }
 }

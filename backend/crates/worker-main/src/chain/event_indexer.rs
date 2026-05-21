@@ -70,6 +70,7 @@ impl EventHandler for ChainEventIndexerHandler {
                 continue;
             }
             let contract_key = detect_contract_key(&self.services, contract_address)
+                .await?
                 .unwrap_or("unknown_contract")
                 .to_string();
 
@@ -137,7 +138,10 @@ impl EventHandler for ChainEventIndexerHandler {
     }
 }
 
-fn detect_contract_key<'a>(services: &'a ChainHandlerServices, address: &str) -> Option<&'a str> {
+async fn detect_contract_key<'a>(
+    services: &'a ChainHandlerServices,
+    address: &str,
+) -> Result<Option<&'a str>, HandlerError> {
     let input = address.to_ascii_lowercase();
 
     let pairs = [
@@ -188,10 +192,37 @@ fn detect_contract_key<'a>(services: &'a ChainHandlerServices, address: &str) ->
 
     for (key, value) in pairs {
         if value.to_ascii_lowercase() == input {
-            return Some(key);
+            services
+                .cache_contract_address(services.default_network.chain_id, key, value)
+                .await?;
+            return Ok(Some(key));
         }
     }
-    None
+
+    let keys = [
+        "registry",
+        "data_asset_certificate",
+        "data_version_registry",
+        "quality_profile_registry",
+        "license_proof_registry",
+        "access_grant_proof_registry",
+        "delivery_proof_registry",
+        "usage_merkle_anchor",
+        "contract_automation_executor",
+        "dispute_evidence_registry",
+    ];
+
+    for key in keys {
+        if let Some(cached) = services
+            .load_cached_contract_address(services.default_network.chain_id, key)
+            .await?
+            && cached.to_ascii_lowercase() == input
+        {
+            return Ok(Some(key));
+        }
+    }
+
+    Ok(None)
 }
 
 fn hex_to_i64(value: &str) -> Option<i64> {

@@ -951,6 +951,125 @@ impl ChainPostgresRepository {
         rows.into_iter().map(parse_merkle_source_row).collect()
     }
 
+    pub async fn load_download_usage_merkle_source_rows(
+        &self,
+        period_start: OffsetDateTime,
+        period_end: OffsetDateTime,
+        max_rows: i64,
+    ) -> Result<Vec<MerkleSourceRow>, ChainPgError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              id AS source_id,
+              request_id AS source_event_id,
+              COALESCE(completed_at, created_at) AS occurred_at,
+              jsonb_build_object(
+                'session_id', id,
+                'grant_id', grant_id,
+                'asset_id', asset_id,
+                'asset_version_id', asset_version_id,
+                'buyer_id', buyer_id,
+                'seller_id', seller_id,
+                'status', status,
+                'bytes_sent', bytes_sent,
+                'completed_at', completed_at,
+                'request_id', request_id
+              ) AS canonical_payload
+            FROM delivery_download_sessions
+            WHERE COALESCE(completed_at, created_at) >= $1
+              AND COALESCE(completed_at, created_at) < $2
+            ORDER BY COALESCE(completed_at, created_at) ASC, id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(period_start)
+        .bind(period_end)
+        .bind(max_rows)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(parse_merkle_source_row).collect()
+    }
+
+    pub async fn load_payment_proof_merkle_source_rows(
+        &self,
+        period_start: OffsetDateTime,
+        period_end: OffsetDateTime,
+        max_rows: i64,
+    ) -> Result<Vec<MerkleSourceRow>, ChainPgError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              id AS source_id,
+              payment_no AS source_event_id,
+              COALESCE(paid_at, updated_at, created_at) AS occurred_at,
+              jsonb_build_object(
+                'payment_id', id,
+                'payment_no', payment_no,
+                'order_id', order_id,
+                'buyer_id', buyer_id,
+                'seller_id', seller_id,
+                'status', status,
+                'amount', amount,
+                'currency', currency,
+                'paid_at', paid_at
+              ) AS canonical_payload
+            FROM payments
+            WHERE COALESCE(paid_at, updated_at, created_at) >= $1
+              AND COALESCE(paid_at, updated_at, created_at) < $2
+            ORDER BY COALESCE(paid_at, updated_at, created_at) ASC, id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(period_start)
+        .bind(period_end)
+        .bind(max_rows)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(parse_merkle_source_row).collect()
+    }
+
+    pub async fn load_license_state_merkle_source_rows(
+        &self,
+        period_start: OffsetDateTime,
+        period_end: OffsetDateTime,
+        max_rows: i64,
+    ) -> Result<Vec<MerkleSourceRow>, ChainPgError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              id AS source_id,
+              license_no AS source_event_id,
+              COALESCE(updated_at, created_at) AS occurred_at,
+              jsonb_build_object(
+                'license_id', id,
+                'order_id', order_id,
+                'asset_id', asset_id,
+                'asset_version_id', asset_version_id,
+                'buyer_id', buyer_id,
+                'seller_id', seller_id,
+                'status', status,
+                'chain_status', chain_status,
+                'valid_from', valid_from,
+                'valid_until', valid_until
+              ) AS canonical_payload
+            FROM licenses
+            WHERE COALESCE(updated_at, created_at) >= $1
+              AND COALESCE(updated_at, created_at) < $2
+            ORDER BY COALESCE(updated_at, created_at) ASC, id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(period_start)
+        .bind(period_end)
+        .bind(max_rows)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(parse_merkle_source_row).collect()
+    }
+
     pub async fn load_audit_merkle_source_rows(
         &self,
         period_start: OffsetDateTime,

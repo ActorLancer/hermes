@@ -143,3 +143,19 @@ echo "chain env written: ${BACKEND_ENV_FILE}"
 echo "deployer=${deployer_address}"
 echo "anchor=${anchor_address}"
 echo "automation=${automation_address}"
+
+# 执行流程：
+#
+# 检查 cast 工具是否存在
+#         ↓
+# 确保 backend/.env 文件存在
+#         ↓
+# 根据 ANVIL_MNEMONIC 派生 3 个私钥
+#         ↓
+# 把私钥转换成钱包地址
+#         ↓
+# 根据助记词和 chain id 生成一组 hash salt
+#         ↓
+# 把这些配置写入 backend/.env
+#         ↓
+# 输出 deployer / anchor / automation 地址

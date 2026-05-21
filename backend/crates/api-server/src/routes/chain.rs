@@ -3,6 +3,7 @@ use axum::{
     extract::{Path, Query, State},
     routing::{get, post},
 };
+use infra_chain_merkle::MerkleProofVerifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Column, Row};
@@ -99,6 +100,23 @@ pub struct BuildMerkleBatchRequest {
     pub source_filter: Option<Value>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct VerifyProofRequest {
+    pub mode: String,
+    pub anchor_id: Option<Uuid>,
+    pub tx_hash: Option<String>,
+    pub merkle_root: Option<String>,
+    pub leaf_hash: Option<String>,
+    pub proof: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VerifyProofResponse {
+    pub valid: bool,
+    pub reason: Option<String>,
+    pub metadata: Value,
+}
+
 fn sqlx_pool(state: &AppState) -> Result<&sqlx::PgPool, ApiError> {
     state.db.sqlx.as_ref().ok_or(ApiError::InternalServerError)
 }
@@ -159,6 +177,7 @@ pub fn admin_chain_router(state: AppState) -> Router<AppState> {
             "/chain/merkle-batches/build",
             post(admin_build_merkle_batch),
         )
+        .route("/chain/proofs/verify", post(admin_verify_proof))
         .route("/chain/events", get(admin_list_events))
         .with_state(state)
 }
@@ -850,6 +869,118 @@ pub async fn admin_list_events(
     .map_err(|_| ApiError::InternalServerError)?;
 
     Ok(Json(rows_to_json(rows)))
+}
+
+pub async fn admin_verify_proof(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    Json(req): Json<VerifyProofRequest>,
+) -> Result<Json<VerifyProofResponse>, ApiError> {
+    let mode = req.mode.to_ascii_lowercase();
+    match mode.as_str() {
+        "anchor" => {
+            let anchor_id = req.anchor_id.ok_or_else(|| {
+                ApiError::unprocessable_entity("anchor_id is required for mode=anchor")
+            })?;
+            let row = sqlx::query(
+                r#"
+                SELECT
+                  id, network_id, anchor_type, subject_type, subject_id,
+                  status, tx_hash, block_number, block_hash, confirmations,
+                  payload_hash, subject_uid_hash, merkle_root, manifest_hash,
+                  contract_address, contract_method, anchored_at, created_at
+                FROM chain_anchors
+                WHERE id = $1
+                "#,
+            )
+            .bind(anchor_id)
+            .fetch_optional(sqlx_pool(&state)?)
+            .await
+            .map_err(|_| ApiError::InternalServerError)?;
+
+            let Some(row) = row else {
+                return Ok(Json(VerifyProofResponse {
+                    valid: false,
+                    reason: Some("anchor not found".to_string()),
+                    metadata: json!({"anchor_id": anchor_id}),
+                }));
+            };
+
+            let status: String = row.get("status");
+            let tx_hash: Option<String> = row.get("tx_hash");
+            let valid_status = status == "confirmed";
+            let valid_hash = match (&req.tx_hash, &tx_hash) {
+                (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+                (Some(_), None) => false,
+                _ => true,
+            };
+            let valid = valid_status && valid_hash;
+            let reason = if !valid_status {
+                Some(format!("anchor status is {status}, expected confirmed"))
+            } else if !valid_hash {
+                Some("tx_hash mismatch".to_string())
+            } else {
+                None
+            };
+
+            Ok(Json(VerifyProofResponse {
+                valid,
+                reason,
+                metadata: row_to_json(&row),
+            }))
+        }
+        "merkle" => {
+            let root_hex = req.merkle_root.as_deref().ok_or_else(|| {
+                ApiError::unprocessable_entity("merkle_root is required for mode=merkle")
+            })?;
+            let leaf_hex = req.leaf_hash.as_deref().ok_or_else(|| {
+                ApiError::unprocessable_entity("leaf_hash is required for mode=merkle")
+            })?;
+            let proof_hex = req.proof.as_ref().ok_or_else(|| {
+                ApiError::unprocessable_entity("proof is required for mode=merkle")
+            })?;
+
+            let root = parse_bytes32(root_hex)
+                .map_err(|e| ApiError::unprocessable_entity(format!("invalid merkle_root: {e}")))?;
+            let leaf = parse_bytes32(leaf_hex)
+                .map_err(|e| ApiError::unprocessable_entity(format!("invalid leaf_hash: {e}")))?;
+            let mut proof = Vec::with_capacity(proof_hex.len());
+            for item in proof_hex {
+                proof.push(parse_bytes32(item).map_err(|e| {
+                    ApiError::unprocessable_entity(format!("invalid proof item: {e}"))
+                })?);
+            }
+
+            let valid = MerkleProofVerifier::verify(leaf, &proof, root);
+            Ok(Json(VerifyProofResponse {
+                valid,
+                reason: if valid {
+                    None
+                } else {
+                    Some("merkle proof verification failed".to_string())
+                },
+                metadata: json!({
+                    "merkle_root": root_hex,
+                    "leaf_hash": leaf_hex,
+                    "proof_len": proof_hex.len(),
+                }),
+            }))
+        }
+        _ => Err(ApiError::unprocessable_entity(
+            "mode must be one of: anchor, merkle".to_string(),
+        )),
+    }
+}
+
+fn parse_bytes32(input: &str) -> Result<[u8; 32], String> {
+    let raw = input.trim_start_matches("0x");
+    let bytes = hex::decode(raw).map_err(|e| e.to_string())?;
+    if bytes.len() != 32 {
+        return Err(format!("expected 32 bytes, got {}", bytes.len()));
+    }
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
 }
 
 fn row_to_json(row: &sqlx::postgres::PgRow) -> Value {
