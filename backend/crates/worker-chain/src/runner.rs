@@ -1,6 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
+use app_chain::pipeline::{
+    ChainAnchorJobCreatorHandler, ChainAutomationExecutorHandler, ChainAutomationSchedulerHandler,
+    ChainEventIndexerHandler, ChainHandlerServices, ChainReceiptPollerHandler,
+    ChainTransactionSubmitterHandler, LicenseChainSyncHandler, MerkleBatchBuilderHandler,
+};
 use app_worker::{
     ConsumerRuntimeConfig, HandlerRegistry, JS_ADVISORY_SUBJECT, OutboxRelayConfig, WorkerMetrics,
     run_consumer_loop_once, run_dlq_watcher_once, run_relay_loop_once,
@@ -13,12 +18,6 @@ use infra_redis::connect_redis;
 use tokio::{sync::watch, time};
 use tracing::{error, info};
 use uuid::Uuid;
-use worker_main::chain::{
-    ChainAnchorJobCreatorHandler, ChainAutomationExecutorHandler, ChainAutomationSchedulerHandler,
-    ChainEventIndexerHandler, ChainHandlerServices, ChainReceiptPollerHandler,
-    ChainTransactionSubmitterHandler, LicenseChainSyncHandler, MerkleBatchBuilderHandler,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChainWorkerRole {
     Relay,

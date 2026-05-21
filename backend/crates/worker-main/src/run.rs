@@ -48,12 +48,6 @@ use crate::{
     assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
     audit_handler::AuditAppendHandler,
     authz_handler::AuthzCacheInvalidationHandler,
-    chain::{
-        ChainAnchorJobCreatorHandler, ChainAutomationExecutorHandler,
-        ChainAutomationSchedulerHandler, ChainEventIndexerHandler, ChainHandlerServices,
-        ChainReceiptPollerHandler, ChainTransactionSubmitterHandler, LicenseChainSyncHandler,
-        MerkleBatchBuilderHandler,
-    },
     license_handler::LicenseIssuerHandler,
     metering::{MeteringEvent, MeteringExporter, NoopMeteringExporter, OpenMeterExporter},
     quota_reconcile::run_quota_reconcile_scheduler,
@@ -89,7 +83,6 @@ use infra_pii::{
 use infra_redis::connect_redis;
 use infra_storage::S3ObjectStorage;
 use secrecy::ExposeSecret;
-use serde_json::json;
 use sqlx::Row;
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing::{error, info, warn};
@@ -142,6 +135,12 @@ pub async fn run_embedded(
     role: WorkerRole,
     consumer_name: Option<String>,
 ) -> anyhow::Result<()> {
+    if config.chain_anchor.enabled && config.chain_anchor.register_in_worker_main {
+        anyhow::bail!(
+            "chain processors are owned by worker-chain runtime; set chain_anchor.register_in_worker_main=false"
+        );
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_shutdown_tx = shutdown_tx.clone();
     let signal_task = tokio::spawn(async move {
@@ -409,20 +408,6 @@ pub async fn run_embedded(
                 exporter,
                 config.metering.export_batch_size,
                 config.metering.export_interval_ms,
-                shutdown_rx.clone(),
-            )));
-        }
-        if config.chain_anchor.enabled && config.chain_anchor.register_in_worker_main {
-            maintenance_handles.push(tokio::spawn(run_chain_receipt_poll_tick_scheduler(
-                pool.clone(),
-                env.clone(),
-                (config.chain_anchor.receipt_poll_interval_seconds * 1000).max(1000),
-                shutdown_rx.clone(),
-            )));
-            maintenance_handles.push(tokio::spawn(run_chain_automation_tick_scheduler(
-                pool.clone(),
-                env.clone(),
-                config.chain_anchor.poll_interval_ms.max(1000),
                 shutdown_rx.clone(),
             )));
         }
@@ -757,104 +742,6 @@ async fn process_metering_export_jobs_once(
     Ok(processed)
 }
 
-async fn run_chain_receipt_poll_tick_scheduler(
-    pool: sqlx::PgPool,
-    env: String,
-    interval_ms: u64,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
-    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if let Err(e) = insert_system_outbox_event(&pool, &env, "chain.receipt.poll.tick.v1", "chain_scheduler", None, json!({})).await {
-                    error!(error=?e, "chain receipt poll tick scheduler iteration failed");
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    info!("chain receipt poll tick scheduler stopping");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn run_chain_automation_tick_scheduler(
-    pool: sqlx::PgPool,
-    env: String,
-    interval_ms: u64,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut ticker = time::interval(Duration::from_millis(interval_ms.max(1)));
-    ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if let Err(e) = insert_system_outbox_event(
-                    &pool,
-                    &env,
-                    "chain.automation.execute.tick.v1",
-                    "chain_scheduler",
-                    None,
-                    json!({}),
-                ).await {
-                    error!(error=?e, "chain automation tick scheduler iteration failed");
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    info!("chain automation tick scheduler stopping");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn insert_system_outbox_event(
-    pool: &sqlx::PgPool,
-    env: &str,
-    event_type: &str,
-    aggregate_type: &str,
-    aggregate_id: Option<Uuid>,
-    payload: serde_json::Value,
-) -> anyhow::Result<()> {
-    let subject = format!("hermes.{env}.{event_type}");
-    sqlx::query(
-        r#"
-        INSERT INTO outbox_events (
-            id, event_type, event_version, subject,
-            aggregate_type, aggregate_id,
-            actor_user_id, payload, metadata,
-            status, max_attempts, attempts,
-            next_attempt_at, occurred_at,
-            created_at, updated_at
-        ) VALUES (
-            $1,$2,1,$3,
-            $4,$5,
-            NULL,$6,'{}'::jsonb,
-            'pending',10,0,
-            NOW(),NOW(),
-            NOW(),NOW()
-        )
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(event_type)
-    .bind(subject)
-    .bind(aggregate_type)
-    .bind(aggregate_id)
-    .bind(payload)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 #[derive(Clone)]
 struct HandlerRegistryState {
     registry: HandlerRegistry,
@@ -893,6 +780,12 @@ fn build_handler_registry_state(
     mailer: Arc<dyn Mailer>,
     redis_state: Option<Arc<infra_redis::RedisState>>,
 ) -> anyhow::Result<HandlerRegistryState> {
+    if chain_anchor_config.enabled && chain_anchor_config.register_in_worker_main {
+        anyhow::bail!(
+            "worker-main chain handler registration is deprecated; use worker-chain runtime"
+        );
+    }
+
     let mut registry = HandlerRegistry::default();
     let license_service = Arc::new(LicenseService::new(
         pool.clone(),
@@ -925,56 +818,7 @@ fn build_handler_registry_state(
     registry
         .register(Arc::new(FileScanRequestedHandler::default()))
         .map_err(anyhow::Error::msg)?;
-    if chain_anchor_config.enabled && chain_anchor_config.register_in_worker_main {
-        let chain_services = ChainHandlerServices::new(
-            pool.clone(),
-            redis_state.clone(),
-            env.clone(),
-            chain_anchor_config,
-            chain_contracts_config,
-        )
-        .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(ChainAnchorJobCreatorHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(ChainTransactionSubmitterHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(ChainReceiptPollerHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(LicenseChainSyncHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(ChainEventIndexerHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(MerkleBatchBuilderHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(ChainAutomationSchedulerHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-        registry
-            .register(Arc::new(ChainAutomationExecutorHandler::new(
-                chain_services.clone(),
-            )))
-            .map_err(anyhow::Error::msg)?;
-    }
+    let _ = chain_contracts_config;
     registry
         .register(Arc::new(AccessEventsHandler::new(
             pool.clone(),
@@ -1041,24 +885,10 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
         },
         ConsumerSpec {
             stream: stream.to_string(),
-            durable_name: "chain-asset-version-worker".to_string(),
-            filter_subject: format!("hermes.{env}.asset.version.>"),
-            max_deliver: 8,
-            ack_wait: Duration::from_secs(120),
-        },
-        ConsumerSpec {
-            stream: stream.to_string(),
             durable_name: "audit-worker".to_string(),
             filter_subject: format!("hermes.{env}.audit.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(30),
-        },
-        ConsumerSpec {
-            stream: stream.to_string(),
-            durable_name: "chain-worker".to_string(),
-            filter_subject: format!("hermes.{env}.chain.>"),
-            max_deliver: 8,
-            ack_wait: Duration::from_secs(120),
         },
         ConsumerSpec {
             stream: stream.to_string(),
@@ -1231,12 +1061,14 @@ async fn metrics_handler(axum::extract::State(state): axum::extract::State<Healt
 mod tests {
     use std::sync::Arc;
 
+    use app_chain::pipeline::{
+        ChainAnchorJobCreatorHandler, ChainHandlerServices, ChainReceiptPollerHandler,
+        ChainTransactionSubmitterHandler, LicenseChainSyncHandler, MerkleBatchBuilderHandler,
+    };
     use infra_config::AppConfig;
 
     use super::{
-        ChainAnchorJobCreatorHandler, ChainHandlerServices, ChainReceiptPollerHandler,
-        ChainTransactionSubmitterHandler, HandlerRegistry, LicenseChainSyncHandler,
-        MerkleBatchBuilderHandler, WorkerRole, default_consumers, default_event_subjects,
+        HandlerRegistry, WorkerRole, default_consumers, default_event_subjects,
         select_consumer_names,
     };
 
@@ -1277,7 +1109,7 @@ mod tests {
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);
-        assert_eq!(consumers.len(), 15);
+        assert_eq!(consumers.len(), 13);
         assert!(
             consumers
                 .iter()
@@ -1287,7 +1119,6 @@ mod tests {
             consumers.iter().map(|c| c.durable_name.as_str()).collect();
         assert!(names.contains("license-events-worker"));
         assert!(names.contains("access-grant-events-worker"));
-        assert!(names.contains("chain-asset-version-worker"));
         assert!(names.contains("download-events-worker"));
         assert!(names.contains("usage-events-worker"));
         assert!(names.contains("license-token-events-worker"));
@@ -1299,10 +1130,9 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let selected = select_consumer_names(WorkerRole::Consumer, None, env, stream);
-        assert_eq!(selected.len(), 15);
+        assert_eq!(selected.len(), 13);
         assert!(selected.contains(&"license-events-worker".to_string()));
         assert!(selected.contains(&"access-grant-events-worker".to_string()));
-        assert!(selected.contains(&"chain-asset-version-worker".to_string()));
         assert!(selected.contains(&"download-events-worker".to_string()));
         assert!(selected.contains(&"usage-events-worker".to_string()));
         assert!(selected.contains(&"license-token-events-worker".to_string()));

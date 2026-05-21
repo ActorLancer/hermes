@@ -432,6 +432,7 @@ impl ChainReceiptPollerHandler {
                                 "action_id": anchor.subject_id,
                                 "anchor_id": anchor_id,
                                 "tx_hash": tx_hash,
+                                "error_code": "reverted",
                                 "reason": fail_reason,
                             }),
                         )
@@ -447,6 +448,7 @@ impl ChainReceiptPollerHandler {
                     json!({
                         "anchor_id": anchor_id,
                         "tx_hash": tx_hash,
+                        "error_code": "reverted",
                         "reason": fail_reason,
                     }),
                 )
@@ -481,6 +483,7 @@ impl ChainReceiptPollerHandler {
                     "transaction_id": tx.id,
                     "anchor_id": tx.anchor_id,
                     "job_id": tx.job_id,
+                    "error_code": "reverted",
                     "reason": fail_reason,
                 }),
             )
@@ -577,6 +580,7 @@ impl ChainReceiptPollerHandler {
                     "tx_hash": tx_hash,
                     "anchor_id": anchor_id,
                     "job_id": job_id,
+                    "error_code": "chain_reorg",
                     "reason": reason,
                     "status": "reorged",
                 }),
@@ -592,6 +596,7 @@ impl ChainReceiptPollerHandler {
                     json!({
                         "anchor_id": anchor_id,
                         "tx_hash": tx_hash,
+                        "error_code": "chain_reorg",
                         "reason": reason,
                         "status": "reorged",
                     }),
@@ -772,6 +777,7 @@ async fn should_mark_dead(
                     "anchor_id": job.anchor_id,
                     "tx_hash": tx_hash,
                     "status": "dead",
+                    "error_code": "max_attempts_exceeded",
                     "reason": "max_attempts_exceeded",
                 }),
             )

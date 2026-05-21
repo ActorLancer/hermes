@@ -1,3 +1,5 @@
+pub mod pipeline;
+
 use std::sync::Arc;
 
 use domain_chain::{

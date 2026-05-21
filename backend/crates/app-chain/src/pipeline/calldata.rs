@@ -49,29 +49,46 @@ pub fn build_job_call(
                     "mintAssetCertificate(address,bytes32,bytes32,bytes32,bytes32)",
                     &[
                         address_word(mint_to),
-                        hash_uuid(services, ChainHashDomain::Asset, "asset", asset_id)
-                            .unwrap_or(payload_hash),
+                        hash_uuid(services, ChainHashDomain::Asset, "asset", asset_id).ok_or_else(
+                            || {
+                                HandlerError::InvalidPayload(
+                                    "missing required chain hash field".to_string(),
+                                )
+                            },
+                        )?,
                         hash_text(
                             services,
                             ChainHashDomain::Asset,
                             "metadata",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         hash_text(
                             services,
                             ChainHashDomain::Asset,
                             "schema",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         hash_text(
                             services,
                             ChainHashDomain::Asset,
                             "seller",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                     ],
                 ),
                 None,
@@ -81,24 +98,35 @@ pub fn build_job_call(
             let asset_id = uuid_in_payload(source_payload, &["asset_id"])?;
             let version_id = uuid_in_payload(source_payload, &["version_id", "asset_version_id"])?;
             let asset_uid_hash = hash_uuid(services, ChainHashDomain::Asset, "asset", asset_id)
-                .unwrap_or(payload_hash);
+                .ok_or_else(|| {
+                    HandlerError::InvalidPayload("missing required chain hash field".to_string())
+                })?;
             let version_uid_hash =
-                hash_uuid(services, ChainHashDomain::Version, "version", version_id)
-                    .unwrap_or(payload_hash);
+                hash_uuid(services, ChainHashDomain::Version, "version", version_id).ok_or_else(
+                    || {
+                        HandlerError::InvalidPayload(
+                            "missing required chain hash field".to_string(),
+                        )
+                    },
+                )?;
             let schema_hash = hash_text(
                 services,
                 ChainHashDomain::Version,
                 "schema",
                 &format!("{asset_id}:{version_id}:schema"),
             )
-            .unwrap_or(payload_hash);
+            .ok_or_else(|| {
+                HandlerError::InvalidPayload("missing required chain hash field".to_string())
+            })?;
             let metadata_hash = hash_text(
                 services,
                 ChainHashDomain::Version,
                 "metadata",
                 &job.payload.to_string(),
             )
-            .unwrap_or(payload_hash);
+            .ok_or_else(|| {
+                HandlerError::InvalidPayload("missing required chain hash field".to_string())
+            })?;
             (
                 encode_static_call(
                     "anchorVersion(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32)",
@@ -112,7 +140,11 @@ pub fn build_job_call(
                             "manifest",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         schema_hash,
                         metadata_hash,
                     ],
@@ -156,7 +188,11 @@ pub fn build_job_call(
                             "profile",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         score,
                     ],
                 ),
@@ -233,14 +269,22 @@ pub fn build_job_call(
                             "sales_plan",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         hash_text(
                             services,
                             ChainHashDomain::License,
                             "license_terms",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         uint_word(valid_from),
                         uint_word(valid_until),
                     ],
@@ -278,28 +322,44 @@ pub fn build_job_call(
                             "delivery_mode",
                             text_in_payload(source_payload, "grant_type").unwrap_or("unknown"),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         hash_text(
                             services,
                             ChainHashDomain::Grant,
                             "scope",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         hash_text(
                             services,
                             ChainHashDomain::Grant,
                             "quota",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         hash_text(
                             services,
                             ChainHashDomain::Grant,
                             "policy",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         uint_word(valid_from),
                         uint_word(valid_until),
                     ],
@@ -356,7 +416,11 @@ pub fn build_job_call(
                             "file",
                             &source_payload.to_string(),
                         )
-                        .unwrap_or(payload_hash),
+                        .ok_or_else(|| {
+                            HandlerError::InvalidPayload(
+                                "missing required chain hash field".to_string(),
+                            )
+                        })?,
                         uint_word(completed_at),
                     ],
                 ),
@@ -370,14 +434,18 @@ pub fn build_job_call(
                 "batch_uid",
                 &source_payload.to_string(),
             )
-            .unwrap_or(payload_hash);
+            .ok_or_else(|| {
+                HandlerError::InvalidPayload("missing required chain hash field".to_string())
+            })?;
             let batch_type_hash = hash_text(
                 services,
                 ChainHashDomain::Usage,
                 "batch_type",
                 text_in_payload(source_payload, "batch_type").unwrap_or("unknown"),
             )
-            .unwrap_or(payload_hash);
+            .ok_or_else(|| {
+                HandlerError::InvalidPayload("missing required chain hash field".to_string())
+            })?;
             let period_start = timestamp_in_payload(source_payload, "period_start").unwrap_or(0);
             let period_end =
                 timestamp_in_payload(source_payload, "period_end").unwrap_or(period_start);
@@ -391,15 +459,17 @@ pub fn build_job_call(
                 })?;
             let manifest_hash = text_in_payload(source_payload, "manifest_hash")
                 .and_then(|v| bytes32_from_hex(v).ok())
-                .unwrap_or_else(|| {
+                .or_else(|| {
                     hash_text(
                         services,
                         ChainHashDomain::Usage,
                         "manifest",
                         &source_payload.to_string(),
                     )
-                    .unwrap_or(payload_hash)
-                });
+                })
+                .ok_or_else(|| {
+                    HandlerError::InvalidPayload("missing required chain hash field".to_string())
+                })?;
             (
                 encode_static_call(
                     "anchorUsageBatch(bytes32,bytes32,bytes32,uint64,uint64,uint32,bytes32)",
@@ -425,7 +495,9 @@ pub fn build_job_call(
                 "automation_action",
                 action_id,
             )
-            .unwrap_or(payload_hash);
+            .ok_or_else(|| {
+                HandlerError::InvalidPayload("missing required chain hash field".to_string())
+            })?;
             if stage == "schedule" {
                 let action_type_hash = hash_text(
                     services,
@@ -433,13 +505,23 @@ pub fn build_job_call(
                     "action_type",
                     text_in_payload(source_payload, "action_type").unwrap_or("unknown"),
                 )
-                .unwrap_or(payload_hash);
+                .ok_or_else(|| {
+                    HandlerError::InvalidPayload("missing required chain hash field".to_string())
+                })?;
                 let target_uid_hash = text_in_payload(source_payload, "target_uid_hash")
                     .and_then(|v| bytes32_from_hex(v).ok())
-                    .unwrap_or(payload_hash);
+                    .ok_or_else(|| {
+                        HandlerError::InvalidPayload(
+                            "missing required chain hash field".to_string(),
+                        )
+                    })?;
                 let stage_payload_hash = text_in_payload(source_payload, "payload_hash")
                     .and_then(|v| bytes32_from_hex(v).ok())
-                    .unwrap_or(payload_hash);
+                    .ok_or_else(|| {
+                        HandlerError::InvalidPayload(
+                            "missing required chain hash field".to_string(),
+                        )
+                    })?;
                 let executable_after =
                     timestamp_in_payload(source_payload, "executable_after").unwrap_or(0);
                 let expires_at = timestamp_in_payload(source_payload, "expires_at").unwrap_or(0);

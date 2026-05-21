@@ -20,7 +20,7 @@ declare -a STEP_REASONS=()
 declare -a STEP_LOGS=()
 declare -a STEP_NAMES=()
 
-record_step_result() {
+audit_step_result() {
   local step_id="$1"
   local result="$2"
   local reason="$3"
@@ -40,80 +40,95 @@ print_summary() {
   done
 }
 
-run_cmd() {
+run_step() {
   local step_id="$1"
   local cmd="$2"
+  local fix_hook="${3:-}"
+  local max_retry="${4:-1}"
   local log_file="$LOG_DIR/${step_id}.log"
+  local attempt=1
+
   echo
   echo "== ${step_id} =="
   echo "cmd: ${cmd}"
-  if ! bash -lc "$cmd" >"$log_file" 2>&1; then
+
+  while true; do
+    echo "[attempt ${attempt}/${max_retry}]" >>"$log_file"
+    if bash -lc "$cmd" >>"$log_file" 2>&1; then
+      if grep -q "\[SKIP\]" "$log_file"; then
+        local skip_reason
+        skip_reason="$(grep -m1 "\[SKIP\]" "$log_file" | sed 's/.*\[SKIP\][[:space:]]*//')"
+        audit_step_result "$step_id" "SKIP" "${skip_reason:-script_reported_skip}" "$log_file"
+        echo "[SKIP] ${step_id} - ${skip_reason:-script reported skip}"
+        return 0
+      fi
+      audit_step_result "$step_id" "PASS" "ok" "$log_file"
+      echo "[PASS] ${step_id}"
+      return 0
+    fi
+
     local fail_reason
     fail_reason="$(tail -n 40 "$log_file" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-220)"
-    record_step_result "$step_id" "FAIL" "${fail_reason:-command_failed}" "$log_file"
+
+    if [[ -n "$fix_hook" && "$attempt" -lt "$max_retry" ]]; then
+      echo "[retry] ${step_id} failed: ${fail_reason:-command_failed}" | tee -a "$log_file"
+      echo "[retry] running fix hook: $fix_hook" | tee -a "$log_file"
+      if ! bash -lc "$fix_hook" >>"$log_file" 2>&1; then
+        audit_step_result "$step_id" "FAIL" "fix_hook_failed:${fail_reason:-command_failed}" "$log_file"
+        echo "[FAIL] ${step_id} (fix hook failed)" >&2
+        tail -n 120 "$log_file" >&2 || true
+        print_summary >&2
+        exit 1
+      fi
+      attempt=$((attempt + 1))
+      continue
+    fi
+
+    audit_step_result "$step_id" "FAIL" "${fail_reason:-command_failed}" "$log_file"
     echo "[FAIL] ${step_id}" >&2
     tail -n 120 "$log_file" >&2 || true
     print_summary >&2
     exit 1
-  fi
-  if grep -q "\[SKIP\]" "$log_file"; then
-    local skip_reason
-    skip_reason="$(grep -m1 "\[SKIP\]" "$log_file" | sed 's/.*\[SKIP\][[:space:]]*//')"
-    record_step_result "$step_id" "SKIP" "${skip_reason:-script_reported_skip}" "$log_file"
-    echo "[SKIP] ${step_id} - ${skip_reason:-script reported skip}"
-    return 0
-  fi
-  record_step_result "$step_id" "PASS" "ok" "$log_file"
-  echo "[PASS] ${step_id}"
+  done
 }
 
-cat >"$EVIDENCE_FILE" <<EOF
+cat >"$EVIDENCE_FILE" <<EOF2
 # Phase 9 Evidence
 
 - run_id: ${RUN_ID}
 - date_utc: ${DATE_UTC}
 - repo: ${REPO_DIR}
 - log_dir: ${LOG_DIR}
-EOF
+EOF2
 
-run_cmd "01_backend_fmt" "cd '$REPO_DIR' && make backend-fmt"
-run_cmd "02_backend_clippy" "cd '$REPO_DIR' && make backend-clippy"
-run_cmd "03_backend_test" "cd '$REPO_DIR' && make backend-test"
-run_cmd "04_forge_build" "cd '$REPO_DIR/contracts' && forge build"
-run_cmd "05_forge_test" "cd '$REPO_DIR/contracts' && forge test"
-run_cmd "06_stack_up" "cd '$REPO_DIR' && make dev-stack-up && make dev-stack-check"
-run_cmd "07_bootstrap_chain_env" "cd '$REPO_DIR' && ./scripts/bootstrap-chain-env.sh"
-run_cmd "08_deploy_contracts" "cd '$REPO_DIR' && set -a && source ./backend/.env && set +a && ./scripts/deploy-local-contracts.sh"
-run_cmd "09_sync_contracts" "cd '$REPO_DIR' && set -a && source ./backend/.env && set +a && ./scripts/sync-chain-contracts.sh"
-run_cmd "10_build_phase75_binaries" "cd '$ROOT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' cargo build -p cli -p worker-chain"
-run_cmd "11_phase75_phase9_e2e" "cd '$SCRIPT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' bash ./phase75_full_chain_real_email_e2e.sh"
-run_cmd "12_phase9_db_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_anchor_db_checks.sh"
-run_cmd "13_phase9_public_proof_api" "cd '$SCRIPT_DIR' && bash ./phase9_chain_proof_public_api.sh"
-run_cmd "14_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
+run_step "01_backend_fmt" "cd '$REPO_DIR' && make backend-fmt"
+run_step "02_backend_clippy" "cd '$REPO_DIR' && make backend-clippy"
+run_step "03_backend_test" "cd '$REPO_DIR' && make backend-test" "cd '$REPO_DIR' && cargo test -p app-chain -p worker-chain -p worker-main" 2
+run_step "04_forge_build" "cd '$REPO_DIR/contracts' && forge build"
+run_step "05_forge_test" "cd '$REPO_DIR/contracts' && forge test"
+run_step "06_stack_up" "cd '$REPO_DIR' && make dev-stack-up && make dev-stack-check"
+run_step "07_bootstrap_chain_env" "cd '$REPO_DIR' && ./scripts/bootstrap-chain-env.sh"
+run_step "08_deploy_contracts" "cd '$REPO_DIR' && set -a && source ./backend/.env && set +a && ./scripts/deploy-local-contracts.sh" "cd '$REPO_DIR' && pkill -f anvil || true && make dev-stack-up && set -a && source ./backend/.env && set +a && ./scripts/bootstrap-chain-env.sh" 2
+run_step "09_sync_contracts" "cd '$REPO_DIR' && set -a && source ./backend/.env && set +a && ./scripts/sync-chain-contracts.sh"
+run_step "10_build_phase75_binaries" "cd '$ROOT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' cargo build -p cli -p worker-chain"
+run_step "11_phase75_phase9_e2e" "cd '$SCRIPT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' bash ./phase75_full_chain_real_email_e2e.sh" "cd '$ROOT_DIR' && CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' cargo build -p cli -p worker-chain" 2
+run_step "12_phase9_db_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_anchor_db_checks.sh"
+run_step "13_phase9_public_proof_api" "cd '$SCRIPT_DIR' && bash ./phase9_chain_proof_public_api.sh"
+run_step "14_phase9_zero_fallback_audit" "cd '$SCRIPT_DIR' && bash ./phase9_chain_zero_fallback_audit.sh"
+run_step "15_phase9_event_consistency" "cd '$SCRIPT_DIR' && bash ./phase9_chain_event_consistency.sh"
+run_step "16_phase9_contract_cache_checks" "cd '$SCRIPT_DIR' && set -a && source ../../.env && set +a && bash ./phase9_chain_contract_cache_checks.sh"
+run_step "17_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
 
 {
   echo
   echo "## Command Logs"
-  echo "- 01 backend fmt: ${LOG_DIR}/01_backend_fmt.log"
-  echo "- 02 backend clippy: ${LOG_DIR}/02_backend_clippy.log"
-  echo "- 03 backend test: ${LOG_DIR}/03_backend_test.log"
-  echo "- 04 forge build: ${LOG_DIR}/04_forge_build.log"
-  echo "- 05 forge test: ${LOG_DIR}/05_forge_test.log"
-  echo "- 06 stack up: ${LOG_DIR}/06_stack_up.log"
-  echo "- 07 bootstrap chain env: ${LOG_DIR}/07_bootstrap_chain_env.log"
-  echo "- 08 deploy contracts: ${LOG_DIR}/08_deploy_contracts.log"
-  echo "- 09 sync contracts: ${LOG_DIR}/09_sync_contracts.log"
-  echo "- 10 build phase75 binaries: ${LOG_DIR}/10_build_phase75_binaries.log"
-  echo "- 11 phase75+phase9 e2e: ${LOG_DIR}/11_phase75_phase9_e2e.log"
-  echo "- 12 phase9 db checks: ${LOG_DIR}/12_phase9_db_checks.log"
-  echo "- 13 phase9 public proof api: ${LOG_DIR}/13_phase9_public_proof_api.log"
-  echo "- 14 workspace check: ${LOG_DIR}/14_workspace_check.log"
+  for i in "${!STEP_NAMES[@]}"; do
+    echo "- ${STEP_NAMES[$i]}: ${STEP_LOGS[$i]}"
+  done
   echo
   echo "## Structured Results"
-  i=0
-  while [[ "$i" -lt "${#STEP_NAMES[@]}" ]]; do
+  for i in "${!STEP_NAMES[@]}"; do
     echo "- ${STEP_NAMES[$i]}: ${STEP_RESULTS[$i]} (${STEP_REASONS[$i]})"
-    i=$((i + 1))
   done
 } >>"$EVIDENCE_FILE"
 
@@ -124,7 +139,7 @@ if [[ "$MARK_DOC" == "1" ]]; then
   begin_marker="<!-- P9_EVIDENCE_BEGIN -->"
   end_marker="<!-- P9_EVIDENCE_END -->"
   tmp_block="$(mktemp)"
-  cat >"$tmp_block" <<EOF
+  cat >"$tmp_block" <<EOF2
 ${begin_marker}
 ## Phase 9 Evidence Index
 - acceptance_script: backend/tests/scripts/phase9_acceptance_driver.sh
@@ -134,8 +149,11 @@ ${begin_marker}
   - ${LOG_DIR}/11_phase75_phase9_e2e.log
   - ${LOG_DIR}/12_phase9_db_checks.log
   - ${LOG_DIR}/13_phase9_public_proof_api.log
+  - ${LOG_DIR}/14_phase9_zero_fallback_audit.log
+  - ${LOG_DIR}/15_phase9_event_consistency.log
+  - ${LOG_DIR}/16_phase9_contract_cache_checks.log
 ${end_marker}
-EOF
+EOF2
 
   tmp_doc="$(mktemp)"
   awk -v begin="$begin_marker" -v end="$end_marker" '

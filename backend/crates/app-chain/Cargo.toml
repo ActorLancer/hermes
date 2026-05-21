@@ -5,12 +5,22 @@ edition.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+alloy.workspace = true
+app-worker = { path = "../app-worker" }
 domain-chain = { path = "../domain-chain" }
+domain-events = { path = "../domain-events" }
 infra-chain-evm = { path = "../infra-chain-evm" }
 infra-chain-merkle = { path = "../infra-chain-merkle" }
 infra-chain-postgres = { path = "../infra-chain-postgres" }
+infra-config = { path = "../infra-config" }
+infra-redis = { path = "../infra-redis" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 time.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+secrecy.workspace = true
+hex.workspace = true
+ethabi = "18.0.0"
