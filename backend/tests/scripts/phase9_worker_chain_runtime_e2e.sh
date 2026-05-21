@@ -8,6 +8,9 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 WORKER_BIN="$TARGET_DIR/debug/worker-chain"
 WORKER_LOG="${WORKER_LOG:-/tmp/hermes-phase9-worker-chain-runtime-e2e.log}"
 WORKER_PID_FILE="${WORKER_PID_FILE:-/tmp/hermes-phase9-worker-chain-runtime-e2e.pid}"
+ENABLE_FILE_LOGS="${ENABLE_FILE_LOGS:-0}"
+LOG_OUTPUT_MODE="${LOG_OUTPUT:-}"
+LOG_FILE_DIR_OVERRIDE="${LOG_FILE_DIR:-$ROOT_DIR/logs}"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -17,6 +20,19 @@ pass() { echo -e "${GREEN}[OK]${NC}   $1"; }
 warn() { echo "[WARN] $1"; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
 step() { echo; echo "== $1 =="; }
+
+prepare_runtime_log_env() {
+  if [[ "$ENABLE_FILE_LOGS" == "1" ]]; then
+    LOG_OUTPUT_MODE="${LOG_OUTPUT_MODE:-both}"
+    mkdir -p "$LOG_FILE_DIR_OVERRIDE"
+    if find "$LOG_FILE_DIR_OVERRIDE" -maxdepth 1 -type f -user root | grep -q .; then
+      fail "log dir contains root-owned files: $LOG_FILE_DIR_OVERRIDE (fix: sudo chown -R \"$USER\":\"$USER\" \"$LOG_FILE_DIR_OVERRIDE\")"
+    fi
+    [[ -w "$LOG_FILE_DIR_OVERRIDE" ]] || fail "log dir is not writable: $LOG_FILE_DIR_OVERRIDE"
+  else
+    LOG_OUTPUT_MODE="stdout"
+  fi
+}
 
 psql_q() { psql "$PG_URL" -Atc "$1"; }
 
@@ -60,6 +76,7 @@ fi
 pass "worker-chain binary ready"
 
 step "start worker-chain runtime"
+prepare_runtime_log_env
 : > "$WORKER_LOG"
 (
   cd "$ROOT_DIR"
@@ -68,6 +85,9 @@ step "start worker-chain runtime"
     APP__WORKER__HEALTH_ENABLED=false \
     OUTBOX_RELAY_ENABLED=false \
     DLQ_WATCHER_ENABLED=false \
+    APP__LOGGING__LOG_OUTPUT="$LOG_OUTPUT_MODE" \
+    APP__LOGGING__FILE__DIR="$LOG_FILE_DIR_OVERRIDE" \
+    APP__LOGGING__FILE__PREFIX="worker-chain" \
     "$WORKER_BIN" >"$WORKER_LOG" 2>&1 < /dev/null &
   echo $! >"$WORKER_PID_FILE"
 )
@@ -112,3 +132,4 @@ pass "worker-chain stopped cleanly"
 echo
 echo "[OK] phase9 worker-chain runtime e2e passed"
 echo "worker_log=$WORKER_LOG"
+echo "log_output_mode=$LOG_OUTPUT_MODE"

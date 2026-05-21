@@ -18,6 +18,9 @@ CHAIN_WORKER_PID_FILE="${CHAIN_WORKER_PID_FILE:-/tmp/hermes-chain-worker-phase75
 TBOX_MAIL_FALLBACK_COUNT_FILE="${TBOX_MAIL_FALLBACK_COUNT_FILE:-/tmp/tbox_mail_fallback_count}"
 ALLOW_SKIP_CHAIN_WORKER="${ALLOW_SKIP_CHAIN_WORKER:-0}"
 CHAIN_WORKER_ENABLED=1
+ENABLE_FILE_LOGS="${ENABLE_FILE_LOGS:-0}"
+LOG_OUTPUT_MODE="${LOG_OUTPUT:-}"
+LOG_FILE_DIR_OVERRIDE="${LOG_FILE_DIR:-$ROOT_DIR/logs}"
 
 SELLER_USERNAME="${SELLER_USERNAME:-p75_full_seller}"
 SELLER_PASSWORD="${SELLER_PASSWORD:-SellerPass123Aa}"
@@ -41,6 +44,34 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
 step() { echo; echo "== $1 =="; }
 
+require_log_dir_sane() {
+  local log_dir="$1"
+  if [[ ! -d "$log_dir" ]]; then
+    return 0
+  fi
+
+  if find "$log_dir" -maxdepth 1 -type f -user root | grep -q .; then
+    if [[ "$ENABLE_FILE_LOGS" == "1" ]]; then
+      fail "log dir contains root-owned files: $log_dir (fix: sudo chown -R \"$USER\":\"$USER\" \"$log_dir\")"
+    fi
+    warn "log dir has root-owned files but file logging is disabled (ENABLE_FILE_LOGS=$ENABLE_FILE_LOGS): $log_dir"
+  fi
+
+  if [[ "$ENABLE_FILE_LOGS" == "1" ]] && [[ ! -w "$log_dir" ]]; then
+    fail "log dir is not writable: $log_dir"
+  fi
+}
+
+prepare_runtime_log_env() {
+  if [[ "$ENABLE_FILE_LOGS" == "1" ]]; then
+    LOG_OUTPUT_MODE="${LOG_OUTPUT_MODE:-both}"
+    mkdir -p "$LOG_FILE_DIR_OVERRIDE"
+    require_log_dir_sane "$LOG_FILE_DIR_OVERRIDE"
+  else
+    LOG_OUTPUT_MODE="stdout"
+  fi
+}
+
 load_admin_from_env_file() {
   local env_file="$ROOT_DIR/.env"
   if [[ -f "$env_file" ]]; then
@@ -63,6 +94,7 @@ load_emails_from_file() {
 
 start_services() {
   step "start stack + reset db + restart api/worker"
+  prepare_runtime_log_env
   make -C "$REPO_DIR" dev-stack-up >/dev/null
   (cd "$REPO_DIR" && docker compose --profile gateway up -d etcd apisix >/dev/null)
   make -C "$REPO_DIR" dev-stack-check >/dev/null
@@ -95,18 +127,40 @@ start_services() {
   rm -f "$API_PID_FILE" "$WORKER_PID_FILE" "$CHAIN_WORKER_PID_FILE"
   (
     cd "$ROOT_DIR"
-    nohup env APP__CAPTCHA__ENABLED=false LAKEHOUSE_ENABLED=true "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
+    nohup env \
+      APP__CAPTCHA__ENABLED=false \
+      LAKEHOUSE_ENABLED=true \
+      APP__LOGGING__LOG_OUTPUT="$LOG_OUTPUT_MODE" \
+      APP__LOGGING__FILE__DIR="$LOG_FILE_DIR_OVERRIDE" \
+      APP__LOGGING__FILE__PREFIX="api-server" \
+      "$hermes_bin" serve >"$API_LOG" 2>&1 < /dev/null &
     echo $! >"$API_PID_FILE"
   )
   (
     cd "$ROOT_DIR"
-    nohup env APP__WORKER__HEALTH_ENABLED=false DLQ_WATCHER_ENABLED=true OUTBOX_RELAY_POLL_INTERVAL_MS=500 LAKEHOUSE_ENABLED=true "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
+    nohup env \
+      APP__WORKER__HEALTH_ENABLED=false \
+      DLQ_WATCHER_ENABLED=true \
+      OUTBOX_RELAY_POLL_INTERVAL_MS=500 \
+      LAKEHOUSE_ENABLED=true \
+      APP__LOGGING__LOG_OUTPUT="$LOG_OUTPUT_MODE" \
+      APP__LOGGING__FILE__DIR="$LOG_FILE_DIR_OVERRIDE" \
+      APP__LOGGING__FILE__PREFIX="worker-main" \
+      "$hermes_bin" worker --role all >"$WORKER_LOG" 2>&1 < /dev/null &
     echo $! >"$WORKER_PID_FILE"
   )
   (
     cd "$ROOT_DIR"
     if [[ "$CHAIN_WORKER_ENABLED" == "1" ]]; then
-      nohup env CHAIN_WORKER_ROLE=all APP__WORKER__HEALTH_ENABLED=false OUTBOX_RELAY_ENABLED=false DLQ_WATCHER_ENABLED=false "$chain_worker_bin" >"$CHAIN_WORKER_LOG" 2>&1 < /dev/null &
+      nohup env \
+        CHAIN_WORKER_ROLE=all \
+        APP__WORKER__HEALTH_ENABLED=false \
+        OUTBOX_RELAY_ENABLED=false \
+        DLQ_WATCHER_ENABLED=false \
+        APP__LOGGING__LOG_OUTPUT="$LOG_OUTPUT_MODE" \
+        APP__LOGGING__FILE__DIR="$LOG_FILE_DIR_OVERRIDE" \
+        APP__LOGGING__FILE__PREFIX="worker-chain" \
+        "$chain_worker_bin" >"$CHAIN_WORKER_LOG" 2>&1 < /dev/null &
       echo $! >"$CHAIN_WORKER_PID_FILE"
     fi
   )
@@ -262,6 +316,8 @@ echo "api_log=$API_LOG"
 echo "worker_log=$WORKER_LOG"
 echo "chain_worker_log=$CHAIN_WORKER_LOG"
 echo "chain_worker_enabled=$CHAIN_WORKER_ENABLED"
+echo "log_output_mode=$LOG_OUTPUT_MODE"
+echo "enable_file_logs=$ENABLE_FILE_LOGS"
 echo "tbox_mail_fallback_count=$(cat "$TBOX_MAIL_FALLBACK_COUNT_FILE" 2>/dev/null || echo 0)"
 
 

@@ -2,6 +2,7 @@
 //!
 //! 初始化用用的日志和追踪系统，支持多种日志格式、输出目标和时区
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use chrono::{Offset, Utc};
@@ -41,8 +42,24 @@ pub fn init_observability(config: LoggingConfig) -> Result<ObservabilityGuard, O
             init_stdout_subscriber(&config, env_filter)?;
             Ok(ObservabilityGuard::empty())
         }
-        LogOutput::File => init_file_mode(&config, env_filter),
-        LogOutput::Both => init_both_mode(&config, env_filter),
+        LogOutput::File => {
+            if let Ok(guard) = init_file_mode(&config, env_filter.clone()) {
+                return Ok(guard);
+            }
+            eprintln!(
+                "WARN: file logging init failed; falling back to stdout. Check log dir permissions and ownership."
+            );
+            init_stdout_subscriber(&config, env_filter)?;
+            Ok(ObservabilityGuard::empty())
+        }
+        LogOutput::Both => {
+            if let Ok(guard) = init_both_mode(&config, env_filter.clone()) {
+                return Ok(guard);
+            }
+            eprintln!("WARN: file logging init failed in both mode; falling back to stdout-only.");
+            init_stdout_subscriber(&config, env_filter)?;
+            Ok(ObservabilityGuard::empty())
+        }
     }
 }
 
@@ -111,14 +128,28 @@ fn build_file_appender(config: &LoggingConfig) -> Result<RollingFileAppender, Ob
     apply_timezone_for_file_rotation(config);
 
     // 根据轮转策略创建文件追加器
-    let appender = match config.file.rotation {
+    let appender = catch_unwind(AssertUnwindSafe(|| match config.file.rotation {
         LogRotation::Never => rolling::never(log_dir, &config.file.prefix),
         LogRotation::Minutely => rolling::minutely(log_dir, &config.file.prefix),
         LogRotation::Hourly => rolling::hourly(log_dir, &config.file.prefix),
         LogRotation::Daily => rolling::daily(log_dir, &config.file.prefix),
-    };
+    }))
+    .map_err(|payload| ObservabilityError::CreateLogFilePanic {
+        path: config.file.dir.clone(),
+        reason: panic_payload_to_string(payload),
+    })?;
 
     Ok(appender)
+}
+
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send + 'static>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        return (*msg).to_string();
+    }
+    if let Some(msg) = payload.downcast_ref::<String>() {
+        return msg.clone();
+    }
+    "unknown panic payload".to_string()
 }
 
 // 标准输出日志初始化

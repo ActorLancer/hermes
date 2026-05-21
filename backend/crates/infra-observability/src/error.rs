@@ -14,6 +14,16 @@ pub enum ObservabilityError {
         source: std::io::Error,
     },
 
+    #[error("failed to create/open log file in `{path}`: {source}")]
+    CreateLogFile {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("log file appender panicked while initializing in `{path}`: {reason}")]
+    CreateLogFilePanic { path: String, reason: String },
+
     #[error("invalid timezone `{timezone}`; expected an IANA timezone like `Asia/Shanghai`")]
     InvalidTimezone { timezone: String },
 

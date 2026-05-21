@@ -408,9 +408,12 @@ services:
         env_file:
             - ./backend/.env
         environment:
+            CARGO_TARGET_DIR: /tmp/hermes-cargo-target
             APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
             APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
             APP__NATS__URL: nats://nats:4222
+            APP__LOGGING__LOG_OUTPUT: stdout
+            APP__LOGGING__FILE__PREFIX: worker-chain
             APP__CHAIN_ANCHOR__NETWORKS__ANVIL_LOCAL__RPC_URL: http://anvil:8545
             APP__MAIL__MAILPIT__SMTP_HOST: mailpit
             APP__MAIL__MAILPIT__HTTP_BASE_URL: http://mailpit:8025
@@ -450,8 +453,11 @@ services:
         env_file:
             - ./backend/.env
         environment:
+            CARGO_TARGET_DIR: /tmp/hermes-cargo-target
             APP__HTTP__HOST: 0.0.0.0
             APP__HTTP__PORT: 8080
+            APP__LOGGING__LOG_OUTPUT: stdout
+            APP__LOGGING__FILE__PREFIX: api-server
             APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
             APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
             APP__NATS__URL: nats://nats:4222
@@ -503,7 +509,10 @@ services:
         env_file:
             - ./backend/.env
         environment:
+            CARGO_TARGET_DIR: /tmp/hermes-cargo-target
             APP__WORKER__HEALTH_ENABLED: "false"
+            APP__LOGGING__LOG_OUTPUT: stdout
+            APP__LOGGING__FILE__PREFIX: worker-main
             APP__DATABASE__URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-data_trading}
             APP__REDIS__URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
             APP__NATS__URL: nats://nats:4222
