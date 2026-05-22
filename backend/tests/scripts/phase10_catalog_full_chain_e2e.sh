@@ -259,7 +259,7 @@ purchase_slug="$(body_of "$detail_resp" | jq -r '.product.public_slug // .public
 [[ -n "$purchase_slug" && "$purchase_slug" != "null" ]] || fail "purchase slug missing"
 buyer_email_verified_at="$(psql "$PG_URL" -Atc "select coalesce(to_char(email_verified_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), '') from users where username='${BUYER_USERNAME}' limit 1;")"
 [[ -n "$buyer_email_verified_at" ]] || fail "buyer email_verified_at missing before unverified guard checks"
-psql "$PG_URL" -v ON_ERROR_STOP=1 -c "update users set email_verified_at = null, updated_at = now() where username='${BUYER_USERNAME}';" >/dev/null
+psql "$PG_URL" -v ON_ERROR_STOP=1 -c "update users set email_verified_at = '1970-01-01 00:00:00+00'::timestamptz, updated_at = now() where username='${BUYER_USERNAME}';" >/dev/null
 
 purchase_intent_unverified_resp="$(request POST "/api/v1/catalog/products/${purchase_slug}/purchase-intents" "$(jq -n --arg spid "$sales_plan_id" '{sales_plan_id:$spid,quantity:1}')" "$BUYER_TOKEN")"
 assert_status "$(status_of "$purchase_intent_unverified_resp")" 403 "purchase intent denied for unverified buyer"

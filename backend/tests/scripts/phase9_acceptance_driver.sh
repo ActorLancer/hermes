@@ -103,7 +103,7 @@ EOF2
 
 run_step "01_backend_fmt" "cd '$REPO_DIR' && make backend-fmt"
 run_step "02_backend_clippy" "cd '$REPO_DIR' && make backend-clippy"
-run_step "03_backend_test" "cd '$REPO_DIR' && make backend-test" "cd '$REPO_DIR' && cargo test -p app-chain -p worker-chain -p worker-main" 2
+run_step "03_backend_test" "cd '$REPO_DIR' && make backend-test" "cd '$ROOT_DIR' && make backend-test" 2
 run_step "04_forge_build" "cd '$REPO_DIR/contracts' && forge build"
 run_step "05_forge_test" "cd '$REPO_DIR/contracts' && forge test"
 run_step "06_stack_up" "cd '$REPO_DIR' && make dev-stack-up && make dev-stack-check"
@@ -123,6 +123,8 @@ run_step "19_phase9_chain_privacy_attack_checks" "cd '$SCRIPT_DIR' && bash ./pha
 run_step "20_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
 run_step "21_phase10_catalog_full_chain_e2e" "cd '$SCRIPT_DIR' && bash ./phase10_catalog_full_chain_e2e.sh"
 run_step "22_phase10_catalog_cache_audit" "cd '$SCRIPT_DIR' && bash ./phase10_catalog_cache_audit.sh"
+run_step "23_phase10_catalog_search_matrix_e2e" "cd '$SCRIPT_DIR' && bash ./phase10_catalog_search_matrix_e2e.sh"
+run_step "24_phase10_catalog_authz_negative_e2e" "cd '$SCRIPT_DIR' && bash ./phase10_catalog_authz_negative_e2e.sh"
 
 {
   echo
@@ -158,6 +160,10 @@ ${begin_marker}
   - ${LOG_DIR}/15_phase9_zero_fallback_audit.log
   - ${LOG_DIR}/16_phase9_event_consistency.log
   - ${LOG_DIR}/17_phase9_contract_cache_checks.log
+  - ${LOG_DIR}/21_phase10_catalog_full_chain_e2e.log
+  - ${LOG_DIR}/22_phase10_catalog_cache_audit.log
+  - ${LOG_DIR}/23_phase10_catalog_search_matrix_e2e.log
+  - ${LOG_DIR}/24_phase10_catalog_authz_negative_e2e.log
 ${end_marker}
 EOF2
 

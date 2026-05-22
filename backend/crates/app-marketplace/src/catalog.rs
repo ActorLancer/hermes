@@ -3030,14 +3030,12 @@ impl CatalogService {
         if !matches!(buyer_status.as_deref(), Some("active")) {
             return Err(CatalogError::PurchaseBuyerInactive);
         }
-        let buyer_email_verified = buyer_row
-            .as_ref()
-            .and_then(|row| {
-                row.try_get::<Option<OffsetDateTime>, _>("email_verified_at")
-                    .ok()
-            })
-            .flatten()
-            .is_some();
+        let buyer_email_verified = buyer_row.as_ref().is_some_and(|row| {
+            row.try_get::<Option<OffsetDateTime>, _>("email_verified_at")
+                .ok()
+                .flatten()
+                .is_some_and(|verified_at| verified_at > OffsetDateTime::UNIX_EPOCH)
+        });
         if !buyer_email_verified {
             return Err(CatalogError::PurchaseBuyerEmailNotVerified);
         }
@@ -3165,6 +3163,10 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
         let query_text = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
         let (weight_text, weight_trust, weight_freshness, weight_popularity) =
             normalize_relevance_weights(&self.relevance_weights);
+        let default_half_life_hours =
+            i32::try_from(self.freshness.default_half_life_hours).unwrap_or(168);
+        let max_half_life_hours = i32::try_from(self.freshness.max_half_life_hours).unwrap_or(8760);
+        let min_half_life_hours = i32::try_from(self.freshness.min_half_life_hours).unwrap_or(1);
 
         let mut builder = QueryBuilder::new(
             "SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name",
@@ -3177,11 +3179,11 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
                 EXTRACT(EPOCH FROM (NOW() - COALESCE(sd.freshness_ref_at, cp.published_at, sd.indexed_at, sd.created_at, NOW())))
                 / (GREATEST(LEAST(COALESCE(sd.freshness_half_life_hours, ",
         );
-        builder.push_bind(i32::try_from(self.freshness.default_half_life_hours).unwrap_or(168));
+        builder.push_bind(default_half_life_hours);
         builder.push("), ");
-        builder.push_bind(i32::try_from(self.freshness.max_half_life_hours).unwrap_or(8760));
+        builder.push_bind(max_half_life_hours);
         builder.push("), ");
-        builder.push_bind(i32::try_from(self.freshness.min_half_life_hours).unwrap_or(1));
+        builder.push_bind(min_half_life_hours);
         builder.push(")::double precision * 3600.0))))) AS _rank_freshness");
         if let Some(q) = query_text {
             builder.push(", CASE WHEN sd.search_vector @@ plainto_tsquery(");
@@ -3213,11 +3215,38 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
             CatalogSearchSort::Relevance => {
                 builder.push(" ORDER BY (");
                 builder.push_bind(weight_text);
-                builder.push(" * (COALESCE(_rank_text, 0) + 0.35 * COALESCE(_rank_fuzzy, 0)) + ");
+                builder.push(" * (");
+                if let Some(q) = query_text {
+                    builder.push("CASE WHEN sd.search_vector @@ plainto_tsquery(");
+                    builder.push_bind(self.language.clone());
+                    builder.push("::regconfig, ");
+                    builder.push_bind(q.to_string());
+                    builder.push(") THEN ts_rank_cd(sd.search_vector, plainto_tsquery(");
+                    builder.push_bind(self.language.clone());
+                    builder.push("::regconfig, ");
+                    builder.push_bind(q.to_string());
+                    builder.push("), 32) ELSE 0 END");
+                    builder.push(" + 0.35 * COALESCE(similarity(sd.search_text, ");
+                    builder.push_bind(q.to_string());
+                    builder.push("), 0)");
+                } else {
+                    builder.push("0.0::double precision");
+                }
+                builder.push(") + ");
                 builder.push_bind(weight_trust);
                 builder.push(" * COALESCE(sd.trust_score, 0) + ");
                 builder.push_bind(weight_freshness);
-                builder.push(" * COALESCE(_rank_freshness, 0) + ");
+                builder.push(
+                    " * LEAST(1.0, GREATEST(0.0, EXP(-LN(2.0) * (
+                        EXTRACT(EPOCH FROM (NOW() - COALESCE(sd.freshness_ref_at, cp.published_at, sd.indexed_at, sd.created_at, NOW())))
+                        / (GREATEST(LEAST(COALESCE(sd.freshness_half_life_hours, ",
+                );
+                builder.push_bind(default_half_life_hours);
+                builder.push("), ");
+                builder.push_bind(max_half_life_hours);
+                builder.push("), ");
+                builder.push_bind(min_half_life_hours);
+                builder.push(")::double precision * 3600.0))))) + ");
                 builder.push_bind(weight_popularity);
                 builder.push(
                     " * COALESCE(sd.popularity_score, 0)) DESC, cp.published_at DESC NULLS LAST",

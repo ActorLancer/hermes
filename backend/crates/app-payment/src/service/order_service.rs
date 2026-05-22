@@ -48,7 +48,7 @@ impl PaymentService {
         let buyer_email_verified = buyer_row
             .try_get::<Option<time::OffsetDateTime>, _>("email_verified_at")
             .map_err(|_| AppPaymentError::Internal)?
-            .is_some();
+            .is_some_and(|verified_at| verified_at > time::OffsetDateTime::UNIX_EPOCH);
         if !buyer_email_verified {
             return Err(AppPaymentError::Forbidden);
         }
