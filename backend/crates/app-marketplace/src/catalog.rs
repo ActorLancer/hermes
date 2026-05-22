@@ -97,6 +97,7 @@ impl CatalogService {
     pub async fn search_public_products(
         &self,
         query: CatalogSearchQuery,
+        tracking: CatalogTrackingContext,
     ) -> AppAssetResult<CatalogSearchResponse> {
         let q = query.normalize(self.config.default_page_size, self.config.max_page_size);
         let cache_key = catalog_search_cache_key(&self.env, &q);
@@ -104,6 +105,7 @@ impl CatalogService {
             && let Some(cached) = redis.get_string(&cache_key).await.ok().flatten()
             && let Ok(parsed) = serde_json::from_str::<CatalogSearchResponse>(&cached)
         {
+            let _ = self.track_search_activity(&q, &parsed, &tracking).await;
             return Ok(parsed);
         }
 
@@ -119,6 +121,7 @@ impl CatalogService {
                 )
                 .await;
         }
+        let _ = self.track_search_activity(&q, &response, &tracking).await;
         Ok(response)
     }
 
@@ -159,13 +162,16 @@ impl CatalogService {
     pub async fn get_public_product_by_slug(
         &self,
         slug: &str,
-        viewer_user_id: Option<Uuid>,
+        tracking: CatalogTrackingContext,
     ) -> AppAssetResult<CatalogProductDetail> {
         let cache_key = catalog_product_detail_cache_key(&self.env, slug);
         if let Some(redis) = &self.redis
             && let Some(cached) = redis.get_string(&cache_key).await.ok().flatten()
             && let Ok(parsed) = serde_json::from_str::<CatalogProductDetail>(&cached)
         {
+            let _ = self
+                .record_public_detail_view(parsed.product.id, &tracking)
+                .await;
             return Ok(parsed);
         }
 
@@ -186,7 +192,7 @@ impl CatalogService {
                 .await;
         }
         let _ = self
-            .record_public_detail_view(detail.product.id, viewer_user_id)
+            .record_public_detail_view(detail.product.id, &tracking)
             .await;
         Ok(detail)
     }
@@ -403,6 +409,7 @@ impl CatalogService {
         buyer_id: Uuid,
         product_slug: &str,
         req: CatalogPurchaseIntentRequest,
+        request_id: Option<String>,
     ) -> AppAssetResult<CatalogPurchaseIntentResponse> {
         let quantity = req.quantity.unwrap_or(1).max(1);
         let product = self
@@ -415,6 +422,28 @@ impl CatalogService {
         }
         self.validate_purchase_intent(&product, &plan, buyer_id, quantity)
             .await?;
+        let _ = self
+            .record_product_click(
+                product.id,
+                "sales_plan",
+                &CatalogTrackingContext {
+                    user_id: Some(buyer_id),
+                    anonymous_id: None,
+                    request_id: request_id.clone(),
+                },
+            )
+            .await;
+        let _ = self
+            .record_product_click(
+                product.id,
+                "buy",
+                &CatalogTrackingContext {
+                    user_id: Some(buyer_id),
+                    anonymous_id: None,
+                    request_id,
+                },
+            )
+            .await;
         let amount = Decimal::from_str_exact(&plan.price_amount)
             .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
         let subtotal = amount * Decimal::from(quantity);
@@ -2531,12 +2560,29 @@ impl CatalogService {
         })
     }
 
-    async fn record_public_detail_view(
+    async fn track_search_activity(
         &self,
-        product_id: Uuid,
-        viewer_user_id: Option<Uuid>,
+        query: &CatalogSearchQuery,
+        response: &CatalogSearchResponse,
+        tracking: &CatalogTrackingContext,
     ) -> AppAssetResult<()> {
-        if !self.config.enable_impressions {
+        if self.config.enable_impressions {
+            let product_ids: Vec<Uuid> = response.items.iter().map(|item| item.id).collect();
+            self.record_product_impressions(&product_ids, "search_result", tracking)
+                .await?;
+        }
+        self.record_search_query(query, response.total, tracking)
+            .await?;
+        Ok(())
+    }
+
+    async fn record_product_impressions(
+        &self,
+        product_ids: &[Uuid],
+        source: &str,
+        tracking: &CatalogTrackingContext,
+    ) -> AppAssetResult<()> {
+        if product_ids.is_empty() {
             return Ok(());
         }
 
@@ -2544,16 +2590,121 @@ impl CatalogService {
             r#"
             INSERT INTO catalog_impressions (
                 id, product_id, user_id, anonymous_id, request_id, source, created_at, updated_at
-            ) VALUES (gen_random_uuid(), $1, $2, NULL, NULL, 'product_detail', NOW(), NOW())
+            )
+            SELECT
+                gen_random_uuid(),
+                pid,
+                $1,
+                $2,
+                $3,
+                $4,
+                NOW(),
+                NOW()
+            FROM unnest($5::uuid[]) AS pid
             "#,
         )
-        .bind(product_id)
-        .bind(viewer_user_id)
+        .bind(tracking.user_id)
+        .bind(tracking.anonymous_id.clone())
+        .bind(tracking.request_id.clone())
+        .bind(source)
+        .bind(product_ids)
         .execute(&self.pool)
         .await
         .map_err(map_db_error)?;
 
-        if let Some(user_id) = viewer_user_id {
+        Ok(())
+    }
+
+    async fn record_product_click(
+        &self,
+        product_id: Uuid,
+        click_type: &str,
+        tracking: &CatalogTrackingContext,
+    ) -> AppAssetResult<()> {
+        if !self.config.enable_click_tracking {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO catalog_clicks (
+                id, product_id, user_id, anonymous_id, request_id, click_type, created_at, updated_at
+            ) VALUES (
+                gen_random_uuid(), $1, $2, $3, $4, $5, NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(product_id)
+        .bind(tracking.user_id)
+        .bind(tracking.anonymous_id.clone())
+        .bind(tracking.request_id.clone())
+        .bind(click_type)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    async fn record_search_query(
+        &self,
+        query: &CatalogSearchQuery,
+        total: i64,
+        tracking: &CatalogTrackingContext,
+    ) -> AppAssetResult<()> {
+        let filters = json!({
+            "category": query.category,
+            "tags": query.tags,
+            "seller": query.seller,
+            "delivery_mode": query.delivery_mode,
+            "price_min": query.price_min,
+            "price_max": query.price_max,
+            "quality_min": query.quality_min,
+            "chain_verified": query.chain_verified,
+            "sample_available": query.sample_available,
+            "preview_available": query.preview_available,
+            "data_region": query.data_region,
+            "data_update_frequency": query.data_update_frequency,
+            "page": query.page,
+            "page_size": query.page_size,
+        });
+        let result_count = total.clamp(0, i32::MAX as i64) as i32;
+        sqlx::query(
+            r#"
+            INSERT INTO catalog_search_queries (
+                id, user_id, anonymous_id, query, filters, sort, result_count, clicked_product_id, request_id, created_at, updated_at
+            ) VALUES (
+                gen_random_uuid(), $1, $2, $3, $4, $5, $6, NULL, $7, NOW(), NOW()
+            )
+            "#,
+        )
+        .bind(tracking.user_id)
+        .bind(tracking.anonymous_id.clone())
+        .bind(query.q.clone())
+        .bind(filters)
+        .bind(format!("{:?}", query.sort))
+        .bind(result_count)
+        .bind(tracking.request_id.clone())
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    async fn record_public_detail_view(
+        &self,
+        product_id: Uuid,
+        tracking: &CatalogTrackingContext,
+    ) -> AppAssetResult<()> {
+        if !self.config.enable_impressions {
+            return Ok(());
+        }
+
+        self.record_product_impressions(&[product_id], "product_detail", tracking)
+            .await?;
+        let _ = self
+            .record_product_click(product_id, "detail", tracking)
+            .await;
+
+        if let Some(user_id) = tracking.user_id {
             sqlx::query(
                 r#"
                 INSERT INTO catalog_recently_viewed (
@@ -2646,6 +2797,13 @@ impl CatalogService {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogTrackingContext {
+    pub user_id: Option<Uuid>,
+    pub anonymous_id: Option<String>,
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

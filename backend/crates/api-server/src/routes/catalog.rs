@@ -4,11 +4,12 @@ use app_marketplace::{
     CatalogMarketplaceMetrics, CatalogProductCard, CatalogProductDetail,
     CatalogPublicProfileUpsertRequest, CatalogPurchaseIntentRequest, CatalogPurchaseIntentResponse,
     CatalogRestoreProductRequest, CatalogSearchQuery, CatalogSearchResponse,
-    CatalogSellerPublicProfile, CatalogTagSummary, normalize_catalog_slug,
+    CatalogSellerPublicProfile, CatalogTagSummary, CatalogTrackingContext, normalize_catalog_slug,
 };
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::HeaderMap,
     routing::{get, post, put},
 };
 use domain_authz::ResourceKind;
@@ -40,6 +41,15 @@ fn catalog_service(state: &AppState) -> Result<&app_marketplace::CatalogService,
         .catalog_service
         .as_deref()
         .ok_or(ApiError::InternalServerError)
+}
+
+fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema, IntoParams)]
@@ -249,9 +259,16 @@ pub fn admin_catalog_router(state: AppState) -> Router<AppState> {
 pub async fn list_public_products(
     State(state): State<AppState>,
     Query(q): Query<CatalogProductsQuery>,
+    OptionalAuthenticatedUser(user): OptionalAuthenticatedUser,
+    headers: HeaderMap,
 ) -> Result<Json<CatalogSearchResponse>, ApiError> {
+    let tracking = CatalogTrackingContext {
+        user_id: user.map(|u| u.user_id),
+        anonymous_id: header_value(&headers, "x-anonymous-id"),
+        request_id: header_value(&headers, "x-request-id"),
+    };
     let out = catalog_service(&state)?
-        .search_public_products(q.into_search_query())
+        .search_public_products(q.into_search_query(), tracking)
         .await
         .map_err(map_asset_error)?;
     Ok(Json(out))
@@ -262,9 +279,15 @@ pub async fn get_public_product_detail(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     OptionalAuthenticatedUser(user): OptionalAuthenticatedUser,
+    headers: HeaderMap,
 ) -> Result<Json<CatalogProductDetail>, ApiError> {
+    let tracking = CatalogTrackingContext {
+        user_id: user.map(|u| u.user_id),
+        anonymous_id: header_value(&headers, "x-anonymous-id"),
+        request_id: header_value(&headers, "x-request-id"),
+    };
     let out = catalog_service(&state)?
-        .get_public_product_by_slug(&slug, user.map(|u| u.user_id))
+        .get_public_product_by_slug(&slug, tracking)
         .await
         .map_err(map_asset_error)?;
     Ok(Json(out))
@@ -322,6 +345,7 @@ pub async fn create_purchase_intent(
     State(state): State<AppState>,
     BuyerUser(user): BuyerUser,
     Path(slug): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<CatalogPurchaseIntentRequest>,
 ) -> Result<Json<CatalogPurchaseIntentResponse>, ApiError> {
     require_permission(
@@ -333,7 +357,12 @@ pub async fn create_purchase_intent(
     )
     .await?;
     let out = catalog_service(&state)?
-        .create_purchase_intent(user.user_id, &slug, req)
+        .create_purchase_intent(
+            user.user_id,
+            &slug,
+            req,
+            header_value(&headers, "x-request-id"),
+        )
         .await
         .map_err(map_asset_error)?;
     Ok(Json(out))
