@@ -5,6 +5,8 @@ use app_worker::{EventHandler, HandlerContext, HandlerError, HandlerResult};
 use async_trait::async_trait;
 use domain_events::EventEnvelope;
 use serde_json::json;
+use time::OffsetDateTime;
+use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -76,6 +78,18 @@ impl CatalogIndexerHandler {
         };
 
         if let Some((source_type, source_id)) = mapped {
+            if event_type == "order.paid.v1"
+                && let Err(err) = self
+                    .catalog_service
+                    .touch_metrics_last_ordered_for_listing(source_id, OffsetDateTime::now_utc())
+                    .await
+            {
+                warn!(
+                    error = %format!("{err:?}"),
+                    listing_id = %source_id,
+                    "touch realtime order metrics failed, continue with index enqueue"
+                );
+            }
             self.catalog_service
                 .enqueue_index_job(
                     None,

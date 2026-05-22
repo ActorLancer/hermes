@@ -803,6 +803,18 @@ impl CatalogService {
             .await
     }
 
+    pub async fn touch_metrics_last_ordered_for_listing(
+        &self,
+        listing_id: Uuid,
+        ordered_at: OffsetDateTime,
+    ) -> CatalogResult<()> {
+        if !self.config.metrics_realtime_update_enabled {
+            return Ok(());
+        }
+        self.upsert_metrics_last_ordered_for_listing(listing_id, ordered_at)
+            .await
+    }
+
     pub async fn refresh_index_for_product(
         &self,
         product_id: Uuid,
@@ -2903,6 +2915,18 @@ impl CatalogService {
         .await
         .map_err(map_db_error)?;
 
+        if self.config.metrics_realtime_update_enabled
+            && let Err(err) = self
+                .upsert_metrics_last_viewed(product_ids, OffsetDateTime::now_utc())
+                .await
+        {
+            warn!(
+                error = %format!("{err:?}"),
+                product_count = product_ids.len(),
+                "failed to update realtime marketplace last_viewed metrics"
+            );
+        }
+
         Ok(())
     }
 
@@ -2932,6 +2956,17 @@ impl CatalogService {
         .execute(&self.pool)
         .await
         .map_err(map_db_error)?;
+
+        if self.config.metrics_realtime_update_enabled
+            && let Err(err) = self.upsert_metrics_click_count(product_id).await
+        {
+            warn!(
+                error = %format!("{err:?}"),
+                %product_id,
+                click_type,
+                "failed to update realtime marketplace click metrics"
+            );
+        }
         Ok(())
     }
 
@@ -3070,6 +3105,133 @@ impl CatalogService {
         if !seller_active {
             return Err(CatalogError::PurchaseSellerSuspended);
         }
+        Ok(())
+    }
+
+    async fn upsert_metrics_last_viewed(
+        &self,
+        product_ids: &[Uuid],
+        viewed_at: OffsetDateTime,
+    ) -> CatalogResult<()> {
+        if product_ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO marketplace_metrics (
+                id, product_id, view_count, click_count, favorite_count, order_count,
+                paid_order_count, download_delivery_count, api_call_count, last_viewed_at,
+                last_ordered_at, popularity_score, conversion_score, trust_score,
+                created_at, updated_at
+            )
+            SELECT
+                gen_random_uuid(),
+                grouped.product_id,
+                grouped.view_inc,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                $2,
+                NULL,
+                0,
+                0,
+                0,
+                NOW(),
+                NOW()
+            FROM (
+                SELECT pid AS product_id, COUNT(1)::bigint AS view_inc
+                FROM unnest($1::uuid[]) AS pid
+                GROUP BY pid
+            ) AS grouped
+            ON CONFLICT (product_id) DO UPDATE
+            SET view_count = marketplace_metrics.view_count + EXCLUDED.view_count,
+                last_viewed_at = CASE
+                    WHEN marketplace_metrics.last_viewed_at IS NULL THEN EXCLUDED.last_viewed_at
+                    ELSE GREATEST(marketplace_metrics.last_viewed_at, EXCLUDED.last_viewed_at)
+                END,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(product_ids)
+        .bind(viewed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    async fn upsert_metrics_click_count(&self, product_id: Uuid) -> CatalogResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO marketplace_metrics (
+                id, product_id, view_count, click_count, favorite_count, order_count,
+                paid_order_count, download_delivery_count, api_call_count, last_viewed_at,
+                last_ordered_at, popularity_score, conversion_score, trust_score,
+                created_at, updated_at
+            ) VALUES (
+                gen_random_uuid(), $1, 0, 1, 0, 0,
+                0, 0, 0, NULL, NULL, 0, 0, 0, NOW(), NOW()
+            )
+            ON CONFLICT (product_id) DO UPDATE
+            SET click_count = marketplace_metrics.click_count + 1,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(product_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    async fn upsert_metrics_last_ordered_for_listing(
+        &self,
+        listing_id: Uuid,
+        ordered_at: OffsetDateTime,
+    ) -> CatalogResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO marketplace_metrics (
+                id, product_id, view_count, click_count, favorite_count, order_count,
+                paid_order_count, download_delivery_count, api_call_count, last_viewed_at,
+                last_ordered_at, popularity_score, conversion_score, trust_score,
+                created_at, updated_at
+            )
+            SELECT
+                gen_random_uuid(),
+                cp.id,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NULL,
+                $2,
+                0,
+                0,
+                0,
+                NOW(),
+                NOW()
+            FROM catalog_products cp
+            WHERE cp.listing_id = $1
+            ON CONFLICT (product_id) DO UPDATE
+            SET last_ordered_at = CASE
+                    WHEN marketplace_metrics.last_ordered_at IS NULL THEN EXCLUDED.last_ordered_at
+                    ELSE GREATEST(marketplace_metrics.last_ordered_at, EXCLUDED.last_ordered_at)
+                END,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(listing_id)
+        .bind(ordered_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
         Ok(())
     }
 }

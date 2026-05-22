@@ -145,6 +145,7 @@ pub struct CatalogConfig {
     pub max_page_size: u64,
     pub enable_impressions: bool,
     pub enable_click_tracking: bool,
+    pub metrics_realtime_update_enabled: bool,
     pub indexer: CatalogIndexerConfig,
     pub cache: CatalogCacheConfig,
     pub search: CatalogSearchConfig,

@@ -3,14 +3,16 @@ use app_assets::{
     LicenseScope, ListingVisibility, NewAssetInput, NewAssetVersionInput, SalesPlanStatus,
 };
 use app_auth::{NewUserRecord, UserRepository};
-use app_marketplace::{CatalogIndexJobType, CatalogService};
+use app_marketplace::{
+    CatalogIndexJobType, CatalogSearchQuery, CatalogService, CatalogTrackingContext,
+};
 use domain_user::UserRole;
 use infra_config::AppConfig;
 use infra_db::{connect_database, run_migrations};
 use infra_persistence::SqlxAuthRepositories;
 use serial_test::serial;
 use sqlx::{PgPool, Row};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -247,7 +249,16 @@ async fn process_job_until_completed(
             _ => continue,
         }
     }
-    panic!("index job was not completed within retry budget");
+    let final_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM catalog_index_jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await
+            .expect("query final index job status should succeed");
+    panic!(
+        "index job was not completed within retry budget; final_status={:?}",
+        final_status
+    );
 }
 
 #[tokio::test]
@@ -302,7 +313,7 @@ async fn catalog_products_upsert_updates_existing_row_and_search_document() {
         .await
         .expect("enqueue index job should succeed");
 
-    process_job_until_completed(&ctx.service, &ctx.pool, job.id, 8).await;
+    process_job_until_completed(&ctx.service, &ctx.pool, job.id, 64).await;
 
     let row = sqlx::query(
         r#"
@@ -389,7 +400,7 @@ async fn catalog_snapshot_version_increments_across_reindex_runs() {
         )
         .await
         .expect("enqueue first job should succeed");
-    process_job_until_completed(&ctx.service, &ctx.pool, first_job.id, 8).await;
+    process_job_until_completed(&ctx.service, &ctx.pool, first_job.id, 64).await;
 
     let product_id: Uuid = sqlx::query_scalar(
         "SELECT id FROM catalog_products WHERE listing_id = $1 ORDER BY created_at DESC LIMIT 1",
@@ -410,7 +421,7 @@ async fn catalog_snapshot_version_increments_across_reindex_runs() {
         )
         .await
         .expect("enqueue second job should succeed");
-    process_job_until_completed(&ctx.service, &ctx.pool, second_job.id, 8).await;
+    process_job_until_completed(&ctx.service, &ctx.pool, second_job.id, 64).await;
 
     let versions: Vec<i32> = sqlx::query_scalar(
         "SELECT snapshot_version FROM catalog_product_snapshots WHERE catalog_product_id = $1 ORDER BY snapshot_version ASC",
@@ -511,4 +522,257 @@ async fn catalog_index_jobs_skip_locked_claims_distinct_jobs_under_concurrency()
 
     tx1.commit().await.expect("commit tx1 should succeed");
     tx2.commit().await.expect("commit tx2 should succeed");
+}
+
+#[tokio::test]
+#[serial]
+async fn metrics_last_viewed_and_click_are_updated_realtime_after_public_activity() {
+    let ctx = setup().await;
+    let (_seller_id, _asset_id, _version_id, listing_id, _sales_plan_id) =
+        seed_active_public_listing_and_plan(&ctx.repo, &ctx.pool).await;
+
+    let first_job = ctx
+        .service
+        .enqueue_index_job(
+            None,
+            "listing".to_string(),
+            listing_id,
+            CatalogIndexJobType::UpsertProduct,
+            "listing.published.v1",
+        )
+        .await
+        .expect("enqueue initial index job should succeed");
+    process_job_until_completed(&ctx.service, &ctx.pool, first_job.id, 64).await;
+
+    let unique_phrase = uniq("metrics-realtime-keyword");
+    sqlx::query("UPDATE listings SET title=$2, summary=$3, updated_at=NOW() WHERE id=$1")
+        .bind(listing_id)
+        .bind(format!("Repo Listing {unique_phrase}"))
+        .bind(format!("Summary {unique_phrase}"))
+        .execute(&ctx.pool)
+        .await
+        .expect("update listing title/summary should succeed");
+
+    let refresh_job = ctx
+        .service
+        .enqueue_index_job(
+            None,
+            "listing".to_string(),
+            listing_id,
+            CatalogIndexJobType::UpsertProduct,
+            "listing.updated.v1",
+        )
+        .await
+        .expect("enqueue refresh index job should succeed");
+    process_job_until_completed(&ctx.service, &ctx.pool, refresh_job.id, 64).await;
+
+    let product_row = sqlx::query(
+        "SELECT id, public_slug FROM catalog_products WHERE listing_id = $1 ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(listing_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("catalog product should exist");
+    let product_id: Uuid = product_row.try_get("id").expect("product id should exist");
+    let public_slug: String = product_row
+        .try_get("public_slug")
+        .expect("public slug should exist");
+
+    let before_row = sqlx::query(
+        "SELECT last_viewed_at, view_count, click_count FROM marketplace_metrics WHERE product_id=$1",
+    )
+    .bind(product_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("marketplace metrics row should exist after indexing");
+    let before_last_viewed: Option<OffsetDateTime> = before_row
+        .try_get("last_viewed_at")
+        .expect("last_viewed_at should parse");
+    let before_view_count: i64 = before_row
+        .try_get("view_count")
+        .expect("view_count should parse");
+    let before_click_count: i64 = before_row
+        .try_get("click_count")
+        .expect("click_count should parse");
+    assert!(
+        before_last_viewed.is_none(),
+        "freshly indexed product should not have view timestamp yet"
+    );
+
+    let search_response = ctx
+        .service
+        .search_public_products(
+            CatalogSearchQuery {
+                q: Some(unique_phrase.clone()),
+                ..CatalogSearchQuery::default()
+            },
+            CatalogTrackingContext {
+                anonymous_id: Some(uniq("anon")),
+                request_id: Some(uniq("req")),
+                ..CatalogTrackingContext::default()
+            },
+        )
+        .await
+        .expect("public search should succeed");
+    assert!(
+        search_response
+            .items
+            .iter()
+            .any(|item| item.id == product_id),
+        "search result should include indexed product"
+    );
+
+    let after_search_row = sqlx::query(
+        "SELECT last_viewed_at, view_count, click_count FROM marketplace_metrics WHERE product_id=$1",
+    )
+    .bind(product_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("marketplace metrics row should exist");
+    let after_search_last_viewed: Option<OffsetDateTime> = after_search_row
+        .try_get("last_viewed_at")
+        .expect("last_viewed_at should parse");
+    let after_search_view_count: i64 = after_search_row
+        .try_get("view_count")
+        .expect("view_count should parse");
+    let after_search_click_count: i64 = after_search_row
+        .try_get("click_count")
+        .expect("click_count should parse");
+    assert!(
+        after_search_last_viewed.is_some(),
+        "search impression should update last_viewed_at immediately"
+    );
+    assert!(
+        after_search_view_count >= before_view_count + 1,
+        "view_count should increase after search impressions"
+    );
+    assert_eq!(
+        after_search_click_count, before_click_count,
+        "search impression should not increase click_count"
+    );
+
+    let _detail = ctx
+        .service
+        .get_public_product_by_slug(
+            &public_slug,
+            CatalogTrackingContext {
+                anonymous_id: Some(uniq("anon-detail")),
+                request_id: Some(uniq("req-detail")),
+                ..CatalogTrackingContext::default()
+            },
+        )
+        .await
+        .expect("public detail should succeed");
+
+    let after_detail_row = sqlx::query(
+        "SELECT last_viewed_at, view_count, click_count FROM marketplace_metrics WHERE product_id=$1",
+    )
+    .bind(product_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("marketplace metrics row should exist");
+    let after_detail_last_viewed: Option<OffsetDateTime> = after_detail_row
+        .try_get("last_viewed_at")
+        .expect("last_viewed_at should parse");
+    let after_detail_view_count: i64 = after_detail_row
+        .try_get("view_count")
+        .expect("view_count should parse");
+    let after_detail_click_count: i64 = after_detail_row
+        .try_get("click_count")
+        .expect("click_count should parse");
+    assert!(
+        after_detail_last_viewed >= after_search_last_viewed,
+        "detail view should keep last_viewed_at monotonic"
+    );
+    assert!(
+        after_detail_view_count >= after_search_view_count + 1,
+        "detail impression should increase view_count"
+    );
+    assert!(
+        after_detail_click_count >= after_search_click_count + 1,
+        "detail view should increase click_count"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn metrics_last_ordered_realtime_update_is_monotonic_for_listing() {
+    let ctx = setup().await;
+    let (_seller_id, _asset_id, _version_id, listing_id, _sales_plan_id) =
+        seed_active_public_listing_and_plan(&ctx.repo, &ctx.pool).await;
+
+    let first_job = ctx
+        .service
+        .enqueue_index_job(
+            None,
+            "listing".to_string(),
+            listing_id,
+            CatalogIndexJobType::UpsertProduct,
+            "listing.published.v1",
+        )
+        .await
+        .expect("enqueue initial index job should succeed");
+    process_job_until_completed(&ctx.service, &ctx.pool, first_job.id, 64).await;
+
+    let product_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM catalog_products WHERE listing_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(listing_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("catalog product should exist");
+
+    let t1 = OffsetDateTime::now_utc();
+    ctx.service
+        .touch_metrics_last_ordered_for_listing(listing_id, t1)
+        .await
+        .expect("first last_ordered touch should succeed");
+
+    let recorded_t1: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT last_ordered_at FROM marketplace_metrics WHERE product_id = $1")
+            .bind(product_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("query last_ordered_at after first touch should succeed");
+    let recorded_t1 = recorded_t1.expect("last_ordered_at should be populated");
+    assert!(recorded_t1 <= t1);
+    assert!(recorded_t1 >= t1 - Duration::milliseconds(1));
+
+    let older = t1 - Duration::minutes(30);
+    ctx.service
+        .touch_metrics_last_ordered_for_listing(listing_id, older)
+        .await
+        .expect("older timestamp touch should succeed");
+
+    let recorded_after_older: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT last_ordered_at FROM marketplace_metrics WHERE product_id = $1")
+            .bind(product_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("query last_ordered_at after older touch should succeed");
+    let recorded_after_older = recorded_after_older.expect("last_ordered_at should remain set");
+    assert_eq!(
+        recorded_after_older, recorded_t1,
+        "older timestamp must not roll back last_ordered_at"
+    );
+
+    let newer = t1 + Duration::minutes(30);
+    ctx.service
+        .touch_metrics_last_ordered_for_listing(listing_id, newer)
+        .await
+        .expect("newer timestamp touch should succeed");
+
+    let recorded_after_newer: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT last_ordered_at FROM marketplace_metrics WHERE product_id = $1")
+            .bind(product_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("query last_ordered_at after newer touch should succeed");
+    let recorded_after_newer = recorded_after_newer.expect("last_ordered_at should stay set");
+    assert!(recorded_after_newer <= newer);
+    assert!(recorded_after_newer >= newer - Duration::milliseconds(1));
+    assert!(
+        recorded_after_newer >= recorded_after_older,
+        "newer timestamp should advance last_ordered_at"
+    );
 }

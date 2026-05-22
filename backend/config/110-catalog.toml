@@ -3,6 +3,7 @@ default_page_size = 20
 max_page_size = 100
 enable_impressions = true
 enable_click_tracking = true
+metrics_realtime_update_enabled = true
 
 [catalog.cache]
 product_detail_ttl_seconds = 600

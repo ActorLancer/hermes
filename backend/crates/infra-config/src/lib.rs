@@ -276,6 +276,8 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("catalog.enable_click_tracking", true)
             .map_err(ConfigError::Build)?
+            .set_default("catalog.metrics_realtime_update_enabled", true)
+            .map_err(ConfigError::Build)?
             .set_default("catalog.indexer.enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("catalog.indexer.lock_seconds", 60)
