@@ -95,6 +95,33 @@ check_anvil_chain_id() {
   fi
 }
 
+check_postgres_search_setup() {
+  local pg_user="${POSTGRES_USER:-postgres}"
+  local pg_db="${POSTGRES_DB:-data_trading}"
+  local ext_ok
+  local cfg_ok
+
+  ext_ok=$(docker exec dtp-postgres psql -U "$pg_user" -d "$pg_db" -tA -c \
+    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AND EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'zhparser');" 2>/dev/null || true)
+
+  if [[ "$ext_ok" == "t" ]]; then
+    green "[OK] postgres extensions pg_trgm + zhparser are enabled"
+  else
+    red "[FAIL] postgres extensions pg_trgm/zhparser are not fully enabled"
+    fail=1
+  fi
+
+  cfg_ok=$(docker exec dtp-postgres psql -U "$pg_user" -d "$pg_db" -tA -c \
+    "SELECT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'chinese_zh');" 2>/dev/null || true)
+
+  if [[ "$cfg_ok" == "t" ]]; then
+    green "[OK] postgres text search config chinese_zh is available"
+  else
+    red "[FAIL] postgres text search config chinese_zh is missing"
+    fail=1
+  fi
+}
+
 wait_for_core_services() {
   local elapsed=0
   while (( elapsed < wait_seconds )); do
@@ -145,6 +172,7 @@ check_health_if_present "dtp-anvil"
 echo
 echo "== Port / endpoint checks =="
 check_tcp "postgres" "127.0.0.1" "15432"
+check_postgres_search_setup
 check_tcp "redis" "127.0.0.1" "16379"
 check_http_ok "nats monitor" "http://127.0.0.1:18222/healthz"
 check_http_ok "minio API" "http://127.0.0.1:19000/minio/health/live"

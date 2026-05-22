@@ -2,7 +2,7 @@ name: data-trading-platform-dev
 
 services:
     postgres:
-        image: postgres:16-alpine
+        image: zhparser/zhparser@sha256:317d08c186a8629ad02bddaa8bff3580b9da67814042ee4b08deda57b4d0d8f5
         container_name: dtp-postgres
         restart: unless-stopped
         environment:
@@ -19,7 +19,7 @@ services:
             test:
                 [
                     "CMD-SHELL",
-                    "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-data_trading}",
+                    "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-data_trading} && psql -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-data_trading} -tAc \"SELECT 1 FROM pg_extension WHERE extname = 'zhparser'\" | grep -q 1 && psql -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-data_trading} -tAc \"SELECT 1 FROM pg_ts_config WHERE cfgname = 'chinese_zh'\" | grep -q 1",
                 ]
             interval: 10s
             timeout: 5s

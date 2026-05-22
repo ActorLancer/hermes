@@ -304,7 +304,7 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("catalog.search.provider", "postgres")
             .map_err(ConfigError::Build)?
-            .set_default("catalog.search.postgres_language", "simple")
+            .set_default("catalog.search.postgres_language", "chinese_zh")
             .map_err(ConfigError::Build)?
             .set_default("catalog.search.trigram_threshold", 0.2)
             .map_err(ConfigError::Build)?

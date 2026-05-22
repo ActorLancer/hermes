@@ -1,6 +1,6 @@
 [catalog.search]
 provider = "postgres"
-postgres_language = "simple"
+postgres_language = "chinese_zh"
 trigram_threshold = 0.2
 meilisearch_endpoint = ""
 meilisearch_master_key = ""
