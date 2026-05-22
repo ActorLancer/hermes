@@ -12,7 +12,9 @@ use domain_marketplace::{
     CatalogSearchSort, CatalogSellerPublicProfile, CatalogTagStatus, CatalogTagSummary,
     normalize_catalog_slug,
 };
-use infra_config::CatalogConfig;
+use infra_config::{
+    CatalogConfig, CatalogSearchFreshnessConfig, CatalogSearchRelevanceWeightsConfig,
+};
 use infra_outbox_pg::PgOutboxRepository;
 use infra_redis::RedisState;
 use rust_decimal::Decimal;
@@ -155,12 +157,16 @@ impl CatalogService {
                 fallback: PostgresCatalogSearchEngine {
                     language: config.search.postgres_language.clone(),
                     trigram_threshold: config.search.trigram_threshold,
+                    relevance_weights: config.search.relevance_weights.clone(),
+                    freshness: config.search.freshness.clone(),
                 },
             })
         } else {
             Arc::new(PostgresCatalogSearchEngine {
                 language: config.search.postgres_language.clone(),
                 trigram_threshold: config.search.trigram_threshold,
+                relevance_weights: config.search.relevance_weights.clone(),
+                freshness: config.search.freshness.clone(),
             })
         };
 
@@ -1504,6 +1510,20 @@ impl CatalogService {
             .into_iter()
             .map(|id| id.to_string())
             .collect::<Vec<_>>();
+        let now = OffsetDateTime::now_utc();
+        let freshness_ref_at = product
+            .published_at
+            .unwrap_or(listing.updated_at)
+            .max(listing.updated_at);
+        let freshness_half_life_hours = resolve_freshness_half_life_hours(
+            &self.config.search.freshness,
+            listing
+                .data_update_frequency
+                .as_deref()
+                .or(product.data_update_frequency.as_deref()),
+        );
+        let freshness_score =
+            compute_freshness_score(freshness_ref_at, freshness_half_life_hours, now);
         let document = json!({
             "title": product.title,
             "subtitle": product.subtitle,
@@ -1521,8 +1541,10 @@ impl CatalogService {
             "currency": product.currency,
             "popularity_score": metrics.popularity_score,
             "sales_score": metrics.order_count as f64,
-            "freshness_score": 0.0,
+            "freshness_score": freshness_score,
             "trust_score": metrics.trust_score,
+            "freshness_ref_at": freshness_ref_at,
+            "freshness_half_life_hours": freshness_half_life_hours,
             "search_text": text,
             "search_vector": text,
             "filter_document": json!({
@@ -1544,6 +1566,7 @@ impl CatalogService {
                 "popularity_score": metrics.popularity_score,
                 "sales_score": metrics.order_count,
                 "trust_score": metrics.trust_score,
+                "freshness_score": freshness_score,
             }),
             "sales_plan_count": sales_plans.len(),
             "chain_summary": chain_summary.summary,
@@ -1556,12 +1579,14 @@ impl CatalogService {
                 id, catalog_product_id, title, subtitle, summary, description, seller_display_name,
                 keywords, tags, categories, data_fields, delivery_modes, quality_score, chain_verified,
                 min_price_cents, currency, popularity_score, sales_score, freshness_score, trust_score,
+                freshness_ref_at, freshness_half_life_hours,
                 search_text, search_vector, filter_document, sort_document, indexed_at, created_at, updated_at
             ) VALUES (
                 gen_random_uuid(), $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11, $12, $13,
                 $14, $15, $16, $17, $18, $19,
-                $20, to_tsvector($21::regconfig, $22), $23, $24, NOW(), NOW(), NOW()
+                $20, $21,
+                $22, to_tsvector($23::regconfig, $24), $25, $26, NOW(), NOW(), NOW()
             )
             ON CONFLICT (catalog_product_id) DO UPDATE
             SET title = EXCLUDED.title,
@@ -1582,6 +1607,8 @@ impl CatalogService {
                 sales_score = EXCLUDED.sales_score,
                 freshness_score = EXCLUDED.freshness_score,
                 trust_score = EXCLUDED.trust_score,
+                freshness_ref_at = EXCLUDED.freshness_ref_at,
+                freshness_half_life_hours = EXCLUDED.freshness_half_life_hours,
                 search_text = EXCLUDED.search_text,
                 search_vector = EXCLUDED.search_vector,
                 filter_document = EXCLUDED.filter_document,
@@ -1607,8 +1634,10 @@ impl CatalogService {
         .bind(&product.currency)
         .bind(metrics.popularity_score)
         .bind(metrics.order_count as f64)
-        .bind(0.0f64)
+        .bind(freshness_score)
         .bind(metrics.trust_score)
+        .bind(freshness_ref_at)
+        .bind(i32::try_from(freshness_half_life_hours).unwrap_or(168))
         .bind(&text)
         .bind(&self.config.search.postgres_language)
         .bind(&text)
@@ -2967,6 +2996,8 @@ pub trait CatalogSearchEngine: Send + Sync {
 pub struct PostgresCatalogSearchEngine {
     pub language: String,
     pub trigram_threshold: f64,
+    pub relevance_weights: CatalogSearchRelevanceWeightsConfig,
+    pub freshness: CatalogSearchFreshnessConfig,
 }
 
 #[async_trait]
@@ -2976,9 +3007,45 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
         pool: &PgPool,
         query: &CatalogSearchQuery,
     ) -> CatalogResult<CatalogSearchResponse> {
+        let query_text = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+        let (weight_text, weight_trust, weight_freshness, weight_popularity) =
+            normalize_relevance_weights(&self.relevance_weights);
+
         let mut builder = QueryBuilder::new(
             "SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name",
         );
+        builder.push(", COALESCE(sd.popularity_score, 0)::double precision AS popularity_score");
+        builder.push(", COALESCE(sd.sales_score, 0)::double precision AS sales_score");
+        builder.push(", COALESCE(sd.trust_score, 0)::double precision AS trust_score");
+        builder.push(
+            ", LEAST(1.0, GREATEST(0.0, EXP(-LN(2.0) * (
+                EXTRACT(EPOCH FROM (NOW() - COALESCE(sd.freshness_ref_at, cp.published_at, sd.indexed_at, sd.created_at, NOW())))
+                / (GREATEST(LEAST(COALESCE(sd.freshness_half_life_hours, ",
+        );
+        builder.push_bind(i32::try_from(self.freshness.default_half_life_hours).unwrap_or(168));
+        builder.push("), ");
+        builder.push_bind(i32::try_from(self.freshness.max_half_life_hours).unwrap_or(8760));
+        builder.push("), ");
+        builder.push_bind(i32::try_from(self.freshness.min_half_life_hours).unwrap_or(1));
+        builder.push(")::double precision * 3600.0))))) AS _rank_freshness");
+        if let Some(q) = query_text {
+            builder.push(", CASE WHEN sd.search_vector @@ plainto_tsquery(");
+            builder.push_bind(self.language.clone());
+            builder.push("::regconfig, ");
+            builder.push_bind(q.to_string());
+            builder.push(") THEN ts_rank_cd(sd.search_vector, plainto_tsquery(");
+            builder.push_bind(self.language.clone());
+            builder.push("::regconfig, ");
+            builder.push_bind(q.to_string());
+            builder.push("), 32) ELSE 0 END AS _rank_text");
+            builder.push(", COALESCE(similarity(sd.search_text, ");
+            builder.push_bind(q.to_string());
+            builder.push("), 0) AS _rank_fuzzy");
+        } else {
+            builder.push(", 0.0::double precision AS _rank_text");
+            builder.push(", 0.0::double precision AS _rank_fuzzy");
+        }
+
         append_catalog_search_scope(
             &mut builder,
             query,
@@ -2987,20 +3054,42 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
             None,
         );
 
-        let sort_sql = match query.sort {
+        match query.sort {
             CatalogSearchSort::Relevance => {
-                "ORDER BY COALESCE(sd.popularity_score, 0) DESC, cp.published_at DESC"
+                builder.push(" ORDER BY (");
+                builder.push_bind(weight_text);
+                builder.push(" * (COALESCE(_rank_text, 0) + 0.35 * COALESCE(_rank_fuzzy, 0)) + ");
+                builder.push_bind(weight_trust);
+                builder.push(" * COALESCE(sd.trust_score, 0) + ");
+                builder.push_bind(weight_freshness);
+                builder.push(" * COALESCE(_rank_freshness, 0) + ");
+                builder.push_bind(weight_popularity);
+                builder.push(
+                    " * COALESCE(sd.popularity_score, 0)) DESC, cp.published_at DESC NULLS LAST",
+                );
             }
-            CatalogSearchSort::PublishedDesc => "ORDER BY cp.published_at DESC NULLS LAST",
-            CatalogSearchSort::PriceAsc => "ORDER BY COALESCE(cp.min_price_cents, 0) ASC",
-            CatalogSearchSort::PriceDesc => "ORDER BY COALESCE(cp.max_price_cents, 0) DESC",
-            CatalogSearchSort::QualityDesc => "ORDER BY COALESCE(cp.quality_score, 0) DESC",
-            CatalogSearchSort::TrustDesc => "ORDER BY COALESCE(sd.trust_score, 0) DESC",
-            CatalogSearchSort::PopularityDesc => "ORDER BY COALESCE(sd.popularity_score, 0) DESC",
-            CatalogSearchSort::SalesDesc => "ORDER BY COALESCE(sd.sales_score, 0) DESC",
-        };
-        builder.push(" ");
-        builder.push(sort_sql);
+            CatalogSearchSort::PublishedDesc => {
+                builder.push(" ORDER BY cp.published_at DESC NULLS LAST");
+            }
+            CatalogSearchSort::PriceAsc => {
+                builder.push(" ORDER BY COALESCE(cp.min_price_cents, 0) ASC");
+            }
+            CatalogSearchSort::PriceDesc => {
+                builder.push(" ORDER BY COALESCE(cp.max_price_cents, 0) DESC");
+            }
+            CatalogSearchSort::QualityDesc => {
+                builder.push(" ORDER BY COALESCE(cp.quality_score, 0) DESC");
+            }
+            CatalogSearchSort::TrustDesc => {
+                builder.push(" ORDER BY COALESCE(sd.trust_score, 0) DESC");
+            }
+            CatalogSearchSort::PopularityDesc => {
+                builder.push(" ORDER BY COALESCE(sd.popularity_score, 0) DESC");
+            }
+            CatalogSearchSort::SalesDesc => {
+                builder.push(" ORDER BY COALESCE(sd.sales_score, 0) DESC");
+            }
+        }
         builder.push(" LIMIT ");
         builder.push_bind(query.page_size);
         builder.push(" OFFSET ");
@@ -3105,6 +3194,7 @@ struct ListingContext {
     currency: String,
     sample_available: bool,
     preview_available: bool,
+    updated_at: OffsetDateTime,
 }
 
 impl ListingContext {
@@ -3146,6 +3236,9 @@ impl ListingContext {
                 .unwrap_or_else(|_| "CNY".to_string()),
             sample_available: row.try_get("sample_available").unwrap_or(false),
             preview_available: row.try_get("preview_available").unwrap_or(false),
+            updated_at: row
+                .try_get("updated_at")
+                .unwrap_or_else(|_| OffsetDateTime::now_utc()),
         })
     }
 
@@ -3188,6 +3281,54 @@ fn job_type_as_str(job_type: CatalogIndexJobType) -> &'static str {
         CatalogIndexJobType::UnpublishProduct => "unpublish_product",
         CatalogIndexJobType::DeleteProduct => "delete_product",
     }
+}
+
+fn normalize_relevance_weights(
+    weights: &CatalogSearchRelevanceWeightsConfig,
+) -> (f64, f64, f64, f64) {
+    let text = weights.text.max(0.0);
+    let trust = weights.trust.max(0.0);
+    let freshness = weights.freshness.max(0.0);
+    let popularity = weights.popularity.max(0.0);
+    let sum = text + trust + freshness + popularity;
+    if sum <= f64::EPSILON {
+        (0.55, 0.20, 0.15, 0.10)
+    } else {
+        (text / sum, trust / sum, freshness / sum, popularity / sum)
+    }
+}
+
+fn normalize_update_frequency_token(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
+}
+
+fn resolve_freshness_half_life_hours(
+    config: &CatalogSearchFreshnessConfig,
+    update_frequency: Option<&str>,
+) -> u64 {
+    let configured = update_frequency
+        .map(normalize_update_frequency_token)
+        .and_then(|key| {
+            config
+                .half_life_by_update_frequency
+                .iter()
+                .find(|(candidate, _)| normalize_update_frequency_token(candidate) == key)
+                .map(|(_, value)| *value)
+        })
+        .unwrap_or(config.default_half_life_hours);
+    configured.clamp(config.min_half_life_hours, config.max_half_life_hours)
+}
+
+fn compute_freshness_score(
+    freshness_ref_at: OffsetDateTime,
+    half_life_hours: u64,
+    now: OffsetDateTime,
+) -> f64 {
+    let age_seconds = (now - freshness_ref_at).whole_seconds().max(0) as f64;
+    let half_life_seconds = (half_life_hours.max(1) as f64) * 3600.0;
+    (-std::f64::consts::LN_2 * (age_seconds / half_life_seconds))
+        .exp()
+        .clamp(0.0, 1.0)
 }
 
 fn map_db_error(_err: impl std::fmt::Display) -> CatalogError {
@@ -3828,4 +3969,59 @@ fn catalog_tags_cache_key(env: &str, tag_type: Option<&str>) -> String {
 
 fn catalog_seller_cache_key(env: &str, seller_public_slug: &str) -> String {
     format!("hermes:{env}:catalog:seller:{seller_public_slug}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn normalize_relevance_weights_auto_normalizes_to_one() {
+        let weights = CatalogSearchRelevanceWeightsConfig {
+            text: 4.0,
+            trust: 2.0,
+            freshness: 1.0,
+            popularity: 1.0,
+        };
+        let (text, trust, freshness, popularity) = normalize_relevance_weights(&weights);
+        let sum = text + trust + freshness + popularity;
+        assert!((sum - 1.0).abs() < 1e-9);
+        assert!(text > trust);
+    }
+
+    #[test]
+    fn resolve_freshness_half_life_supports_normalized_keys() {
+        let mut by_frequency = HashMap::new();
+        by_frequency.insert("real-time".to_string(), 8);
+        let freshness = CatalogSearchFreshnessConfig {
+            default_half_life_hours: 168,
+            min_half_life_hours: 1,
+            max_half_life_hours: 8760,
+            half_life_by_update_frequency: by_frequency,
+        };
+        assert_eq!(
+            resolve_freshness_half_life_hours(&freshness, Some("REAL_TIME")),
+            8
+        );
+        assert_eq!(
+            resolve_freshness_half_life_hours(&freshness, Some("unknown")),
+            168
+        );
+    }
+
+    #[test]
+    fn compute_freshness_score_is_one_at_reference_time() {
+        let now = OffsetDateTime::now_utc();
+        let score = compute_freshness_score(now, 24, now);
+        assert!((score - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_freshness_score_follows_half_life() {
+        let now = OffsetDateTime::now_utc();
+        let ref_at = now - time::Duration::hours(24);
+        let score = compute_freshness_score(ref_at, 24, now);
+        assert!((score - 0.5).abs() < 0.02);
+    }
 }

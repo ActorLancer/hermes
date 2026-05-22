@@ -4,3 +4,24 @@ postgres_language = "simple"
 trigram_threshold = 0.2
 meilisearch_endpoint = ""
 meilisearch_master_key = ""
+
+[catalog.search.relevance_weights]
+text = 0.55
+trust = 0.20
+freshness = 0.15
+popularity = 0.10
+
+[catalog.search.freshness]
+default_half_life_hours = 168
+min_half_life_hours = 1
+max_half_life_hours = 8760
+
+[catalog.search.freshness.half_life_by_update_frequency]
+realtime = 6
+hourly = 12
+daily = 48
+weekly = 168
+monthly = 720
+quarterly = 2160
+yearly = 8760
+on_demand = 336

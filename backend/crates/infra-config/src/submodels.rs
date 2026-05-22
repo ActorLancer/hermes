@@ -71,12 +71,63 @@ pub struct CatalogCacheConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct CatalogSearchRelevanceWeightsConfig {
+    pub text: f64,
+    pub trust: f64,
+    pub freshness: f64,
+    pub popularity: f64,
+}
+
+impl Default for CatalogSearchRelevanceWeightsConfig {
+    fn default() -> Self {
+        Self {
+            text: 0.55,
+            trust: 0.20,
+            freshness: 0.15,
+            popularity: 0.10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CatalogSearchFreshnessConfig {
+    pub default_half_life_hours: u64,
+    pub min_half_life_hours: u64,
+    pub max_half_life_hours: u64,
+    pub half_life_by_update_frequency: HashMap<String, u64>,
+}
+
+impl Default for CatalogSearchFreshnessConfig {
+    fn default() -> Self {
+        let mut by_frequency = HashMap::new();
+        by_frequency.insert("realtime".to_string(), 6);
+        by_frequency.insert("hourly".to_string(), 12);
+        by_frequency.insert("daily".to_string(), 48);
+        by_frequency.insert("weekly".to_string(), 168);
+        by_frequency.insert("monthly".to_string(), 720);
+        by_frequency.insert("quarterly".to_string(), 2160);
+        by_frequency.insert("yearly".to_string(), 8760);
+        by_frequency.insert("on_demand".to_string(), 336);
+        Self {
+            default_half_life_hours: 168,
+            min_half_life_hours: 1,
+            max_half_life_hours: 8760,
+            half_life_by_update_frequency: by_frequency,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CatalogSearchConfig {
     pub provider: String,
     pub postgres_language: String,
     pub trigram_threshold: f64,
     pub meilisearch_endpoint: String,
     pub meilisearch_master_key: SecretString,
+    #[serde(default)]
+    pub relevance_weights: CatalogSearchRelevanceWeightsConfig,
+    #[serde(default)]
+    pub freshness: CatalogSearchFreshnessConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

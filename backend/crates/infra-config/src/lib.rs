@@ -310,6 +310,60 @@ impl AppConfig {
             .map_err(ConfigError::Build)?
             .set_default("catalog.search.meilisearch_master_key", "")
             .map_err(ConfigError::Build)?
+            .set_default("catalog.search.relevance_weights.text", 0.55)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.relevance_weights.trust", 0.20)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.relevance_weights.freshness", 0.15)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.relevance_weights.popularity", 0.10)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.freshness.default_half_life_hours", 168)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.freshness.min_half_life_hours", 1)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.freshness.max_half_life_hours", 8760)
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.realtime",
+                6,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.hourly",
+                12,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.daily",
+                48,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.weekly",
+                168,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.monthly",
+                720,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.quarterly",
+                2160,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.yearly",
+                8760,
+            )
+            .map_err(ConfigError::Build)?
+            .set_default(
+                "catalog.search.freshness.half_life_by_update_frequency.on_demand",
+                336,
+            )
+            .map_err(ConfigError::Build)?
             .set_default("payment.default_provider", "mock")
             .map_err(ConfigError::Build)?
             .set_default("payment.order_ttl_minutes", 30)
@@ -2066,6 +2120,65 @@ impl AppConfig {
                 field: "catalog.search.meilisearch_endpoint",
                 reason: "is required when provider=meilisearch".to_string(),
             });
+        }
+        let weights = &self.catalog.search.relevance_weights;
+        if weights.text < 0.0
+            || weights.trust < 0.0
+            || weights.freshness < 0.0
+            || weights.popularity < 0.0
+        {
+            return Err(ConfigError::Validation {
+                field: "catalog.search.relevance_weights",
+                reason: "all weights must be non-negative".to_string(),
+            });
+        }
+        if (weights.text + weights.trust + weights.freshness + weights.popularity) <= f64::EPSILON {
+            return Err(ConfigError::Validation {
+                field: "catalog.search.relevance_weights",
+                reason: "at least one weight must be greater than zero".to_string(),
+            });
+        }
+        let freshness = &self.catalog.search.freshness;
+        require_positive_u64(
+            "catalog.search.freshness.default_half_life_hours",
+            freshness.default_half_life_hours,
+        )?;
+        require_positive_u64(
+            "catalog.search.freshness.min_half_life_hours",
+            freshness.min_half_life_hours,
+        )?;
+        require_positive_u64(
+            "catalog.search.freshness.max_half_life_hours",
+            freshness.max_half_life_hours,
+        )?;
+        if freshness.min_half_life_hours > freshness.max_half_life_hours {
+            return Err(ConfigError::Validation {
+                field: "catalog.search.freshness",
+                reason: "min_half_life_hours must be <= max_half_life_hours".to_string(),
+            });
+        }
+        if freshness.default_half_life_hours < freshness.min_half_life_hours
+            || freshness.default_half_life_hours > freshness.max_half_life_hours
+        {
+            return Err(ConfigError::Validation {
+                field: "catalog.search.freshness.default_half_life_hours",
+                reason: "must be within [min_half_life_hours, max_half_life_hours]".to_string(),
+            });
+        }
+        for (key, value) in &freshness.half_life_by_update_frequency {
+            if key.trim().is_empty() {
+                return Err(ConfigError::Validation {
+                    field: "catalog.search.freshness.half_life_by_update_frequency",
+                    reason: "frequency key cannot be empty".to_string(),
+                });
+            }
+            if *value < freshness.min_half_life_hours || *value > freshness.max_half_life_hours {
+                return Err(ConfigError::Validation {
+                    field: "catalog.search.freshness.half_life_by_update_frequency",
+                    reason: "half-life must be within [min_half_life_hours, max_half_life_hours]"
+                        .to_string(),
+                });
+            }
         }
         require_non_empty("payment.default_provider", &self.payment.default_provider)?;
         require_positive_u64("payment.order_ttl_minutes", self.payment.order_ttl_minutes)?;

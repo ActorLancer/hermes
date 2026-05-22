@@ -39,6 +39,7 @@ mod m20260521_000036_fix_chain_merkle_updated_at;
 mod m20260522_000037_add_license_chain_projection_events;
 mod m20260522_000038_phase10_catalog_marketplace;
 mod m20260522_000039_phase10_catalog_me_features;
+mod m20260522_000040_catalog_search_freshness;
 
 pub struct Migrator;
 
@@ -85,6 +86,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260522_000037_add_license_chain_projection_events::Migration),
             Box::new(m20260522_000038_phase10_catalog_marketplace::Migration),
             Box::new(m20260522_000039_phase10_catalog_me_features::Migration),
+            Box::new(m20260522_000040_catalog_search_freshness::Migration),
         ]
     }
 }
