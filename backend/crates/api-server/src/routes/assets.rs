@@ -76,7 +76,7 @@ pub fn seller_assets_router(state: AppState) -> Router<AppState> {
 
 pub fn admin_assets_router(state: AppState) -> Router<AppState> {
     Router::new()
-        .route("/reviews/assets", get(review_queue))
+        .route("/reviews/assets", get(review_queue_alias))
         .route("/assets/review-queue", get(review_queue))
         .route(
             "/assets/{asset_id}/versions/{version_id}/review",
@@ -781,6 +781,27 @@ pub async fn review_queue(
             .await;
     }
     Ok(Json(out))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/reviews/assets",
+    tag = "assets",
+    security(("bearerAuth" = [])),
+    params(
+        ("status" = Option<String>, Query),
+        ("page" = Option<i64>, Query),
+        ("page_size" = Option<i64>, Query),
+        ("filter" = Option<String>, Query)
+    ),
+    responses((status = 200, body = [app_assets::ReviewRecordSummary]))
+)]
+pub async fn review_queue_alias(
+    state: State<AppState>,
+    admin: AdminUser,
+    query: Query<ReviewQueueQuery>,
+) -> Result<Json<Vec<app_assets::ReviewRecordSummary>>, ApiError> {
+    review_queue(state, admin, query).await
 }
 
 #[utoipa::path(
