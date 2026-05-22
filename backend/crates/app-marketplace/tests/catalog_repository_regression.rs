@@ -643,7 +643,7 @@ async fn metrics_last_viewed_and_click_are_updated_realtime_after_public_activit
         "search impression should update last_viewed_at immediately"
     );
     assert!(
-        after_search_view_count >= before_view_count + 1,
+        after_search_view_count > before_view_count,
         "view_count should increase after search impressions"
     );
     assert_eq!(
@@ -685,11 +685,11 @@ async fn metrics_last_viewed_and_click_are_updated_realtime_after_public_activit
         "detail view should keep last_viewed_at monotonic"
     );
     assert!(
-        after_detail_view_count >= after_search_view_count + 1,
+        after_detail_view_count > after_search_view_count,
         "detail impression should increase view_count"
     );
     assert!(
-        after_detail_click_count >= after_search_click_count + 1,
+        after_detail_click_count > after_search_click_count,
         "detail view should increase click_count"
     );
 }
