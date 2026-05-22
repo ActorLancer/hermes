@@ -1,0 +1,21 @@
+[catalog]
+default_page_size = 20
+max_page_size = 100
+enable_impressions = true
+enable_click_tracking = true
+
+[catalog.cache]
+product_detail_ttl_seconds = 600
+search_ttl_seconds = 120
+facets_ttl_seconds = 300
+categories_ttl_seconds = 1800
+tags_ttl_seconds = 1800
+seller_ttl_seconds = 600
+trending_ttl_seconds = 600
+
+[catalog.indexer]
+enabled = true
+lock_seconds = 60
+worker_id_prefix = "catalog-indexer"
+max_attempts = 10
+batch_size = 100

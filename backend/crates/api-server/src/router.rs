@@ -16,6 +16,10 @@ use crate::{
         },
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
+        catalog::{
+            admin_catalog_router, public_catalog_router, purchase_intent_router,
+            seller_catalog_router,
+        },
         chain::{admin_chain_router, buyer_chain_router, public_chain_router},
         health::{live, ready},
         licenses::{admin_license_router, buyer_license_router, seller_license_router},
@@ -85,6 +89,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/auth", auth_router(state.clone()))
         .nest("/api/v1/seller", seller_assets_router(state.clone()))
         .nest("/api/v1/seller", seller_listings_router(state.clone()))
+        .nest("/api/v1/seller", seller_catalog_router(state.clone()))
         .nest("/api/v1/seller", seller_license_router(state.clone()))
         .nest("/api/v1/admin", admin_assets_router(state.clone()))
         .nest("/api/v1/admin", admin_listings_router(state.clone()))
@@ -93,7 +98,9 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", buyer_license_router(state.clone()))
         .nest("/api/v1", review_assets_router(state.clone()))
         .nest("/api/v1", public_listings_router(state.clone()))
+        .nest("/api/v1/public", public_catalog_router(state.clone()))
         .nest("/api/v1/public", public_assets_router(state.clone()))
+        .nest("/api/v1", purchase_intent_router(state.clone()))
         .nest("/api/v1", public_chain_router(state.clone()))
         .nest("/api/v1", buyer_chain_router(state.clone()))
         .nest("/api/v1", notification_router(state.clone()))
@@ -102,6 +109,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .nest("/api/v1/admin", admin_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_chain_router(state.clone()))
+        .nest("/api/v1/admin", admin_catalog_router(state.clone()))
         .nest("/api/v1/admin", admin_order_payment_router(state.clone()))
         .merge(SwaggerUi::new("/swagger-ui").url("/openapi.json", api_doc))
         // Axum applies layers inside-out, so this order yields:

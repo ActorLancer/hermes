@@ -7,6 +7,9 @@ use uuid::Uuid;
 
 pub use domain_marketplace::*;
 
+mod catalog;
+pub use catalog::*;
+
 #[derive(Clone)]
 pub struct MarketplaceService {
     pub repo: Arc<dyn AssetRepository>,

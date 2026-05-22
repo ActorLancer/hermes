@@ -4,6 +4,8 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+mod catalog;
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "listing_status", rename_all = "snake_case")]
@@ -239,3 +241,5 @@ pub struct SalesPlanVersionSummary {
     pub created_by: Uuid,
     pub created_at: OffsetDateTime,
 }
+
+pub use catalog::*;

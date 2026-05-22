@@ -9,6 +9,7 @@ app-assets = { path = "../app-assets" }
 app-auth = { path = "../app-auth" }
 app-payment = { path = "../app-payment" }
 app-license = { path = "../app-license" }
+app-marketplace = { path = "../app-marketplace" }
 infra-config = { path = "../infra-config" }
 infra-db = { path = "../infra-db" }
 infra-nats = { path = "../infra-nats" }

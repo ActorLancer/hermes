@@ -1,0 +1,6 @@
+[catalog.search]
+provider = "postgres"
+postgres_language = "simple"
+trigram_threshold = 0.2
+meilisearch_endpoint = ""
+meilisearch_master_key = ""

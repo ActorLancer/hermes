@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod auth;
 pub mod authz;
+pub mod catalog;
 pub mod chain;
 pub mod health;
 pub mod licenses;

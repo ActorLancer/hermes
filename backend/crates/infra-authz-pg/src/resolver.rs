@@ -30,6 +30,7 @@ impl ResourceResolver for DatabaseResourceResolver {
             ResourceKind::Revenue => self.resolve_revenue(resource_id).await,
             ResourceKind::AssetFile => self.resolve_asset_file(resource_id).await,
             ResourceKind::QualityProfile => self.resolve_quality_profile(resource_id).await,
+            ResourceKind::Catalog => self.resolve_catalog_product(resource_id).await,
             ResourceKind::License => self.resolve_license(resource_id).await,
             ResourceKind::AccessGrant => self.resolve_access_grant(resource_id).await,
             ResourceKind::LicenseToken => self.resolve_license_token(resource_id).await,
@@ -166,6 +167,39 @@ impl DatabaseResourceResolver {
             status: Some(status),
             sensitivity: ResourceSensitivity::PrivateMetadata,
             metadata: serde_json::json!({}),
+        })
+    }
+
+    async fn resolve_catalog_product(&self, id: Uuid) -> Result<ResourceContext, AuthzError> {
+        let row = sqlx::query(
+            r#"
+            SELECT seller_id, status, visibility
+            FROM catalog_products
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthzError::RepositoryError(e.to_string()))?;
+
+        let row = row.ok_or(AuthzError::ResourceNotFoundOrHidden)?;
+        let owner_user_id: Uuid = row.get("seller_id");
+        let status: String = row.get("status");
+        let visibility: String = row.get("visibility");
+        let sensitivity = if visibility == "public" {
+            ResourceSensitivity::PublicMetadata
+        } else {
+            ResourceSensitivity::PrivateMetadata
+        };
+
+        Ok(ResourceContext {
+            kind: ResourceKind::Catalog,
+            id: Some(id),
+            owner_user_id: Some(owner_user_id),
+            status: Some(status),
+            sensitivity,
+            metadata: serde_json::json!({ "visibility": visibility }),
         })
     }
 

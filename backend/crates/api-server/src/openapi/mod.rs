@@ -11,6 +11,7 @@ use utoipa::OpenApi;
 mod assets;
 mod auth;
 mod authz;
+mod catalog;
 mod chain;
 mod health;
 mod licenses;
@@ -21,6 +22,7 @@ mod orders;
 pub use assets::AssetsApiDoc;
 pub use auth::AuthApiDoc;
 pub use authz::AuthzApiDoc;
+pub use catalog::CatalogApiDoc;
 pub use chain::ChainApiDoc;
 pub use health::HealthApiDoc;
 pub use licenses::LicensesApiDoc;
@@ -44,6 +46,7 @@ pub fn get_api_docs_registry() -> ApiDocRegistry {
             &HealthApiDoc,
             &AuthApiDoc,
             &AuthzApiDoc,
+            &CatalogApiDoc,
             &ChainApiDoc,
             &AssetsApiDoc,
             &LicensesApiDoc,
@@ -58,6 +61,7 @@ pub fn merged_openapi() -> utoipa::openapi::OpenApi {
     let mut merged = HealthApiDoc::openapi();
     merged.merge(AuthApiDoc::openapi());
     merged.merge(AuthzApiDoc::openapi());
+    merged.merge(CatalogApiDoc::openapi());
     merged.merge(ChainApiDoc::openapi());
     merged.merge(AssetsApiDoc::openapi());
     merged.merge(LicensesApiDoc::openapi());

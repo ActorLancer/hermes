@@ -4,8 +4,20 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 app-assets = { path = "../app-assets" }
+app-outbox = { path = "../app-outbox" }
+async-trait.workspace = true
+infra-config = { path = "../infra-config" }
+infra-redis = { path = "../infra-redis" }
+infra-outbox-pg = { path = "../infra-outbox-pg" }
+serde.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
 domain-marketplace = { path = "../domain-marketplace" }
 rust_decimal.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+tracing.workspace = true

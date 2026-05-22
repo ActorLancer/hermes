@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub mail: MailConfig,
     pub captcha: CaptchaConfig,
     pub authz: AuthzConfig,
+    pub catalog: CatalogConfig,
     pub payment: PaymentConfig,
     pub license: LicenseConfig,
     pub delivery: DeliveryConfig,
@@ -266,6 +267,48 @@ impl AppConfig {
             .set_default("authz.audit_deny_enabled", true)
             .map_err(ConfigError::Build)?
             .set_default("authz.audit_admin_action_enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.default_page_size", 20)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.max_page_size", 100)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.enable_impressions", true)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.enable_click_tracking", true)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.indexer.enabled", true)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.indexer.lock_seconds", 60)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.indexer.worker_id_prefix", "catalog-indexer")
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.indexer.max_attempts", 10)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.indexer.batch_size", 100)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.product_detail_ttl_seconds", 600)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.search_ttl_seconds", 120)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.facets_ttl_seconds", 300)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.categories_ttl_seconds", 1800)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.tags_ttl_seconds", 1800)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.seller_ttl_seconds", 600)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.cache.trending_ttl_seconds", 600)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.provider", "postgres")
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.postgres_language", "simple")
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.trigram_threshold", 0.2)
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.meilisearch_endpoint", "")
+            .map_err(ConfigError::Build)?
+            .set_default("catalog.search.meilisearch_master_key", "")
             .map_err(ConfigError::Build)?
             .set_default("payment.default_provider", "mock")
             .map_err(ConfigError::Build)?
@@ -1955,6 +1998,75 @@ impl AppConfig {
             "authz.decision_cache_ttl_seconds",
             self.authz.decision_cache_ttl_seconds,
         )?;
+        require_positive_u64("catalog.default_page_size", self.catalog.default_page_size)?;
+        require_positive_u64("catalog.max_page_size", self.catalog.max_page_size)?;
+        require_positive_u64(
+            "catalog.indexer.lock_seconds",
+            self.catalog.indexer.lock_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.indexer.max_attempts",
+            self.catalog.indexer.max_attempts,
+        )?;
+        require_positive_u64(
+            "catalog.indexer.batch_size",
+            self.catalog.indexer.batch_size,
+        )?;
+        require_positive_u64(
+            "catalog.cache.product_detail_ttl_seconds",
+            self.catalog.cache.product_detail_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.cache.search_ttl_seconds",
+            self.catalog.cache.search_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.cache.facets_ttl_seconds",
+            self.catalog.cache.facets_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.cache.categories_ttl_seconds",
+            self.catalog.cache.categories_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.cache.tags_ttl_seconds",
+            self.catalog.cache.tags_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.cache.seller_ttl_seconds",
+            self.catalog.cache.seller_ttl_seconds,
+        )?;
+        require_positive_u64(
+            "catalog.cache.trending_ttl_seconds",
+            self.catalog.cache.trending_ttl_seconds,
+        )?;
+        require_non_empty(
+            "catalog.indexer.worker_id_prefix",
+            &self.catalog.indexer.worker_id_prefix,
+        )?;
+        require_non_empty("catalog.search.provider", &self.catalog.search.provider)?;
+        require_non_empty(
+            "catalog.search.postgres_language",
+            &self.catalog.search.postgres_language,
+        )?;
+        if !(0.0..=1.0).contains(&self.catalog.search.trigram_threshold) {
+            return Err(ConfigError::Validation {
+                field: "catalog.search.trigram_threshold",
+                reason: "must be between 0 and 1".to_string(),
+            });
+        }
+        if self
+            .catalog
+            .search
+            .provider
+            .eq_ignore_ascii_case("meilisearch")
+            && self.catalog.search.meilisearch_endpoint.trim().is_empty()
+        {
+            return Err(ConfigError::Validation {
+                field: "catalog.search.meilisearch_endpoint",
+                reason: "is required when provider=meilisearch".to_string(),
+            });
+        }
         require_non_empty("payment.default_provider", &self.payment.default_provider)?;
         require_positive_u64("payment.order_ttl_minutes", self.payment.order_ttl_minutes)?;
         require_positive_u64(

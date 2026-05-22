@@ -49,6 +49,13 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.email.>"),
         format!("hermes.{env}.audit.>"),
         format!("hermes.{env}.chain.>"),
+        format!("hermes.{env}.asset.review.>"),
+        format!("hermes.{env}.asset.version.>"),
+        format!("hermes.{env}.listing.>"),
+        format!("hermes.{env}.sales_plan.>"),
+        format!("hermes.{env}.seller.profile.>"),
+        format!("hermes.{env}.delivery.>"),
+        format!("hermes.{env}.api.call.>"),
         format!("hermes.{env}.quality.>"),
         format!("hermes.{env}.file.>"),
         format!("hermes.{env}.authz.>"),
@@ -57,6 +64,7 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.license.>"),
         format!("hermes.{env}.access_grant.>"),
         format!("hermes.{env}.license_token.>"),
+        format!("hermes.{env}.catalog.>"),
     ]
 }
 

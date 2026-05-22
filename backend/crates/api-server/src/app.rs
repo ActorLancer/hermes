@@ -6,7 +6,7 @@ use app_assets::AssetService;
 use app_auth::Mailer;
 use app_authz::DefaultAuthorizationService;
 use app_license::LicenseService;
-use app_marketplace::MarketplaceService;
+use app_marketplace::{CatalogService, MarketplaceService};
 use app_payment::PaymentService;
 use axum::serve;
 use infra_auth::{
@@ -219,6 +219,12 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let marketplace_service = MarketplaceService {
         repo: Arc::new(repos.clone()),
     };
+    let catalog_service = CatalogService::new(
+        sqlx_pool.clone(),
+        Some(Arc::new(redis.clone())),
+        config.catalog.clone(),
+        config.nats.environment.clone(),
+    );
     let payment_service = PaymentService {
         pool: sqlx_pool.clone(),
         redis: Some(redis.clone()),
@@ -235,6 +241,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let state = AppState::new(config.clone(), db, Some(redis), auth_service, authz_service)
         .with_asset_service(asset_service)
         .with_marketplace_service(marketplace_service)
+        .with_catalog_service(catalog_service)
         .with_payment_service(payment_service)
         .with_license_service(license_service);
 

@@ -60,6 +60,46 @@ pub struct RedisConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CatalogCacheConfig {
+    pub product_detail_ttl_seconds: u64,
+    pub search_ttl_seconds: u64,
+    pub facets_ttl_seconds: u64,
+    pub categories_ttl_seconds: u64,
+    pub tags_ttl_seconds: u64,
+    pub seller_ttl_seconds: u64,
+    pub trending_ttl_seconds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CatalogSearchConfig {
+    pub provider: String,
+    pub postgres_language: String,
+    pub trigram_threshold: f64,
+    pub meilisearch_endpoint: String,
+    pub meilisearch_master_key: SecretString,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CatalogIndexerConfig {
+    pub enabled: bool,
+    pub lock_seconds: u64,
+    pub worker_id_prefix: String,
+    pub max_attempts: u64,
+    pub batch_size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CatalogConfig {
+    pub default_page_size: u64,
+    pub max_page_size: u64,
+    pub enable_impressions: bool,
+    pub enable_click_tracking: bool,
+    pub indexer: CatalogIndexerConfig,
+    pub cache: CatalogCacheConfig,
+    pub search: CatalogSearchConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct NatsConfig {
     pub url: String,
     pub host_port: u16,

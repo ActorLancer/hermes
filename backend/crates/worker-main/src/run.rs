@@ -48,6 +48,7 @@ use crate::{
     assets_handler::{DataAssetFileUploadedHandler, PiiRuntime},
     audit_handler::AuditAppendHandler,
     authz_handler::AuthzCacheInvalidationHandler,
+    catalog_handler::CatalogIndexerHandler,
     license_handler::LicenseIssuerHandler,
     metering::{MeteringEvent, MeteringExporter, NoopMeteringExporter, OpenMeterExporter},
     quota_reconcile::run_quota_reconcile_scheduler,
@@ -59,6 +60,7 @@ use anyhow::Context;
 use app_assets::ObjectStorage;
 use app_auth::Mailer;
 use app_license::LicenseService;
+use app_marketplace::CatalogService;
 use app_payment::PaymentService;
 use app_worker::{
     ConsumerRuntimeConfig, FileScanRequestedHandler, HandlerRegistry, JS_ADVISORY_SUBJECT,
@@ -245,6 +247,17 @@ pub async fn run_embedded(
         .await
         .context("worker mail health check failed")?;
 
+    let worker_redis_state = connect_redis(&config.redis)
+        .await
+        .context("worker redis init failed")?
+        .map(Arc::new);
+    let catalog_service = Arc::new(CatalogService::new(
+        pool.clone(),
+        worker_redis_state.clone(),
+        config.catalog.clone(),
+        env.clone(),
+    ));
+
     let mut registry = build_handler_registry_state(
         pool.clone(),
         env.clone(),
@@ -262,10 +275,8 @@ pub async fn run_embedded(
         },
         config.lakehouse.staging_bucket.clone(),
         Arc::new(mailer) as Arc<dyn Mailer>,
-        connect_redis(&config.redis)
-            .await
-            .context("worker redis init failed")?
-            .map(Arc::new),
+        worker_redis_state,
+        catalog_service,
     )?;
 
     if let Some(redis) = &registry.redis_state {
@@ -462,6 +473,14 @@ pub async fn run_embedded(
             && let Err(e) = license_service.process_expired_licenses_once(100).await
         {
             error!(error=?e, "license expiry worker iteration failed");
+        }
+
+        if role.includes_consumer()
+            && config.worker.enabled
+            && config.catalog.indexer.enabled
+            && let Err(e) = registry.catalog_service.process_index_jobs_once().await
+        {
+            error!(error=?e, "catalog indexer iteration failed");
         }
 
         if role.includes_dlq() && config.dlq_watcher.enabled {
@@ -748,6 +767,7 @@ struct HandlerRegistryState {
     email_dispatcher: Option<EmailOutboxDispatcher>,
     redis_state: Option<Arc<infra_redis::RedisState>>,
     license_service: Option<Arc<LicenseService>>,
+    catalog_service: Arc<CatalogService>,
 }
 
 impl std::ops::Deref for HandlerRegistryState {
@@ -779,6 +799,7 @@ fn build_handler_registry_state(
     staging_bucket: String,
     mailer: Arc<dyn Mailer>,
     redis_state: Option<Arc<infra_redis::RedisState>>,
+    catalog_service: Arc<CatalogService>,
 ) -> anyhow::Result<HandlerRegistryState> {
     if chain_anchor_config.enabled && chain_anchor_config.register_in_worker_main {
         anyhow::bail!(
@@ -838,11 +859,17 @@ fn build_handler_registry_state(
             staging_bucket,
         )))
         .map_err(anyhow::Error::msg)?;
+    registry
+        .register(Arc::new(CatalogIndexerHandler::new(
+            catalog_service.clone(),
+        )))
+        .map_err(anyhow::Error::msg)?;
     Ok(HandlerRegistryState {
         registry,
         email_dispatcher: Some(email_dispatcher),
         redis_state,
         license_service: Some(license_service),
+        catalog_service,
     })
 }
 
@@ -851,9 +878,14 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.email.>"),
         format!("hermes.{env}.asset.review.>"),
         format!("hermes.{env}.asset.version.>"),
+        format!("hermes.{env}.listing.>"),
+        format!("hermes.{env}.sales_plan.>"),
+        format!("hermes.{env}.seller.profile.>"),
         format!("hermes.{env}.audit.>"),
         format!("hermes.{env}.chain.>"),
         format!("hermes.{env}.download.>"),
+        format!("hermes.{env}.delivery.>"),
+        format!("hermes.{env}.api.call.>"),
         format!("hermes.{env}.usage.>"),
         format!("hermes.{env}.quality.>"),
         format!("hermes.{env}.file.>"),
@@ -864,6 +896,7 @@ fn default_event_subjects(env: &str) -> Vec<String> {
         format!("hermes.{env}.access_grant.>"),
         format!("hermes.{env}.license_token.>"),
         format!("hermes.{env}.gateway.>"),
+        format!("hermes.{env}.catalog.>"),
     ]
 }
 
@@ -885,10 +918,38 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
         },
         ConsumerSpec {
             stream: stream.to_string(),
+            durable_name: "asset-version-worker".to_string(),
+            filter_subject: format!("hermes.{env}.asset.version.>"),
+            max_deliver: 5,
+            ack_wait: Duration::from_secs(60),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
             durable_name: "audit-worker".to_string(),
             filter_subject: format!("hermes.{env}.audit.>"),
             max_deliver: 5,
             ack_wait: Duration::from_secs(30),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "listing-worker".to_string(),
+            filter_subject: format!("hermes.{env}.listing.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "sales-plan-worker".to_string(),
+            filter_subject: format!("hermes.{env}.sales_plan.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "seller-profile-worker".to_string(),
+            filter_subject: format!("hermes.{env}.seller.profile.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
         },
         ConsumerSpec {
             stream: stream.to_string(),
@@ -941,6 +1002,20 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
         },
         ConsumerSpec {
             stream: stream.to_string(),
+            durable_name: "delivery-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.delivery.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "api-call-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.api.call.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
             durable_name: "usage-events-worker".to_string(),
             filter_subject: format!("hermes.{env}.usage.>"),
             max_deliver: 10,
@@ -957,6 +1032,13 @@ fn default_consumers(env: &str, stream: &str) -> Vec<ConsumerSpec> {
             stream: stream.to_string(),
             durable_name: "gateway-events-worker".to_string(),
             filter_subject: format!("hermes.{env}.gateway.>"),
+            max_deliver: 10,
+            ack_wait: Duration::from_secs(120),
+        },
+        ConsumerSpec {
+            stream: stream.to_string(),
+            durable_name: "catalog-events-worker".to_string(),
+            filter_subject: format!("hermes.{env}.catalog.>"),
             max_deliver: 10,
             ack_wait: Duration::from_secs(120),
         },
@@ -1105,11 +1187,11 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let subjects = default_event_subjects(env);
-        assert_eq!(subjects.len(), 16);
+        assert_eq!(subjects.len(), 22);
         assert!(subjects.iter().all(|s| s.starts_with("hermes.itest.")));
 
         let consumers = default_consumers(env, stream);
-        assert_eq!(consumers.len(), 13);
+        assert_eq!(consumers.len(), 20);
         assert!(
             consumers
                 .iter()
@@ -1123,6 +1205,7 @@ mod tests {
         assert!(names.contains("usage-events-worker"));
         assert!(names.contains("license-token-events-worker"));
         assert!(names.contains("gateway-events-worker"));
+        assert!(names.contains("catalog-events-worker"));
     }
 
     #[test]
@@ -1130,13 +1213,14 @@ mod tests {
         let env = "itest";
         let stream = "HERMES_EVENTS";
         let selected = select_consumer_names(WorkerRole::Consumer, None, env, stream);
-        assert_eq!(selected.len(), 13);
+        assert_eq!(selected.len(), 20);
         assert!(selected.contains(&"license-events-worker".to_string()));
         assert!(selected.contains(&"access-grant-events-worker".to_string()));
         assert!(selected.contains(&"download-events-worker".to_string()));
         assert!(selected.contains(&"usage-events-worker".to_string()));
         assert!(selected.contains(&"license-token-events-worker".to_string()));
         assert!(selected.contains(&"gateway-events-worker".to_string()));
+        assert!(selected.contains(&"catalog-events-worker".to_string()));
     }
 
     #[test]

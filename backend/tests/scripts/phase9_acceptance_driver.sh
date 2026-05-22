@@ -121,6 +121,8 @@ run_step "17_phase9_contract_cache_checks" "cd '$SCRIPT_DIR' && set -a && source
 run_step "18_phase9_worker_chain_runtime_e2e" "cd '$SCRIPT_DIR' && LOG_OUTPUT=stdout ENABLE_FILE_LOGS=0 CARGO_TARGET_DIR='$PHASE9_CARGO_TARGET_DIR' bash ./phase9_worker_chain_runtime_e2e.sh"
 run_step "19_phase9_chain_privacy_attack_checks" "cd '$SCRIPT_DIR' && bash ./phase9_chain_privacy_attack_checks.sh"
 run_step "20_workspace_check" "cd '$ROOT_DIR' && cargo check --workspace"
+run_step "21_phase10_catalog_full_chain_e2e" "cd '$SCRIPT_DIR' && bash ./phase10_catalog_full_chain_e2e.sh"
+run_step "22_phase10_catalog_cache_audit" "cd '$SCRIPT_DIR' && bash ./phase10_catalog_cache_audit.sh"
 
 {
   echo
