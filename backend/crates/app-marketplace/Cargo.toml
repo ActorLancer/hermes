@@ -21,3 +21,13 @@ rust_decimal.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+app-assets = { path = "../app-assets" }
+app-auth = { path = "../app-auth" }
+domain-user = { path = "../domain-user" }
+infra-config = { path = "../infra-config" }
+infra-db = { path = "../infra-db" }
+infra-persistence = { path = "../infra-persistence" }
+serial_test = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

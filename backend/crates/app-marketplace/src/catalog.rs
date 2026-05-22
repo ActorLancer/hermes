@@ -139,8 +139,59 @@ impl CatalogError {
     }
 }
 
+fn validate_purchase_intent_static_checks(
+    product: &CatalogProductCard,
+    plan: &SalesPlanSummary,
+    buyer_id: Uuid,
+    quantity: i32,
+) -> CatalogResult<()> {
+    if product.public_slug.trim().is_empty() {
+        return Err(CatalogError::PublicProductNotFound);
+    }
+    if plan.status != SalesPlanStatus::Active {
+        return Err(CatalogError::PurchaseSalesPlanInactive);
+    }
+    if buyer_id == product.seller_id {
+        return Err(CatalogError::PurchaseSelfForbidden);
+    }
+    if quantity < plan.min_purchase_quantity {
+        return Err(CatalogError::PurchaseQuantityBelowMin);
+    }
+    if let Some(max) = plan.max_purchase_quantity
+        && quantity > max
+    {
+        return Err(CatalogError::PurchaseQuantityExceedsMax);
+    }
+    Ok(())
+}
+
+fn is_purchase_email_verified(verified_at: OffsetDateTime) -> bool {
+    verified_at > OffsetDateTime::UNIX_EPOCH
+}
+
 const MAX_PREVIEW_FIELDS: usize = 200;
 const MAX_SEARCH_DATA_FIELDS: usize = 128;
+const CLAIM_INDEX_JOBS_SQL: &str = r#"
+            WITH picked AS (
+                SELECT id
+                  FROM catalog_index_jobs
+                 WHERE status IN ('pending','failed')
+                   AND scheduled_at <= NOW()
+                   AND attempts < max_attempts
+                 ORDER BY priority ASC, scheduled_at ASC, created_at ASC
+                 LIMIT $1
+                 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE catalog_index_jobs j
+               SET status = 'locked',
+                   locked_by = $2,
+                   locked_until = NOW() + ($3::text || ' seconds')::interval,
+                   attempts = attempts + 1,
+                   updated_at = NOW()
+              FROM picked
+             WHERE j.id = picked.id
+            RETURNING j.*
+            "#;
 
 impl CatalogService {
     pub fn new(
@@ -1194,10 +1245,12 @@ impl CatalogService {
     ) -> CatalogResult<CatalogIndexJobSummary> {
         let status = "pending".to_string();
         let job_type_str = job_type_as_str(job_type).to_string();
-        let source_key = format!("{source_type}:{source_id}:{job_type_str}");
-        let idempotency_key = format!(
-            "{:x}",
-            Sha256::digest(format!("{source_key}:{reason}:{:?}", product_id).as_bytes())
+        let idempotency_key = build_catalog_index_job_idempotency_key(
+            product_id,
+            &source_type,
+            source_id,
+            &job_type_str,
+            reason,
         );
         let row = sqlx::query(
             r#"
@@ -1328,15 +1381,7 @@ impl CatalogService {
             seller_profile.status == "active",
             listing.visibility == "public",
         );
-        let status = if public {
-            CatalogProductStatus::Published
-        } else if listing.status == "archived" {
-            CatalogProductStatus::Archived
-        } else if listing.status == "force_unlisted" {
-            CatalogProductStatus::Suspended
-        } else {
-            CatalogProductStatus::Hidden
-        };
+        let status = derive_catalog_product_status(public, &listing.status);
         let slug = if product.public_slug.trim().is_empty() {
             Self::public_catalog_slug(&listing.title, &seller_profile.public_slug, product.id)
         } else {
@@ -1403,14 +1448,7 @@ impl CatalogService {
         .bind(listing.description.clone())
         .bind(&listing.summary)
         .bind(listing.description.clone())
-        .bind(match status {
-            CatalogProductStatus::Draft => "draft",
-            CatalogProductStatus::Indexing => "indexing",
-            CatalogProductStatus::Published => "published",
-            CatalogProductStatus::Hidden => "hidden",
-            CatalogProductStatus::Suspended => "suspended",
-            CatalogProductStatus::Archived => "archived",
-        })
+        .bind(catalog_product_status_as_str(status))
         .bind(if public { "public" } else { "private" })
         .bind(
             listing
@@ -2085,35 +2123,13 @@ impl CatalogService {
     }
 
     async fn claim_index_jobs(&self, batch_size: i64) -> CatalogResult<Vec<PgRow>> {
-        let rows = sqlx::query(
-            r#"
-            WITH picked AS (
-                SELECT id
-                  FROM catalog_index_jobs
-                 WHERE status IN ('pending','failed')
-                   AND scheduled_at <= NOW()
-                   AND attempts < max_attempts
-                 ORDER BY priority ASC, scheduled_at ASC, created_at ASC
-                 LIMIT $1
-                 FOR UPDATE SKIP LOCKED
-            )
-            UPDATE catalog_index_jobs j
-               SET status = 'locked',
-                   locked_by = $2,
-                   locked_until = NOW() + ($3::text || ' seconds')::interval,
-                   attempts = attempts + 1,
-                   updated_at = NOW()
-              FROM picked
-             WHERE j.id = picked.id
-            RETURNING j.*
-            "#,
-        )
-        .bind(batch_size)
-        .bind(format!("{}-worker", self.config.indexer.worker_id_prefix))
-        .bind(self.config.indexer.lock_seconds as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_db_error)?;
+        let rows = sqlx::query(CLAIM_INDEX_JOBS_SQL)
+            .bind(batch_size)
+            .bind(format!("{}-worker", self.config.indexer.worker_id_prefix))
+            .bind(self.config.indexer.lock_seconds as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_db_error)?;
         Ok(rows)
     }
 
@@ -3009,15 +3025,7 @@ impl CatalogService {
         buyer_id: Uuid,
         quantity: i32,
     ) -> CatalogResult<()> {
-        if product.public_slug.trim().is_empty() {
-            return Err(CatalogError::PublicProductNotFound);
-        }
-        if plan.status != SalesPlanStatus::Active {
-            return Err(CatalogError::PurchaseSalesPlanInactive);
-        }
-        if buyer_id == product.seller_id {
-            return Err(CatalogError::PurchaseSelfForbidden);
-        }
+        validate_purchase_intent_static_checks(product, plan, buyer_id, quantity)?;
         let buyer_row =
             sqlx::query("SELECT status, email_verified_at FROM users WHERE id = $1 LIMIT 1")
                 .bind(buyer_id)
@@ -3034,7 +3042,7 @@ impl CatalogService {
             row.try_get::<Option<OffsetDateTime>, _>("email_verified_at")
                 .ok()
                 .flatten()
-                .is_some_and(|verified_at| verified_at > OffsetDateTime::UNIX_EPOCH)
+                .is_some_and(is_purchase_email_verified)
         });
         if !buyer_email_verified {
             return Err(CatalogError::PurchaseBuyerEmailNotVerified);
@@ -3061,14 +3069,6 @@ impl CatalogService {
             .unwrap_or(false);
         if !seller_active {
             return Err(CatalogError::PurchaseSellerSuspended);
-        }
-        if quantity < plan.min_purchase_quantity {
-            return Err(CatalogError::PurchaseQuantityBelowMin);
-        }
-        if let Some(max) = plan.max_purchase_quantity
-            && quantity > max
-        {
-            return Err(CatalogError::PurchaseQuantityExceedsMax);
         }
         Ok(())
     }
@@ -3465,6 +3465,43 @@ fn job_type_as_str(job_type: CatalogIndexJobType) -> &'static str {
         CatalogIndexJobType::UnpublishProduct => "unpublish_product",
         CatalogIndexJobType::DeleteProduct => "delete_product",
     }
+}
+
+fn derive_catalog_product_status(public: bool, listing_status: &str) -> CatalogProductStatus {
+    if public {
+        CatalogProductStatus::Published
+    } else if listing_status == "archived" {
+        CatalogProductStatus::Archived
+    } else if listing_status == "force_unlisted" {
+        CatalogProductStatus::Suspended
+    } else {
+        CatalogProductStatus::Hidden
+    }
+}
+
+fn catalog_product_status_as_str(status: CatalogProductStatus) -> &'static str {
+    match status {
+        CatalogProductStatus::Draft => "draft",
+        CatalogProductStatus::Indexing => "indexing",
+        CatalogProductStatus::Published => "published",
+        CatalogProductStatus::Hidden => "hidden",
+        CatalogProductStatus::Suspended => "suspended",
+        CatalogProductStatus::Archived => "archived",
+    }
+}
+
+fn build_catalog_index_job_idempotency_key(
+    product_id: Option<Uuid>,
+    source_type: &str,
+    source_id: Uuid,
+    job_type_str: &str,
+    reason: &str,
+) -> String {
+    let source_key = format!("{source_type}:{source_id}:{job_type_str}");
+    format!(
+        "{:x}",
+        Sha256::digest(format!("{source_key}:{reason}:{:?}", product_id).as_bytes())
+    )
 }
 
 fn normalize_relevance_weights(
@@ -4176,7 +4213,339 @@ fn catalog_seller_cache_key(env: &str, seller_public_slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BillingModel, DeliveryMode, LicenseScope};
     use std::collections::HashMap;
+    use time::Duration;
+
+    fn sample_product_card(public_slug: &str, seller_id: Uuid) -> CatalogProductCard {
+        CatalogProductCard {
+            id: Uuid::now_v7(),
+            listing_id: Uuid::now_v7(),
+            public_slug: public_slug.to_string(),
+            title: "sample".to_string(),
+            subtitle: None,
+            summary: "summary".to_string(),
+            description: None,
+            seller_id,
+            seller_public_slug: Some("seller-a".to_string()),
+            seller_display_name: Some("Seller A".to_string()),
+            asset_id: Uuid::now_v7(),
+            asset_version_id: Some(Uuid::now_v7()),
+            category_ids: vec![],
+            tag_slugs: vec![],
+            delivery_modes: vec!["download".to_string()],
+            data_domain: Some("finance".to_string()),
+            data_region: Some("cn".to_string()),
+            data_update_frequency: Some("daily".to_string()),
+            quality_score: Some(0.9),
+            quality_grade: Some("A".to_string()),
+            chain_verified: true,
+            sample_available: true,
+            preview_available: true,
+            min_price_cents: Some(100),
+            max_price_cents: Some(200),
+            currency: "CNY".to_string(),
+            sales_plan_count: 1,
+            popularity_score: 0.1,
+            sales_score: 0.1,
+            trust_score: 0.1,
+            published_at: Some(OffsetDateTime::now_utc()),
+        }
+    }
+
+    fn sample_sales_plan(status: SalesPlanStatus, min: i32, max: Option<i32>) -> SalesPlanSummary {
+        SalesPlanSummary {
+            id: Uuid::now_v7(),
+            listing_id: Uuid::now_v7(),
+            seller_id: Uuid::now_v7(),
+            asset_id: Uuid::now_v7(),
+            asset_version_id: Uuid::now_v7(),
+            name: "standard".to_string(),
+            description: None,
+            status,
+            billing_model: BillingModel::OneTime,
+            license_scope: LicenseScope::DownloadOnce,
+            delivery_mode: DeliveryMode::Download,
+            currency: "CNY".to_string(),
+            price_amount: "99.00".to_string(),
+            valid_days: Some(30),
+            download_limit: Some(1),
+            api_call_limit: Some(0),
+            api_rate_limit_per_minute: Some(0),
+            min_purchase_quantity: min,
+            max_purchase_quantity: max,
+            terms: json!({"license":"standard"}),
+            active_version_no: 1,
+            active_version_id: Some(Uuid::now_v7()),
+            activated_at: Some(OffsetDateTime::now_utc()),
+            paused_at: None,
+            archived_at: None,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn sample_listing_context(status: &str) -> ListingContext {
+        ListingContext {
+            id: Uuid::now_v7(),
+            title: "title".to_string(),
+            summary: "summary".to_string(),
+            description: None,
+            category_id: None,
+            tags: vec![],
+            visibility: "public".to_string(),
+            status: status.to_string(),
+            review_status: "approved".to_string(),
+            asset_review_status: Some("approved".to_string()),
+            asset_status: Some("approved".to_string()),
+            asset_version_status: Some("approved".to_string()),
+            data_domain: None,
+            data_region: None,
+            data_update_frequency: None,
+            data_time_coverage: json!({}),
+            quality_score: None,
+            quality_grade: None,
+            delivery_modes: vec!["download".to_string()],
+            min_price_cents: Some(1),
+            max_price_cents: Some(2),
+            currency: "CNY".to_string(),
+            sample_available: false,
+            preview_available: false,
+            updated_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn sample_index_job(source_type: &str) -> CatalogIndexJobSummary {
+        CatalogIndexJobSummary {
+            id: Uuid::now_v7(),
+            product_id: None,
+            source_type: source_type.to_string(),
+            source_id: Uuid::now_v7(),
+            job_type: "upsert_product".to_string(),
+            status: "pending".to_string(),
+            priority: 100,
+            idempotency_key: "k".to_string(),
+            scheduled_at: OffsetDateTime::now_utc(),
+            locked_by: None,
+            locked_until: None,
+            attempts: 0,
+            max_attempts: 3,
+            last_error: None,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn public_catalog_slug_includes_seller_title_and_id() {
+        let id = Uuid::parse_str("019e4f18-2eb7-75d2-8fbb-21141c3de9b8").expect("valid uuid");
+        let slug = CatalogService::public_catalog_slug("GDP Data 2026", "Seller Team", id);
+        assert!(slug.starts_with("seller-team-gdp-data-2026-"));
+        assert!(slug.ends_with(&id.simple().to_string()));
+    }
+
+    #[test]
+    fn public_catalog_slug_falls_back_to_uuid_when_inputs_non_alnum() {
+        let id = Uuid::parse_str("019e4f18-2eb7-75d2-8fbb-21141c3de9b8").expect("valid uuid");
+        let slug = CatalogService::public_catalog_slug("___", "***", id);
+        assert_eq!(slug, id.simple().to_string());
+    }
+
+    #[test]
+    fn public_catalog_slug_changes_when_id_changes() {
+        let slug_a = CatalogService::public_catalog_slug("same", "same", Uuid::now_v7());
+        let slug_b = CatalogService::public_catalog_slug("same", "same", Uuid::now_v7());
+        assert_ne!(slug_a, slug_b);
+    }
+
+    #[test]
+    fn is_public_product_requires_all_conditions() {
+        assert!(CatalogService::is_public_product(
+            true, true, true, 1, true, true
+        ));
+        assert!(!CatalogService::is_public_product(
+            false, true, true, 1, true, true
+        ));
+        assert!(!CatalogService::is_public_product(
+            true, false, true, 1, true, true
+        ));
+        assert!(!CatalogService::is_public_product(
+            true, true, false, 1, true, true
+        ));
+        assert!(!CatalogService::is_public_product(
+            true, true, true, 0, true, true
+        ));
+        assert!(!CatalogService::is_public_product(
+            true, true, true, 1, false, true
+        ));
+        assert!(!CatalogService::is_public_product(
+            true, true, true, 1, true, false
+        ));
+    }
+
+    #[test]
+    fn validate_purchase_intent_static_checks_cover_failure_paths() {
+        let seller_id = Uuid::now_v7();
+        let buyer_id = Uuid::now_v7();
+        let mut product = sample_product_card("slug", seller_id);
+        let mut plan = sample_sales_plan(SalesPlanStatus::Active, 1, Some(3));
+
+        product.public_slug.clear();
+        assert!(matches!(
+            validate_purchase_intent_static_checks(&product, &plan, buyer_id, 1),
+            Err(CatalogError::PublicProductNotFound)
+        ));
+
+        product.public_slug = "slug".to_string();
+        plan.status = SalesPlanStatus::Paused;
+        assert!(matches!(
+            validate_purchase_intent_static_checks(&product, &plan, buyer_id, 1),
+            Err(CatalogError::PurchaseSalesPlanInactive)
+        ));
+
+        plan.status = SalesPlanStatus::Active;
+        assert!(matches!(
+            validate_purchase_intent_static_checks(&product, &plan, seller_id, 1),
+            Err(CatalogError::PurchaseSelfForbidden)
+        ));
+
+        assert!(matches!(
+            validate_purchase_intent_static_checks(&product, &plan, buyer_id, 0),
+            Err(CatalogError::PurchaseQuantityBelowMin)
+        ));
+
+        assert!(matches!(
+            validate_purchase_intent_static_checks(&product, &plan, buyer_id, 5),
+            Err(CatalogError::PurchaseQuantityExceedsMax)
+        ));
+
+        assert!(
+            validate_purchase_intent_static_checks(&product, &plan, buyer_id, 2).is_ok(),
+            "valid static checks should pass"
+        );
+    }
+
+    #[test]
+    fn is_purchase_email_verified_requires_time_after_epoch() {
+        assert!(!is_purchase_email_verified(OffsetDateTime::UNIX_EPOCH));
+        assert!(!is_purchase_email_verified(
+            OffsetDateTime::UNIX_EPOCH - Duration::seconds(1)
+        ));
+        assert!(is_purchase_email_verified(
+            OffsetDateTime::UNIX_EPOCH + Duration::seconds(1)
+        ));
+    }
+
+    #[test]
+    fn derive_catalog_product_status_matches_listing_state() {
+        assert_eq!(
+            derive_catalog_product_status(true, "anything"),
+            CatalogProductStatus::Published
+        );
+        assert_eq!(
+            derive_catalog_product_status(false, "archived"),
+            CatalogProductStatus::Archived
+        );
+        assert_eq!(
+            derive_catalog_product_status(false, "force_unlisted"),
+            CatalogProductStatus::Suspended
+        );
+        assert_eq!(
+            derive_catalog_product_status(false, "active"),
+            CatalogProductStatus::Hidden
+        );
+    }
+
+    #[test]
+    fn catalog_status_to_storage_text_is_stable() {
+        assert_eq!(
+            catalog_product_status_as_str(CatalogProductStatus::Published),
+            "published"
+        );
+        assert_eq!(
+            catalog_product_status_as_str(CatalogProductStatus::Suspended),
+            "suspended"
+        );
+    }
+
+    #[test]
+    fn index_job_idempotency_key_is_deterministic_and_sensitive_to_inputs() {
+        let source_id = Uuid::now_v7();
+        let product_id = Some(Uuid::now_v7());
+        let base = build_catalog_index_job_idempotency_key(
+            product_id,
+            "listing",
+            source_id,
+            "upsert_product",
+            "publish",
+        );
+        let same = build_catalog_index_job_idempotency_key(
+            product_id,
+            "listing",
+            source_id,
+            "upsert_product",
+            "publish",
+        );
+        let different_reason = build_catalog_index_job_idempotency_key(
+            product_id,
+            "listing",
+            source_id,
+            "upsert_product",
+            "reindex",
+        );
+        assert_eq!(base, same);
+        assert_ne!(base, different_reason);
+    }
+
+    #[test]
+    fn claim_index_jobs_sql_keeps_skip_locked_locking_semantics() {
+        assert!(
+            CLAIM_INDEX_JOBS_SQL.contains("FOR UPDATE SKIP LOCKED"),
+            "claim SQL must keep SKIP LOCKED for concurrent workers"
+        );
+    }
+
+    #[test]
+    fn snapshot_reason_for_job_maps_sources() {
+        let listing = sample_listing_context("active");
+        assert_eq!(
+            snapshot_reason_for_job(&sample_index_job("quality_profile"), &listing),
+            "quality_updated"
+        );
+        assert_eq!(
+            snapshot_reason_for_job(&sample_index_job("sales_plan"), &listing),
+            "sales_plan_updated"
+        );
+        assert_eq!(
+            snapshot_reason_for_job(&sample_index_job("chain_anchor"), &listing),
+            "chain_proof_updated"
+        );
+        assert_eq!(
+            snapshot_reason_for_job(&sample_index_job("listing"), &listing),
+            "initial_publish"
+        );
+    }
+
+    #[test]
+    fn catalog_search_query_normalize_clamps_page_and_page_size() {
+        let q = CatalogSearchQuery {
+            page: 0,
+            page_size: 10_000,
+            ..CatalogSearchQuery::default()
+        }
+        .normalize(20, 100);
+        assert_eq!(q.page, 1);
+        assert_eq!(q.page_size, 100);
+
+        let q2 = CatalogSearchQuery {
+            page: -3,
+            page_size: 0,
+            ..CatalogSearchQuery::default()
+        }
+        .normalize(20, 100);
+        assert_eq!(q2.page, 1);
+        assert_eq!(q2.page_size, 20);
+    }
 
     #[test]
     fn normalize_relevance_weights_auto_normalizes_to_one() {

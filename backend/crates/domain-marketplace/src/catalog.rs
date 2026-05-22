@@ -355,3 +355,36 @@ pub fn normalize_catalog_slug(input: &str) -> String {
     }
     out.trim_matches('-').to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_product_status_is_public_only_for_published() {
+        assert!(CatalogProductStatus::Published.is_public());
+        assert!(!CatalogProductStatus::Draft.is_public());
+        assert!(!CatalogProductStatus::Indexing.is_public());
+        assert!(!CatalogProductStatus::Hidden.is_public());
+        assert!(!CatalogProductStatus::Suspended.is_public());
+        assert!(!CatalogProductStatus::Archived.is_public());
+    }
+
+    #[test]
+    fn normalize_catalog_slug_handles_case_whitespace_and_symbols() {
+        let slug = normalize_catalog_slug("  GDP Data @ 2026 / CN  ");
+        assert_eq!(slug, "gdp-data-2026-cn");
+    }
+
+    #[test]
+    fn normalize_catalog_slug_collapses_consecutive_separators() {
+        let slug = normalize_catalog_slug("A___B---C***D");
+        assert_eq!(slug, "a-b-c-d");
+    }
+
+    #[test]
+    fn normalize_catalog_slug_returns_empty_for_non_alnum_only() {
+        let slug = normalize_catalog_slug("___---***");
+        assert!(slug.is_empty());
+    }
+}
