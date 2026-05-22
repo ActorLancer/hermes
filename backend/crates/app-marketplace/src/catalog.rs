@@ -1,6 +1,5 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use app_assets::AppAssetError;
 use app_outbox::{NewOutboxEvent, OutboxWriter};
 use async_trait::async_trait;
 use domain_marketplace::{
@@ -22,11 +21,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction, postgres::PgRow};
+use thiserror::Error;
 use time::OffsetDateTime;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::{AppAssetResult, SalesPlanStatus, SalesPlanSummary};
+use crate::{SalesPlanStatus, SalesPlanSummary};
 
 #[derive(Clone)]
 pub struct CatalogService {
@@ -37,6 +37,103 @@ pub struct CatalogService {
     search_engine: Arc<dyn CatalogSearchEngine>,
 }
 
+pub type CatalogResult<T> = Result<T, CatalogError>;
+
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("not found")]
+    NotFound,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Unprocessable(String),
+    #[error("{0}")]
+    ServiceUnavailable(String),
+    #[error("internal error")]
+    Internal,
+    #[error("public product not found")]
+    PublicProductNotFound,
+    #[error("seller public profile not found")]
+    SellerProfileNotFound,
+    #[error("sales plan not found")]
+    SalesPlanNotFound,
+    #[error("seller product not found")]
+    SellerProductNotFound,
+    #[error("admin product not found")]
+    AdminProductNotFound,
+    #[error("listing context not found")]
+    ListingContextNotFound,
+    #[error("purchase plan does not match product listing")]
+    PurchasePlanProductMismatch,
+    #[error("sales plan inactive")]
+    PurchaseSalesPlanInactive,
+    #[error("buyer cannot purchase own product")]
+    PurchaseSelfForbidden,
+    #[error("buyer account is not active")]
+    PurchaseBuyerInactive,
+    #[error("listing offline")]
+    PurchaseListingOffline,
+    #[error("asset not approved")]
+    PurchaseAssetNotApproved,
+    #[error("asset not sellable")]
+    PurchaseAssetNotSellable,
+    #[error("asset version inactive")]
+    PurchaseAssetVersionInactive,
+    #[error("seller suspended")]
+    PurchaseSellerSuspended,
+    #[error("quantity below minimum purchase quantity")]
+    PurchaseQuantityBelowMin,
+    #[error("quantity exceeds maximum purchase quantity")]
+    PurchaseQuantityExceedsMax,
+    #[error("invalid price_amount")]
+    PriceAmountInvalid,
+    #[error("price amount out of range")]
+    PriceAmountOutOfRange,
+    #[error("catalog serialization failed")]
+    SerializationFailed,
+    #[error("catalog outbox operation failed")]
+    OutboxOperationFailed,
+}
+
+impl CatalogError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidInput(_) => "invalid_input",
+            Self::NotFound => "not_found",
+            Self::Forbidden => "forbidden",
+            Self::Conflict(_) => "conflict",
+            Self::Unprocessable(_) => "unprocessable",
+            Self::ServiceUnavailable(_) => "service_unavailable",
+            Self::Internal => "internal",
+            Self::PublicProductNotFound => "public_product_not_found",
+            Self::SellerProfileNotFound => "seller_profile_not_found",
+            Self::SalesPlanNotFound => "sales_plan_not_found",
+            Self::SellerProductNotFound => "seller_product_not_found",
+            Self::AdminProductNotFound => "admin_product_not_found",
+            Self::ListingContextNotFound => "listing_context_not_found",
+            Self::PurchasePlanProductMismatch => "purchase_plan_product_mismatch",
+            Self::PurchaseSalesPlanInactive => "purchase_sales_plan_inactive",
+            Self::PurchaseSelfForbidden => "purchase_self_forbidden",
+            Self::PurchaseBuyerInactive => "purchase_buyer_inactive",
+            Self::PurchaseListingOffline => "purchase_listing_offline",
+            Self::PurchaseAssetNotApproved => "purchase_asset_not_approved",
+            Self::PurchaseAssetNotSellable => "purchase_asset_not_sellable",
+            Self::PurchaseAssetVersionInactive => "purchase_asset_version_inactive",
+            Self::PurchaseSellerSuspended => "purchase_seller_suspended",
+            Self::PurchaseQuantityBelowMin => "purchase_quantity_below_min",
+            Self::PurchaseQuantityExceedsMax => "purchase_quantity_exceeds_max",
+            Self::PriceAmountInvalid => "price_amount_invalid",
+            Self::PriceAmountOutOfRange => "price_amount_out_of_range",
+            Self::SerializationFailed => "serialization_failed",
+            Self::OutboxOperationFailed => "outbox_operation_failed",
+        }
+    }
+}
+
 impl CatalogService {
     pub fn new(
         pool: PgPool,
@@ -44,17 +141,28 @@ impl CatalogService {
         config: CatalogConfig,
         env: String,
     ) -> Self {
-        let search_engine: Arc<dyn CatalogSearchEngine> =
-            if config.search.provider.eq_ignore_ascii_case("meilisearch") {
-                Arc::new(MeilisearchCatalogSearchEngine {
-                    endpoint: config.search.meilisearch_endpoint.clone(),
-                })
-            } else {
-                Arc::new(PostgresCatalogSearchEngine {
+        let search_engine: Arc<dyn CatalogSearchEngine> = if config
+            .search
+            .provider
+            .eq_ignore_ascii_case("meilisearch")
+        {
+            warn!(
+                endpoint = %config.search.meilisearch_endpoint,
+                "catalog search provider set to meilisearch; using postgres fallback until meilisearch adapter is fully enabled"
+            );
+            Arc::new(MeilisearchCatalogSearchEngine {
+                endpoint: config.search.meilisearch_endpoint.clone(),
+                fallback: PostgresCatalogSearchEngine {
                     language: config.search.postgres_language.clone(),
                     trigram_threshold: config.search.trigram_threshold,
-                })
-            };
+                },
+            })
+        } else {
+            Arc::new(PostgresCatalogSearchEngine {
+                language: config.search.postgres_language.clone(),
+                trigram_threshold: config.search.trigram_threshold,
+            })
+        };
 
         Self {
             pool,
@@ -98,7 +206,7 @@ impl CatalogService {
         &self,
         query: CatalogSearchQuery,
         tracking: CatalogTrackingContext,
-    ) -> AppAssetResult<CatalogSearchResponse> {
+    ) -> CatalogResult<CatalogSearchResponse> {
         let q = query.normalize(self.config.default_page_size, self.config.max_page_size);
         let cache_key = catalog_search_cache_key(&self.env, &q);
         if let Some(redis) = &self.redis
@@ -128,7 +236,7 @@ impl CatalogService {
     pub async fn get_public_facets(
         &self,
         query: CatalogSearchQuery,
-    ) -> AppAssetResult<CatalogFacets> {
+    ) -> CatalogResult<CatalogFacets> {
         let q = query.normalize(self.config.default_page_size, self.config.max_page_size);
         let cache_key = catalog_facets_cache_key(&self.env, &q);
         if let Some(redis) = &self.redis
@@ -163,7 +271,7 @@ impl CatalogService {
         &self,
         slug: &str,
         tracking: CatalogTrackingContext,
-    ) -> AppAssetResult<CatalogProductDetail> {
+    ) -> CatalogResult<CatalogProductDetail> {
         let cache_key = catalog_product_detail_cache_key(&self.env, slug);
         if let Some(redis) = &self.redis
             && let Some(cached) = redis.get_string(&cache_key).await.ok().flatten()
@@ -178,7 +286,7 @@ impl CatalogService {
         let product = self
             .fetch_product_card_by_slug(slug)
             .await?
-            .ok_or(AppAssetError::NotFound)?;
+            .ok_or(CatalogError::PublicProductNotFound)?;
         let detail = self.fetch_product_detail(product).await?;
         if let Some(redis) = &self.redis
             && let Ok(payload) = serde_json::to_string(&detail)
@@ -197,7 +305,7 @@ impl CatalogService {
         Ok(detail)
     }
 
-    pub async fn list_public_categories(&self) -> AppAssetResult<Vec<CatalogCategorySummary>> {
+    pub async fn list_public_categories(&self) -> CatalogResult<Vec<CatalogCategorySummary>> {
         let cache_key = catalog_categories_cache_key(&self.env);
         if let Some(redis) = &self.redis
             && let Some(cached) = redis.get_string(&cache_key).await.ok().flatten()
@@ -220,7 +328,7 @@ impl CatalogService {
         let flat = rows
             .iter()
             .map(row_to_category_summary)
-            .collect::<AppAssetResult<Vec<_>>>()?;
+            .collect::<CatalogResult<Vec<_>>>()?;
         let tree = build_category_tree(flat);
         if let Some(redis) = &self.redis
             && let Ok(payload) = serde_json::to_string(&tree)
@@ -239,7 +347,7 @@ impl CatalogService {
     pub async fn list_public_tags(
         &self,
         tag_type: Option<&str>,
-    ) -> AppAssetResult<Vec<CatalogTagSummary>> {
+    ) -> CatalogResult<Vec<CatalogTagSummary>> {
         let cache_key = catalog_tags_cache_key(&self.env, tag_type);
         if let Some(redis) = &self.redis
             && let Some(cached) = redis.get_string(&cache_key).await.ok().flatten()
@@ -277,7 +385,7 @@ impl CatalogService {
         let out = rows
             .iter()
             .map(row_to_tag_summary)
-            .collect::<AppAssetResult<Vec<_>>>()?;
+            .collect::<CatalogResult<Vec<_>>>()?;
         if let Some(redis) = &self.redis
             && let Ok(payload) = serde_json::to_string(&out)
         {
@@ -295,7 +403,7 @@ impl CatalogService {
     pub async fn list_public_seller_profile(
         &self,
         seller_public_slug: &str,
-    ) -> AppAssetResult<CatalogSellerPublicProfile> {
+    ) -> CatalogResult<CatalogSellerPublicProfile> {
         let cache_key = catalog_seller_cache_key(&self.env, seller_public_slug);
         if let Some(redis) = &self.redis
             && let Some(cached) = redis.get_string(&cache_key).await.ok().flatten()
@@ -316,7 +424,7 @@ impl CatalogService {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_db_error)?
-        .ok_or(AppAssetError::NotFound)?;
+        .ok_or(CatalogError::SellerProfileNotFound)?;
         let out = row_to_seller_public_profile(&row)?;
         if let Some(redis) = &self.redis
             && let Ok(payload) = serde_json::to_string(&out)
@@ -335,7 +443,7 @@ impl CatalogService {
     pub async fn get_or_create_seller_public_profile(
         &self,
         seller_id: Uuid,
-    ) -> AppAssetResult<CatalogSellerPublicProfile> {
+    ) -> CatalogResult<CatalogSellerPublicProfile> {
         if let Some(profile) = self.fetch_seller_profile_by_id(seller_id).await? {
             return Ok(profile);
         }
@@ -346,9 +454,9 @@ impl CatalogService {
         &self,
         seller_id: Uuid,
         req: CatalogPublicProfileUpsertRequest,
-    ) -> AppAssetResult<CatalogSellerPublicProfile> {
+    ) -> CatalogResult<CatalogSellerPublicProfile> {
         if req.public_slug.trim().is_empty() || req.display_name.trim().is_empty() {
-            return Err(AppAssetError::InvalidInput(
+            return Err(CatalogError::InvalidInput(
                 "public_slug and display_name are required".to_string(),
             ));
         }
@@ -410,15 +518,15 @@ impl CatalogService {
         product_slug: &str,
         req: CatalogPurchaseIntentRequest,
         request_id: Option<String>,
-    ) -> AppAssetResult<CatalogPurchaseIntentResponse> {
+    ) -> CatalogResult<CatalogPurchaseIntentResponse> {
         let quantity = req.quantity.unwrap_or(1).max(1);
         let product = self
             .fetch_product_card_by_slug(product_slug)
             .await?
-            .ok_or(AppAssetError::NotFound)?;
+            .ok_or(CatalogError::PublicProductNotFound)?;
         let plan = self.fetch_sales_plan(req.sales_plan_id).await?;
         if plan.listing_id != product.listing_id {
-            return Err(AppAssetError::Forbidden);
+            return Err(CatalogError::PurchasePlanProductMismatch);
         }
         self.validate_purchase_intent(&product, &plan, buyer_id, quantity)
             .await?;
@@ -445,7 +553,7 @@ impl CatalogService {
             )
             .await;
         let amount = Decimal::from_str_exact(&plan.price_amount)
-            .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
+            .map_err(|_| CatalogError::PriceAmountInvalid)?;
         let subtotal = amount * Decimal::from(quantity);
         let price_cents = decimal_amount_to_cents(amount)?;
         Ok(CatalogPurchaseIntentResponse {
@@ -469,7 +577,7 @@ impl CatalogService {
     pub async fn list_me_favorites(
         &self,
         user_id: Uuid,
-    ) -> AppAssetResult<Vec<CatalogFavoriteSummary>> {
+    ) -> CatalogResult<Vec<CatalogFavoriteSummary>> {
         let rows = sqlx::query(
             r#"
             SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name,
@@ -502,7 +610,7 @@ impl CatalogService {
         &self,
         user_id: Uuid,
         product_id: Uuid,
-    ) -> AppAssetResult<CatalogFavoriteSummary> {
+    ) -> CatalogResult<CatalogFavoriteSummary> {
         let product_row = sqlx::query(
             r#"
             SELECT *
@@ -517,7 +625,7 @@ impl CatalogService {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_db_error)?
-        .ok_or(AppAssetError::NotFound)?;
+        .ok_or(CatalogError::PublicProductNotFound)?;
         let product = row_to_product_card(&product_row)?;
 
         let row = sqlx::query(
@@ -541,7 +649,7 @@ impl CatalogService {
         })
     }
 
-    pub async fn remove_me_favorite(&self, user_id: Uuid, product_id: Uuid) -> AppAssetResult<()> {
+    pub async fn remove_me_favorite(&self, user_id: Uuid, product_id: Uuid) -> CatalogResult<()> {
         sqlx::query("DELETE FROM catalog_favorites WHERE user_id = $1 AND product_id = $2")
             .bind(user_id)
             .bind(product_id)
@@ -554,7 +662,7 @@ impl CatalogService {
     pub async fn list_me_recently_viewed(
         &self,
         user_id: Uuid,
-    ) -> AppAssetResult<Vec<CatalogRecentlyViewedSummary>> {
+    ) -> CatalogResult<Vec<CatalogRecentlyViewedSummary>> {
         let rows = sqlx::query(
             r#"
             SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name,
@@ -587,7 +695,7 @@ impl CatalogService {
     pub async fn list_seller_products(
         &self,
         seller_id: Uuid,
-    ) -> AppAssetResult<Vec<CatalogProductCard>> {
+    ) -> CatalogResult<Vec<CatalogProductCard>> {
         let rows = sqlx::query(
             r#"
             SELECT cp.*
@@ -602,19 +710,19 @@ impl CatalogService {
         .map_err(map_db_error)?;
         rows.iter()
             .map(row_to_product_card)
-            .collect::<AppAssetResult<Vec<_>>>()
+            .collect::<CatalogResult<Vec<_>>>()
     }
 
     pub async fn get_seller_product(
         &self,
         seller_id: Uuid,
         product_id: Uuid,
-    ) -> AppAssetResult<CatalogProductDetail> {
+    ) -> CatalogResult<CatalogProductDetail> {
         let product = self
             .fetch_product_card_by_id(product_id)
             .await?
             .filter(|card| card.seller_id == seller_id)
-            .ok_or(AppAssetError::NotFound)?;
+            .ok_or(CatalogError::SellerProductNotFound)?;
         self.fetch_product_detail(product).await
     }
 
@@ -622,12 +730,12 @@ impl CatalogService {
         &self,
         seller_id: Uuid,
         product_id: Uuid,
-    ) -> AppAssetResult<CatalogMarketplaceMetrics> {
+    ) -> CatalogResult<CatalogMarketplaceMetrics> {
         let product = self
             .fetch_product_card_by_id(product_id)
             .await?
             .filter(|card| card.seller_id == seller_id)
-            .ok_or(AppAssetError::NotFound)?;
+            .ok_or(CatalogError::SellerProductNotFound)?;
         self.recalculate_metrics(product.id, product.asset_id).await
     }
 
@@ -635,7 +743,7 @@ impl CatalogService {
         &self,
         product_id: Uuid,
         reason: &str,
-    ) -> AppAssetResult<CatalogIndexJobSummary> {
+    ) -> CatalogResult<CatalogIndexJobSummary> {
         let row = self
             .enqueue_index_job(
                 Some(product_id),
@@ -653,7 +761,7 @@ impl CatalogService {
         &self,
         product_id: Uuid,
         _req: CatalogHideProductRequest,
-    ) -> AppAssetResult<CatalogProductCard> {
+    ) -> CatalogResult<CatalogProductCard> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
         let row = sqlx::query(
             r#"
@@ -691,7 +799,7 @@ impl CatalogService {
         &self,
         product_id: Uuid,
         _req: CatalogRestoreProductRequest,
-    ) -> AppAssetResult<CatalogProductCard> {
+    ) -> CatalogResult<CatalogProductCard> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
         let row = sqlx::query(
             r#"
@@ -728,7 +836,7 @@ impl CatalogService {
     pub async fn list_index_jobs(
         &self,
         status: Option<String>,
-    ) -> AppAssetResult<Vec<CatalogIndexJobSummary>> {
+    ) -> CatalogResult<Vec<CatalogIndexJobSummary>> {
         let rows = if let Some(status) = status {
             sqlx::query(
                 r#"
@@ -750,10 +858,10 @@ impl CatalogService {
         };
         rows.iter()
             .map(row_to_index_job)
-            .collect::<AppAssetResult<Vec<_>>>()
+            .collect::<CatalogResult<Vec<_>>>()
     }
 
-    pub async fn retry_index_job(&self, job_id: Uuid) -> AppAssetResult<CatalogIndexJobSummary> {
+    pub async fn retry_index_job(&self, job_id: Uuid) -> CatalogResult<CatalogIndexJobSummary> {
         let row = sqlx::query(
             r#"
             UPDATE catalog_index_jobs
@@ -778,7 +886,7 @@ impl CatalogService {
     pub async fn list_admin_products(
         &self,
         status: Option<String>,
-    ) -> AppAssetResult<Vec<CatalogProductCard>> {
+    ) -> CatalogResult<Vec<CatalogProductCard>> {
         let rows = if let Some(status) = status {
             sqlx::query(
                 r#"
@@ -800,28 +908,25 @@ impl CatalogService {
         };
         rows.iter()
             .map(row_to_product_card)
-            .collect::<AppAssetResult<Vec<_>>>()
+            .collect::<CatalogResult<Vec<_>>>()
     }
 
-    pub async fn get_admin_product(
-        &self,
-        product_id: Uuid,
-    ) -> AppAssetResult<CatalogProductDetail> {
+    pub async fn get_admin_product(&self, product_id: Uuid) -> CatalogResult<CatalogProductDetail> {
         let product = self
             .fetch_product_card_by_id(product_id)
             .await?
-            .ok_or(AppAssetError::NotFound)?;
+            .ok_or(CatalogError::AdminProductNotFound)?;
         self.fetch_product_detail(product).await
     }
 
-    pub async fn list_admin_curations(&self) -> AppAssetResult<Vec<CatalogCurationSummary>> {
+    pub async fn list_admin_curations(&self) -> CatalogResult<Vec<CatalogCurationSummary>> {
         let rows = sqlx::query("SELECT * FROM catalog_curations ORDER BY created_at DESC")
             .fetch_all(&self.pool)
             .await
             .map_err(map_db_error)?;
         rows.iter()
             .map(row_to_curation_summary)
-            .collect::<AppAssetResult<Vec<_>>>()
+            .collect::<CatalogResult<Vec<_>>>()
     }
 
     pub async fn upsert_category(
@@ -833,7 +938,7 @@ impl CatalogService {
         parent_id: Option<Uuid>,
         sort_order: i32,
         is_active: bool,
-    ) -> AppAssetResult<CatalogCategorySummary> {
+    ) -> CatalogResult<CatalogCategorySummary> {
         let row = if let Some(id) = category_id {
             sqlx::query(
                 r#"
@@ -912,7 +1017,7 @@ impl CatalogService {
         tag_type: String,
         usage_count: i32,
         status: String,
-    ) -> AppAssetResult<CatalogTagSummary> {
+    ) -> CatalogResult<CatalogTagSummary> {
         let row = if let Some(id) = tag_id {
             sqlx::query(
                 r#"
@@ -993,7 +1098,7 @@ impl CatalogService {
         starts_at: Option<OffsetDateTime>,
         ends_at: Option<OffsetDateTime>,
         created_by: Uuid,
-    ) -> AppAssetResult<CatalogCurationSummary> {
+    ) -> CatalogResult<CatalogCurationSummary> {
         let row = if let Some(id) = id {
             sqlx::query(
                 r#"
@@ -1057,7 +1162,7 @@ impl CatalogService {
         row_to_curation_summary(&row)
     }
 
-    pub async fn delete_curation(&self, curation_id: Uuid) -> AppAssetResult<()> {
+    pub async fn delete_curation(&self, curation_id: Uuid) -> CatalogResult<()> {
         sqlx::query("DELETE FROM catalog_curations WHERE id = $1")
             .bind(curation_id)
             .execute(&self.pool)
@@ -1073,7 +1178,7 @@ impl CatalogService {
         source_id: Uuid,
         job_type: CatalogIndexJobType,
         reason: &str,
-    ) -> AppAssetResult<CatalogIndexJobSummary> {
+    ) -> CatalogResult<CatalogIndexJobSummary> {
         let status = "pending".to_string();
         let job_type_str = job_type_as_str(job_type).to_string();
         let source_key = format!("{source_type}:{source_id}:{job_type_str}");
@@ -1126,7 +1231,7 @@ impl CatalogService {
         Ok(job)
     }
 
-    pub async fn process_index_jobs_once(&self) -> AppAssetResult<usize> {
+    pub async fn process_index_jobs_once(&self) -> CatalogResult<usize> {
         if !self.config.indexer.enabled {
             return Ok(0);
         }
@@ -1153,7 +1258,7 @@ impl CatalogService {
         Ok(processed)
     }
 
-    async fn process_index_job(&self, job: CatalogIndexJobSummary) -> AppAssetResult<bool> {
+    async fn process_index_job(&self, job: CatalogIndexJobSummary) -> CatalogResult<bool> {
         let product = if let Some(product_id) = job.product_id {
             self.fetch_product_card_by_id(product_id).await?
         } else {
@@ -1182,7 +1287,7 @@ impl CatalogService {
         &self,
         product: &CatalogProductCard,
         job: &CatalogIndexJobSummary,
-    ) -> AppAssetResult<CatalogProductProjectionResult> {
+    ) -> CatalogResult<CatalogProductProjectionResult> {
         let listing = self
             .fetch_listing(product.asset_id, product.asset_version_id)
             .await?;
@@ -1368,7 +1473,7 @@ impl CatalogService {
         quality_summary: &Value,
         chain_summary: &CatalogChainSummary,
         metrics: &CatalogMarketplaceMetrics,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         let text = [
             product.title.clone(),
             product.subtitle.clone().unwrap_or_default(),
@@ -1537,7 +1642,7 @@ impl CatalogService {
         chain_summary: &CatalogChainSummary,
         seller_profile: &CatalogSellerPublicProfile,
         job: &CatalogIndexJobSummary,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         let version = sqlx::query_scalar::<_, i32>(
             "SELECT COALESCE(MAX(snapshot_version), 0) + 1 FROM catalog_product_snapshots WHERE catalog_product_id = $1",
         )
@@ -1559,11 +1664,11 @@ impl CatalogService {
         .bind(product.id)
         .bind(version)
         .bind(snapshot_reason_for_job(job, listing))
-        .bind(serde_json::to_value(product).map_err(|_| AppAssetError::Internal)?)
-        .bind(serde_json::to_value(sales_plans).map_err(|_| AppAssetError::Internal)?)
+        .bind(serde_json::to_value(product).map_err(|_| CatalogError::SerializationFailed)?)
+        .bind(serde_json::to_value(sales_plans).map_err(|_| CatalogError::SerializationFailed)?)
         .bind(quality_summary)
         .bind(&chain_summary.summary)
-        .bind(serde_json::to_value(seller_profile).map_err(|_| AppAssetError::Internal)?)
+        .bind(serde_json::to_value(seller_profile).map_err(|_| CatalogError::SerializationFailed)?)
         .execute(&self.pool)
         .await
         .map_err(map_db_error)?;
@@ -1574,7 +1679,7 @@ impl CatalogService {
         &self,
         product: &CatalogProductCard,
         metrics: &CatalogMarketplaceMetrics,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         sqlx::query(
             r#"
             INSERT INTO marketplace_metrics (
@@ -1637,7 +1742,7 @@ impl CatalogService {
         Ok(())
     }
 
-    async fn refresh_seller_profile_stats(&self, seller_id: Uuid) -> AppAssetResult<()> {
+    async fn refresh_seller_profile_stats(&self, seller_id: Uuid) -> CatalogResult<()> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -1697,7 +1802,7 @@ impl CatalogService {
         product_id: Uuid,
         category_id: Option<Uuid>,
         tags: &[String],
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         let existing_tag_ids: Vec<Uuid> =
             sqlx::query_scalar("SELECT tag_id FROM catalog_product_tags WHERE product_id = $1")
                 .bind(product_id)
@@ -1874,7 +1979,7 @@ impl CatalogService {
         product: &CatalogProductCard,
         job: &CatalogIndexJobSummary,
         publicly_visible: bool,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         append_catalog_outbox_event(
             &self.pool,
             &self.env,
@@ -1895,7 +2000,7 @@ impl CatalogService {
         Ok(())
     }
 
-    async fn mark_index_job_completed(&self, job_id: Uuid) -> AppAssetResult<()> {
+    async fn mark_index_job_completed(&self, job_id: Uuid) -> CatalogResult<()> {
         sqlx::query(
             "UPDATE catalog_index_jobs SET status='completed', locked_by=NULL, locked_until=NULL, last_error=NULL, updated_at=NOW() WHERE id=$1",
         )
@@ -1906,7 +2011,7 @@ impl CatalogService {
         Ok(())
     }
 
-    async fn mark_index_job_dead(&self, job_id: Uuid, reason: &str) -> AppAssetResult<()> {
+    async fn mark_index_job_dead(&self, job_id: Uuid, reason: &str) -> CatalogResult<()> {
         sqlx::query(
             "UPDATE catalog_index_jobs SET status='dead', locked_by=NULL, locked_until=NULL, last_error=$2, updated_at=NOW() WHERE id=$1",
         )
@@ -1918,7 +2023,7 @@ impl CatalogService {
         Ok(())
     }
 
-    async fn mark_index_job_failed(&self, job_id: Uuid, reason: &str) -> AppAssetResult<()> {
+    async fn mark_index_job_failed(&self, job_id: Uuid, reason: &str) -> CatalogResult<()> {
         sqlx::query(
             "UPDATE catalog_index_jobs SET status='failed', locked_by=NULL, locked_until=NULL, last_error=$2, updated_at=NOW() WHERE id=$1",
         )
@@ -1930,7 +2035,7 @@ impl CatalogService {
         Ok(())
     }
 
-    async fn claim_index_jobs(&self, batch_size: i64) -> AppAssetResult<Vec<PgRow>> {
+    async fn claim_index_jobs(&self, batch_size: i64) -> CatalogResult<Vec<PgRow>> {
         let rows = sqlx::query(
             r#"
             WITH picked AS (
@@ -1966,7 +2071,7 @@ impl CatalogService {
     async fn fetch_product_card_by_slug(
         &self,
         slug: &str,
-    ) -> AppAssetResult<Option<CatalogProductCard>> {
+    ) -> CatalogResult<Option<CatalogProductCard>> {
         let row = sqlx::query(
             "SELECT * FROM catalog_products WHERE public_slug = $1 AND status = 'published' AND visibility = 'public' LIMIT 1",
         )
@@ -1980,7 +2085,7 @@ impl CatalogService {
     async fn fetch_product_card_by_id(
         &self,
         product_id: Uuid,
-    ) -> AppAssetResult<Option<CatalogProductCard>> {
+    ) -> CatalogResult<Option<CatalogProductCard>> {
         let row = sqlx::query("SELECT * FROM catalog_products WHERE id = $1 LIMIT 1")
             .bind(product_id)
             .fetch_optional(&self.pool)
@@ -1992,7 +2097,7 @@ impl CatalogService {
     async fn resolve_product_for_job(
         &self,
         job: &CatalogIndexJobSummary,
-    ) -> AppAssetResult<Option<CatalogProductCard>> {
+    ) -> CatalogResult<Option<CatalogProductCard>> {
         let row = match job.source_type.as_str() {
             "listing" => {
                 sqlx::query("SELECT * FROM catalog_products WHERE listing_id = $1 LIMIT 1")
@@ -2062,7 +2167,7 @@ impl CatalogService {
     async fn seed_product_for_job(
         &self,
         job: &CatalogIndexJobSummary,
-    ) -> AppAssetResult<Option<CatalogProductCard>> {
+    ) -> CatalogResult<Option<CatalogProductCard>> {
         let row = match job.source_type.as_str() {
             "listing" => {
                 sqlx::query("SELECT * FROM listings WHERE id = $1 LIMIT 1")
@@ -2202,7 +2307,7 @@ impl CatalogService {
     async fn fetch_product_detail(
         &self,
         product: CatalogProductCard,
-    ) -> AppAssetResult<CatalogProductDetail> {
+    ) -> CatalogResult<CatalogProductDetail> {
         let sales_plans = self
             .fetch_sales_plans_for_listing(product.listing_id)
             .await?;
@@ -2228,7 +2333,7 @@ impl CatalogService {
     async fn fetch_seller_profile_by_id(
         &self,
         seller_id: Uuid,
-    ) -> AppAssetResult<Option<CatalogSellerPublicProfile>> {
+    ) -> CatalogResult<Option<CatalogSellerPublicProfile>> {
         let row = sqlx::query("SELECT * FROM seller_public_profiles WHERE seller_id = $1 LIMIT 1")
             .bind(seller_id)
             .fetch_optional(&self.pool)
@@ -2240,7 +2345,7 @@ impl CatalogService {
     async fn fetch_or_refresh_seller_profile(
         &self,
         seller_id: Uuid,
-    ) -> AppAssetResult<CatalogSellerPublicProfile> {
+    ) -> CatalogResult<CatalogSellerPublicProfile> {
         if let Some(profile) = self.fetch_seller_profile_by_id(seller_id).await? {
             return Ok(profile);
         }
@@ -2285,7 +2390,7 @@ impl CatalogService {
     async fn fetch_sales_plans_for_listing(
         &self,
         listing_id: Uuid,
-    ) -> AppAssetResult<Vec<SalesPlanSummary>> {
+    ) -> CatalogResult<Vec<SalesPlanSummary>> {
         let rows = sqlx::query(
             r#"
             SELECT sp.*,
@@ -2309,10 +2414,10 @@ impl CatalogService {
         .map_err(map_db_error)?;
         rows.iter()
             .map(row_to_sales_plan_summary)
-            .collect::<AppAssetResult<Vec<_>>>()
+            .collect::<CatalogResult<Vec<_>>>()
     }
 
-    async fn fetch_sales_plan(&self, sales_plan_id: Uuid) -> AppAssetResult<SalesPlanSummary> {
+    async fn fetch_sales_plan(&self, sales_plan_id: Uuid) -> CatalogResult<SalesPlanSummary> {
         let row = sqlx::query(
             r#"
             SELECT sp.*,
@@ -2333,7 +2438,7 @@ impl CatalogService {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_db_error)?
-        .ok_or(AppAssetError::NotFound)?;
+        .ok_or(CatalogError::SalesPlanNotFound)?;
         row_to_sales_plan_summary(&row)
     }
 
@@ -2341,7 +2446,7 @@ impl CatalogService {
         &self,
         asset_id: Uuid,
         asset_version_id: Option<Uuid>,
-    ) -> AppAssetResult<ListingContext> {
+    ) -> CatalogResult<ListingContext> {
         let row = if let Some(asset_version_id) = asset_version_id {
             sqlx::query(
                 r#"
@@ -2386,7 +2491,7 @@ impl CatalogService {
             .await
             .map_err(map_db_error)?
         };
-        let row = row.ok_or(AppAssetError::NotFound)?;
+        let row = row.ok_or(CatalogError::ListingContextNotFound)?;
         ListingContext::from_row(&row)
     }
 
@@ -2394,7 +2499,7 @@ impl CatalogService {
         &self,
         asset_id: Uuid,
         asset_version_id: Option<Uuid>,
-    ) -> AppAssetResult<Value> {
+    ) -> CatalogResult<Value> {
         if let Some(asset_version_id) = asset_version_id {
             let row = sqlx::query(
                 r#"
@@ -2423,7 +2528,7 @@ impl CatalogService {
         &self,
         asset_id: Uuid,
         asset_version_id: Option<Uuid>,
-    ) -> AppAssetResult<CatalogChainSummary> {
+    ) -> CatalogResult<CatalogChainSummary> {
         let row = if let Some(asset_version_id) = asset_version_id {
             sqlx::query(
                 r#"
@@ -2475,7 +2580,7 @@ impl CatalogService {
     async fn fetch_marketplace_metrics(
         &self,
         product_id: Uuid,
-    ) -> AppAssetResult<Option<CatalogMarketplaceMetrics>> {
+    ) -> CatalogResult<Option<CatalogMarketplaceMetrics>> {
         let row = sqlx::query("SELECT * FROM marketplace_metrics WHERE product_id = $1 LIMIT 1")
             .bind(product_id)
             .fetch_optional(&self.pool)
@@ -2488,7 +2593,7 @@ impl CatalogService {
         &self,
         product_id: Uuid,
         asset_id: Uuid,
-    ) -> AppAssetResult<CatalogMarketplaceMetrics> {
+    ) -> CatalogResult<CatalogMarketplaceMetrics> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -2565,7 +2670,7 @@ impl CatalogService {
         query: &CatalogSearchQuery,
         response: &CatalogSearchResponse,
         tracking: &CatalogTrackingContext,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         if self.config.enable_impressions {
             let product_ids: Vec<Uuid> = response.items.iter().map(|item| item.id).collect();
             self.record_product_impressions(&product_ids, "search_result", tracking)
@@ -2581,7 +2686,7 @@ impl CatalogService {
         product_ids: &[Uuid],
         source: &str,
         tracking: &CatalogTrackingContext,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         if product_ids.is_empty() {
             return Ok(());
         }
@@ -2620,7 +2725,7 @@ impl CatalogService {
         product_id: Uuid,
         click_type: &str,
         tracking: &CatalogTrackingContext,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         if !self.config.enable_click_tracking {
             return Ok(());
         }
@@ -2649,7 +2754,7 @@ impl CatalogService {
         query: &CatalogSearchQuery,
         total: i64,
         tracking: &CatalogTrackingContext,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         let filters = json!({
             "category": query.category,
             "tags": query.tags,
@@ -2693,7 +2798,7 @@ impl CatalogService {
         &self,
         product_id: Uuid,
         tracking: &CatalogTrackingContext,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         if !self.config.enable_impressions {
             return Ok(());
         }
@@ -2733,17 +2838,15 @@ impl CatalogService {
         plan: &SalesPlanSummary,
         buyer_id: Uuid,
         quantity: i32,
-    ) -> AppAssetResult<()> {
+    ) -> CatalogResult<()> {
         if product.public_slug.trim().is_empty() {
-            return Err(AppAssetError::NotFound);
+            return Err(CatalogError::PublicProductNotFound);
         }
         if plan.status != SalesPlanStatus::Active {
-            return Err(AppAssetError::InvalidInput(
-                "sales plan inactive".to_string(),
-            ));
+            return Err(CatalogError::PurchaseSalesPlanInactive);
         }
         if buyer_id == product.seller_id {
-            return Err(AppAssetError::Forbidden);
+            return Err(CatalogError::PurchaseSelfForbidden);
         }
         let buyer_status: Option<String> =
             sqlx::query_scalar("SELECT status FROM users WHERE id = $1 LIMIT 1")
@@ -2752,28 +2855,22 @@ impl CatalogService {
                 .await
                 .map_err(map_db_error)?;
         if !matches!(buyer_status.as_deref(), Some("active")) {
-            return Err(AppAssetError::Forbidden);
+            return Err(CatalogError::PurchaseBuyerInactive);
         }
         let listing_status = self
             .fetch_listing(product.asset_id, product.asset_version_id)
             .await?;
         if !listing_status.listing_online() {
-            return Err(AppAssetError::InvalidInput("listing offline".to_string()));
+            return Err(CatalogError::PurchaseListingOffline);
         }
         if !listing_status.asset_review_approved() {
-            return Err(AppAssetError::InvalidInput(
-                "asset not approved".to_string(),
-            ));
+            return Err(CatalogError::PurchaseAssetNotApproved);
         }
         if !listing_status.asset_status_sellable() {
-            return Err(AppAssetError::InvalidInput(
-                "asset not sellable".to_string(),
-            ));
+            return Err(CatalogError::PurchaseAssetNotSellable);
         }
         if !listing_status.asset_version_active() {
-            return Err(AppAssetError::InvalidInput(
-                "asset version inactive".to_string(),
-            ));
+            return Err(CatalogError::PurchaseAssetVersionInactive);
         }
         let seller_active = self
             .fetch_seller_profile_by_id(product.seller_id)
@@ -2781,19 +2878,15 @@ impl CatalogService {
             .map(|p| p.status == "active")
             .unwrap_or(false);
         if !seller_active {
-            return Err(AppAssetError::InvalidInput("seller suspended".to_string()));
+            return Err(CatalogError::PurchaseSellerSuspended);
         }
         if quantity < plan.min_purchase_quantity {
-            return Err(AppAssetError::InvalidInput(
-                "quantity below minimum purchase quantity".to_string(),
-            ));
+            return Err(CatalogError::PurchaseQuantityBelowMin);
         }
         if let Some(max) = plan.max_purchase_quantity
             && quantity > max
         {
-            return Err(AppAssetError::InvalidInput(
-                "quantity exceeds maximum purchase quantity".to_string(),
-            ));
+            return Err(CatalogError::PurchaseQuantityExceedsMax);
         }
         Ok(())
     }
@@ -2867,7 +2960,7 @@ pub trait CatalogSearchEngine: Send + Sync {
         &self,
         pool: &PgPool,
         query: &CatalogSearchQuery,
-    ) -> AppAssetResult<CatalogSearchResponse>;
+    ) -> CatalogResult<CatalogSearchResponse>;
 }
 
 #[derive(Clone)]
@@ -2882,7 +2975,7 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
         &self,
         pool: &PgPool,
         query: &CatalogSearchQuery,
-    ) -> AppAssetResult<CatalogSearchResponse> {
+    ) -> CatalogResult<CatalogSearchResponse> {
         let mut builder = QueryBuilder::new(
             "SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name",
         );
@@ -2920,7 +3013,7 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
         let items = rows
             .iter()
             .map(row_to_product_card)
-            .collect::<AppAssetResult<Vec<_>>>()?;
+            .collect::<CatalogResult<Vec<_>>>()?;
         let mut count_builder = QueryBuilder::new("SELECT COUNT(1)");
         append_catalog_search_scope(
             &mut count_builder,
@@ -2953,19 +3046,25 @@ impl CatalogSearchEngine for PostgresCatalogSearchEngine {
 #[derive(Clone)]
 pub struct MeilisearchCatalogSearchEngine {
     pub endpoint: String,
+    pub fallback: PostgresCatalogSearchEngine,
 }
 
 #[async_trait]
 impl CatalogSearchEngine for MeilisearchCatalogSearchEngine {
     async fn search(
         &self,
-        _pool: &PgPool,
-        _query: &CatalogSearchQuery,
-    ) -> AppAssetResult<CatalogSearchResponse> {
-        Err(AppAssetError::ServiceUnavailable(format!(
-            "meilisearch catalog provider is not enabled at {}",
-            self.endpoint
-        )))
+        pool: &PgPool,
+        query: &CatalogSearchQuery,
+    ) -> CatalogResult<CatalogSearchResponse> {
+        if self.endpoint.trim().is_empty() {
+            warn!("meilisearch endpoint is empty; falling back to postgres catalog search");
+        } else {
+            warn!(
+                endpoint = %self.endpoint,
+                "meilisearch provider requested but adapter runs in postgres fallback mode"
+            );
+        }
+        self.fallback.search(pool, query).await
     }
 }
 
@@ -3009,7 +3108,7 @@ struct ListingContext {
 }
 
 impl ListingContext {
-    fn from_row(row: &PgRow) -> AppAssetResult<Self> {
+    fn from_row(row: &PgRow) -> CatalogResult<Self> {
         Ok(Self {
             id: row.try_get("id").map_err(map_db_error)?,
             title: row.try_get("title").map_err(map_db_error)?,
@@ -3091,11 +3190,11 @@ fn job_type_as_str(job_type: CatalogIndexJobType) -> &'static str {
     }
 }
 
-fn map_db_error(_err: impl std::fmt::Display) -> AppAssetError {
+fn map_db_error(_err: impl std::fmt::Display) -> CatalogError {
     if std::env::var("HERMES_CATALOG_DEBUG_ERRORS").ok().as_deref() == Some("1") {
-        AppAssetError::Unprocessable(_err.to_string())
+        CatalogError::Unprocessable(_err.to_string())
     } else {
-        AppAssetError::Internal
+        CatalogError::Internal
     }
 }
 
@@ -3108,7 +3207,7 @@ async fn append_catalog_event(
     aggregate_id: Uuid,
     actor_user_id: Option<Uuid>,
     payload: Value,
-) -> AppAssetResult<()> {
+) -> CatalogResult<()> {
     let subject = format!("hermes.{env}.{event_type}");
     PgOutboxRepository::new(pool.clone())
         .append_in_tx(
@@ -3127,7 +3226,7 @@ async fn append_catalog_event(
             },
         )
         .await
-        .map_err(|_| AppAssetError::Internal)?;
+        .map_err(|_| CatalogError::OutboxOperationFailed)?;
     Ok(())
 }
 
@@ -3138,8 +3237,11 @@ async fn append_catalog_outbox_event(
     aggregate_type: &str,
     aggregate_id: Uuid,
     payload: Value,
-) -> AppAssetResult<()> {
-    let mut tx = pool.begin().await.map_err(|_| AppAssetError::Internal)?;
+) -> CatalogResult<()> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| CatalogError::OutboxOperationFailed)?;
     append_catalog_event(
         pool,
         env,
@@ -3151,11 +3253,13 @@ async fn append_catalog_outbox_event(
         payload,
     )
     .await?;
-    tx.commit().await.map_err(|_| AppAssetError::Internal)?;
+    tx.commit()
+        .await
+        .map_err(|_| CatalogError::OutboxOperationFailed)?;
     Ok(())
 }
 
-fn row_to_category_summary(row: &PgRow) -> AppAssetResult<CatalogCategorySummary> {
+fn row_to_category_summary(row: &PgRow) -> CatalogResult<CatalogCategorySummary> {
     Ok(CatalogCategorySummary {
         id: row.try_get("id").map_err(map_db_error)?,
         code: row.try_get("code").map_err(map_db_error)?,
@@ -3190,7 +3294,7 @@ fn build_category_tree(mut flat: Vec<CatalogCategorySummary>) -> Vec<CatalogCate
     attach(None, &mut by_parent)
 }
 
-fn row_to_tag_summary(row: &PgRow) -> AppAssetResult<CatalogTagSummary> {
+fn row_to_tag_summary(row: &PgRow) -> CatalogResult<CatalogTagSummary> {
     Ok(CatalogTagSummary {
         id: row.try_get("id").map_err(map_db_error)?,
         slug: row.try_get("slug").map_err(map_db_error)?,
@@ -3221,7 +3325,7 @@ fn row_to_tag_summary(row: &PgRow) -> AppAssetResult<CatalogTagSummary> {
     })
 }
 
-fn row_to_seller_public_profile(row: &PgRow) -> AppAssetResult<CatalogSellerPublicProfile> {
+fn row_to_seller_public_profile(row: &PgRow) -> CatalogResult<CatalogSellerPublicProfile> {
     Ok(CatalogSellerPublicProfile {
         id: row.try_get("id").map_err(map_db_error)?,
         seller_id: row.try_get("seller_id").map_err(map_db_error)?,
@@ -3249,7 +3353,7 @@ fn row_to_seller_public_profile(row: &PgRow) -> AppAssetResult<CatalogSellerPubl
     })
 }
 
-fn row_to_product_card(row: &PgRow) -> AppAssetResult<CatalogProductCard> {
+fn row_to_product_card(row: &PgRow) -> CatalogResult<CatalogProductCard> {
     Ok(CatalogProductCard {
         id: row.try_get("id").map_err(map_db_error)?,
         listing_id: row.try_get("listing_id").map_err(map_db_error)?,
@@ -3287,7 +3391,7 @@ fn row_to_product_card(row: &PgRow) -> AppAssetResult<CatalogProductCard> {
     })
 }
 
-fn row_to_marketplace_metrics(row: &PgRow) -> AppAssetResult<CatalogMarketplaceMetrics> {
+fn row_to_marketplace_metrics(row: &PgRow) -> CatalogResult<CatalogMarketplaceMetrics> {
     Ok(CatalogMarketplaceMetrics {
         product_id: row.try_get("product_id").map_err(map_db_error)?,
         view_count: row.try_get("view_count").unwrap_or_default(),
@@ -3305,7 +3409,7 @@ fn row_to_marketplace_metrics(row: &PgRow) -> AppAssetResult<CatalogMarketplaceM
     })
 }
 
-fn row_to_index_job(row: &PgRow) -> AppAssetResult<CatalogIndexJobSummary> {
+fn row_to_index_job(row: &PgRow) -> CatalogResult<CatalogIndexJobSummary> {
     Ok(CatalogIndexJobSummary {
         id: row.try_get("id").map_err(map_db_error)?,
         product_id: row.try_get("product_id").ok(),
@@ -3332,7 +3436,7 @@ fn row_to_index_job(row: &PgRow) -> AppAssetResult<CatalogIndexJobSummary> {
     })
 }
 
-fn row_to_curation_summary(row: &PgRow) -> AppAssetResult<CatalogCurationSummary> {
+fn row_to_curation_summary(row: &PgRow) -> CatalogResult<CatalogCurationSummary> {
     Ok(CatalogCurationSummary {
         id: row.try_get("id").map_err(map_db_error)?,
         curation_key: row.try_get("curation_key").map_err(map_db_error)?,
@@ -3361,7 +3465,7 @@ fn row_to_curation_summary(row: &PgRow) -> AppAssetResult<CatalogCurationSummary
     })
 }
 
-fn row_to_sales_plan_summary(row: &PgRow) -> AppAssetResult<SalesPlanSummary> {
+fn row_to_sales_plan_summary(row: &PgRow) -> CatalogResult<SalesPlanSummary> {
     let billing_model_value = row
         .try_get::<String, _>("billing_model_text")
         .or_else(|_| row.try_get::<String, _>("billing_model"))
@@ -3441,11 +3545,9 @@ fn row_to_sales_plan_summary(row: &PgRow) -> AppAssetResult<SalesPlanSummary> {
     })
 }
 
-fn decimal_amount_to_cents(amount: Decimal) -> AppAssetResult<i64> {
+fn decimal_amount_to_cents(amount: Decimal) -> CatalogResult<i64> {
     let cents = (amount * Decimal::from(100)).round_dp(0);
-    cents
-        .to_i64()
-        .ok_or_else(|| AppAssetError::InvalidInput("price amount out of range".to_string()))
+    cents.to_i64().ok_or(CatalogError::PriceAmountOutOfRange)
 }
 
 async fn load_facets(
@@ -3453,7 +3555,7 @@ async fn load_facets(
     query: &CatalogSearchQuery,
     language: &str,
     trigram_threshold: f64,
-) -> AppAssetResult<CatalogFacets> {
+) -> CatalogResult<CatalogFacets> {
     let categories = load_facet_rows(
         pool,
         query,
@@ -3548,7 +3650,7 @@ async fn load_facet_rows(
     select_sql: &str,
     tail_sql: &str,
     from_extra_sql: Option<&str>,
-) -> AppAssetResult<Vec<PgRow>> {
+) -> CatalogResult<Vec<PgRow>> {
     let mut builder = QueryBuilder::<Postgres>::new(select_sql);
     append_catalog_search_scope(
         &mut builder,
@@ -3663,7 +3765,7 @@ fn append_catalog_search_scope(
     }
 }
 
-fn rows_to_facet_buckets(rows: Vec<PgRow>) -> AppAssetResult<Vec<CatalogFacetBucket>> {
+fn rows_to_facet_buckets(rows: Vec<PgRow>) -> CatalogResult<Vec<CatalogFacetBucket>> {
     rows.into_iter()
         .map(|row| {
             Ok(CatalogFacetBucket {

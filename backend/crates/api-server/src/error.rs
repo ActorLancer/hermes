@@ -48,6 +48,9 @@ pub enum ApiError {
         retry_after_seconds: Option<u64>,
     },
     InternalServerError,
+    InternalServerErrorWithDetails {
+        details: Option<Value>,
+    },
 }
 
 impl ApiError {
@@ -147,7 +150,12 @@ impl ApiError {
                 details: Some(details),
                 retry_after_seconds,
             },
-            Self::InternalServerError => Self::InternalServerError,
+            Self::InternalServerError => Self::InternalServerErrorWithDetails {
+                details: Some(details),
+            },
+            Self::InternalServerErrorWithDetails { .. } => Self::InternalServerErrorWithDetails {
+                details: Some(details),
+            },
         }
     }
 
@@ -160,7 +168,9 @@ impl ApiError {
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::InternalServerError | Self::InternalServerErrorWithDetails { .. } => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -173,7 +183,9 @@ impl ApiError {
             Self::Conflict { .. } => "conflict",
             Self::UnprocessableEntity { .. } => "unprocessable_entity",
             Self::TooManyRequests { .. } => "too_many_requests",
-            Self::InternalServerError => "internal_error",
+            Self::InternalServerError | Self::InternalServerErrorWithDetails { .. } => {
+                "internal_error"
+            }
         }
     }
 
@@ -186,7 +198,9 @@ impl ApiError {
             | Self::Conflict { message, .. }
             | Self::UnprocessableEntity { message, .. }
             | Self::TooManyRequests { message, .. } => message.clone(),
-            Self::InternalServerError => "internal server error".to_string(),
+            Self::InternalServerError | Self::InternalServerErrorWithDetails { .. } => {
+                "internal server error".to_string()
+            }
         }
     }
 
@@ -200,6 +214,7 @@ impl ApiError {
             | Self::UnprocessableEntity { details, .. }
             | Self::TooManyRequests { details, .. } => details.clone(),
             Self::InternalServerError => None,
+            Self::InternalServerErrorWithDetails { details } => details.clone(),
         }
     }
 }

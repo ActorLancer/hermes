@@ -1,7 +1,6 @@
-use app_assets::AppAssetError;
 use app_marketplace::{
-    CatalogCurationSummary, CatalogFacets, CatalogHideProductRequest, CatalogIndexJobSummary,
-    CatalogMarketplaceMetrics, CatalogProductCard, CatalogProductDetail,
+    CatalogCurationSummary, CatalogError, CatalogFacets, CatalogHideProductRequest,
+    CatalogIndexJobSummary, CatalogMarketplaceMetrics, CatalogProductCard, CatalogProductDetail,
     CatalogPublicProfileUpsertRequest, CatalogPurchaseIntentRequest, CatalogPurchaseIntentResponse,
     CatalogRestoreProductRequest, CatalogSearchQuery, CatalogSearchResponse,
     CatalogSellerPublicProfile, CatalogTagSummary, CatalogTrackingContext, normalize_catalog_slug,
@@ -14,6 +13,7 @@ use axum::{
 };
 use domain_authz::ResourceKind;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -24,16 +24,51 @@ use crate::{
     state::AppState,
 };
 
-fn map_asset_error(err: AppAssetError) -> ApiError {
-    match err {
-        AppAssetError::InvalidInput(msg) => ApiError::bad_request(msg),
-        AppAssetError::NotFound => ApiError::not_found("not found"),
-        AppAssetError::Forbidden => ApiError::forbidden("forbidden"),
-        AppAssetError::Conflict(msg) => ApiError::conflict(msg),
-        AppAssetError::Unprocessable(msg) => ApiError::unprocessable_entity(msg),
-        AppAssetError::ServiceUnavailable(msg) => ApiError::bad_request(msg),
-        AppAssetError::Internal => ApiError::InternalServerError,
-    }
+fn map_catalog_error(err: CatalogError) -> ApiError {
+    let catalog_error_code = err.code().to_string();
+    let api_error = match err {
+        CatalogError::InvalidInput(msg) => ApiError::bad_request(msg),
+        CatalogError::NotFound => ApiError::not_found("not found"),
+        CatalogError::Forbidden => ApiError::forbidden("forbidden"),
+        CatalogError::Conflict(msg) => ApiError::conflict(msg),
+        CatalogError::Unprocessable(msg) => ApiError::unprocessable_entity(msg),
+        CatalogError::ServiceUnavailable(msg) => ApiError::bad_request(msg),
+        CatalogError::Internal => ApiError::InternalServerError,
+        CatalogError::PublicProductNotFound => ApiError::not_found("product not found"),
+        CatalogError::SellerProfileNotFound => ApiError::not_found("seller profile not found"),
+        CatalogError::SalesPlanNotFound => ApiError::not_found("sales plan not found"),
+        CatalogError::SellerProductNotFound => ApiError::not_found("seller product not found"),
+        CatalogError::AdminProductNotFound => ApiError::not_found("product not found"),
+        CatalogError::ListingContextNotFound => ApiError::not_found("listing not found"),
+        CatalogError::PurchasePlanProductMismatch => {
+            ApiError::forbidden("sales plan does not belong to product")
+        }
+        CatalogError::PurchaseSalesPlanInactive => ApiError::bad_request("sales plan inactive"),
+        CatalogError::PurchaseSelfForbidden => {
+            ApiError::forbidden("buyer cannot purchase own product")
+        }
+        CatalogError::PurchaseBuyerInactive => ApiError::forbidden("buyer is not active"),
+        CatalogError::PurchaseListingOffline => ApiError::bad_request("listing offline"),
+        CatalogError::PurchaseAssetNotApproved => ApiError::bad_request("asset not approved"),
+        CatalogError::PurchaseAssetNotSellable => ApiError::bad_request("asset not sellable"),
+        CatalogError::PurchaseAssetVersionInactive => {
+            ApiError::bad_request("asset version inactive")
+        }
+        CatalogError::PurchaseSellerSuspended => ApiError::bad_request("seller suspended"),
+        CatalogError::PurchaseQuantityBelowMin => {
+            ApiError::bad_request("quantity below minimum purchase quantity")
+        }
+        CatalogError::PurchaseQuantityExceedsMax => {
+            ApiError::bad_request("quantity exceeds maximum purchase quantity")
+        }
+        CatalogError::PriceAmountInvalid => ApiError::unprocessable_entity("invalid price amount"),
+        CatalogError::PriceAmountOutOfRange => {
+            ApiError::unprocessable_entity("price amount out of range")
+        }
+        CatalogError::SerializationFailed => ApiError::InternalServerError,
+        CatalogError::OutboxOperationFailed => ApiError::InternalServerError,
+    };
+    api_error.with_details(json!({ "catalog_error_code": catalog_error_code }))
 }
 
 fn catalog_service(state: &AppState) -> Result<&app_marketplace::CatalogService, ApiError> {
@@ -270,7 +305,7 @@ pub async fn list_public_products(
     let out = catalog_service(&state)?
         .search_public_products(q.into_search_query(), tracking)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -289,7 +324,7 @@ pub async fn get_public_product_detail(
     let out = catalog_service(&state)?
         .get_public_product_by_slug(&slug, tracking)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -300,7 +335,7 @@ pub async fn list_public_categories(
     let out = catalog_service(&state)?
         .list_public_categories()
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -312,7 +347,7 @@ pub async fn list_public_tags(
     let out = catalog_service(&state)?
         .list_public_tags(query.r#type.as_deref())
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -324,7 +359,7 @@ pub async fn get_public_facets(
     let out = catalog_service(&state)?
         .get_public_facets(q.into_search_query())
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -336,7 +371,7 @@ pub async fn get_public_seller_profile(
     let out = catalog_service(&state)?
         .list_public_seller_profile(&seller_slug)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -364,7 +399,7 @@ pub async fn create_purchase_intent(
             header_value(&headers, "x-request-id"),
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -384,7 +419,7 @@ pub async fn list_me_marketplace_favorites(
     let out = catalog_service(&state)?
         .list_me_favorites(user.user_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -405,7 +440,7 @@ pub async fn add_me_marketplace_favorite(
     let out = catalog_service(&state)?
         .add_me_favorite(user.user_id, product_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -426,7 +461,7 @@ pub async fn remove_me_marketplace_favorite(
     catalog_service(&state)?
         .remove_me_favorite(user.user_id, product_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -446,7 +481,7 @@ pub async fn list_me_marketplace_recently_viewed(
     let out = catalog_service(&state)?
         .list_me_recently_viewed(user.user_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -466,7 +501,7 @@ pub async fn list_seller_marketplace_products(
     let out = catalog_service(&state)?
         .list_seller_products(user.user_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -487,7 +522,7 @@ pub async fn get_seller_marketplace_product(
     let out = catalog_service(&state)?
         .get_seller_product(user.user_id, product_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -508,7 +543,7 @@ pub async fn get_seller_marketplace_product_metrics(
     let out = catalog_service(&state)?
         .get_seller_metrics(user.user_id, product_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -529,11 +564,11 @@ pub async fn refresh_seller_marketplace_product_index(
     let product = catalog_service(&state)?
         .get_seller_product(user.user_id, product_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     let out = catalog_service(&state)?
         .refresh_index_for_product(product.product.id, "seller_refresh")
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -553,7 +588,7 @@ pub async fn get_seller_public_profile(
     let out = catalog_service(&state)?
         .get_or_create_seller_public_profile(user.user_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -574,7 +609,7 @@ pub async fn upsert_seller_public_profile(
     let out = catalog_service(&state)?
         .create_or_update_public_profile(user.user_id, req)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -588,7 +623,7 @@ pub async fn list_admin_catalog_products(
     let out = catalog_service(&state)?
         .list_admin_products(q.status)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -607,7 +642,7 @@ pub async fn get_admin_catalog_product(
     let out = catalog_service(&state)?
         .get_admin_product(product_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -629,7 +664,7 @@ pub async fn hide_admin_catalog_product(
     let out = catalog_service(&state)?
         .hide_product(product_id, req)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -651,7 +686,7 @@ pub async fn restore_admin_catalog_product(
     let out = catalog_service(&state)?
         .restore_product(product_id, req)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -672,7 +707,7 @@ pub async fn refresh_admin_catalog_product_index(
     let out = catalog_service(&state)?
         .refresh_index_for_product(product_id, "admin_refresh")
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -686,7 +721,7 @@ pub async fn list_admin_catalog_index_jobs(
     let out = catalog_service(&state)?
         .list_index_jobs(q.status)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -707,7 +742,7 @@ pub async fn retry_admin_catalog_index_job(
     let out = catalog_service(&state)?
         .retry_index_job(job_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -727,7 +762,7 @@ pub async fn list_admin_catalog_categories(
     let out = catalog_service(&state)?
         .list_public_categories()
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -756,7 +791,7 @@ pub async fn create_admin_catalog_category(
             req.is_active.unwrap_or(true),
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -786,7 +821,7 @@ pub async fn update_admin_catalog_category(
             req.is_active.unwrap_or(true),
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -806,7 +841,7 @@ pub async fn list_admin_catalog_tags(
     let out = catalog_service(&state)?
         .list_public_tags(None)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -834,7 +869,7 @@ pub async fn create_admin_catalog_tag(
             req.status.unwrap_or_else(|| "active".to_string()),
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -863,7 +898,7 @@ pub async fn update_admin_catalog_tag(
             req.status.unwrap_or_else(|| "active".to_string()),
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -883,7 +918,7 @@ pub async fn list_admin_catalog_curations(
     let out = catalog_service(&state)?
         .list_admin_curations()
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -915,7 +950,7 @@ pub async fn create_admin_catalog_curation(
             user.user_id,
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -948,7 +983,7 @@ pub async fn update_admin_catalog_curation(
             user.user_id,
         )
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(out))
 }
 
@@ -969,6 +1004,6 @@ pub async fn delete_admin_catalog_curation(
     catalog_service(&state)?
         .delete_curation(curation_id)
         .await
-        .map_err(map_asset_error)?;
+        .map_err(map_catalog_error)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
