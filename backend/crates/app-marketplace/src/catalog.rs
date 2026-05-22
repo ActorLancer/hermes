@@ -5,12 +5,12 @@ use async_trait::async_trait;
 use domain_marketplace::{
     CatalogCategorySummary, CatalogCurationStatus, CatalogCurationSummary, CatalogFacetBucket,
     CatalogFacets, CatalogFavoriteSummary, CatalogHideProductRequest, CatalogIndexJobSummary,
-    CatalogIndexJobType, CatalogMarketplaceMetrics, CatalogProductCard, CatalogProductDetail,
-    CatalogProductStatus, CatalogPublicProfileUpsertRequest, CatalogPurchaseIntentNext,
-    CatalogPurchaseIntentRequest, CatalogPurchaseIntentResponse, CatalogPurchasePriceSnapshot,
-    CatalogRecentlyViewedSummary, CatalogRestoreProductRequest, CatalogSearchResponse,
-    CatalogSearchSort, CatalogSellerPublicProfile, CatalogTagStatus, CatalogTagSummary,
-    normalize_catalog_slug,
+    CatalogIndexJobType, CatalogMarketplaceMetrics, CatalogPreviewField, CatalogPreviewSummary,
+    CatalogProductCard, CatalogProductDetail, CatalogProductStatus,
+    CatalogPublicProfileUpsertRequest, CatalogPurchaseIntentNext, CatalogPurchaseIntentRequest,
+    CatalogPurchaseIntentResponse, CatalogPurchasePriceSnapshot, CatalogRecentlyViewedSummary,
+    CatalogRestoreProductRequest, CatalogSearchResponse, CatalogSearchSort,
+    CatalogSellerPublicProfile, CatalogTagStatus, CatalogTagSummary, normalize_catalog_slug,
 };
 use infra_config::{
     CatalogConfig, CatalogSearchFreshnessConfig, CatalogSearchRelevanceWeightsConfig,
@@ -77,6 +77,8 @@ pub enum CatalogError {
     PurchaseSelfForbidden,
     #[error("buyer account is not active")]
     PurchaseBuyerInactive,
+    #[error("buyer email is not verified")]
+    PurchaseBuyerEmailNotVerified,
     #[error("listing offline")]
     PurchaseListingOffline,
     #[error("asset not approved")]
@@ -121,6 +123,7 @@ impl CatalogError {
             Self::PurchaseSalesPlanInactive => "purchase_sales_plan_inactive",
             Self::PurchaseSelfForbidden => "purchase_self_forbidden",
             Self::PurchaseBuyerInactive => "purchase_buyer_inactive",
+            Self::PurchaseBuyerEmailNotVerified => "purchase_buyer_email_not_verified",
             Self::PurchaseListingOffline => "purchase_listing_offline",
             Self::PurchaseAssetNotApproved => "purchase_asset_not_approved",
             Self::PurchaseAssetNotSellable => "purchase_asset_not_sellable",
@@ -135,6 +138,9 @@ impl CatalogError {
         }
     }
 }
+
+const MAX_PREVIEW_FIELDS: usize = 200;
+const MAX_SEARCH_DATA_FIELDS: usize = 128;
 
 impl CatalogService {
     pub fn new(
@@ -742,7 +748,8 @@ impl CatalogService {
             .await?
             .filter(|card| card.seller_id == seller_id)
             .ok_or(CatalogError::SellerProductNotFound)?;
-        self.recalculate_metrics(product.id, product.asset_id).await
+        self.recalculate_metrics(product.id, product.listing_id, product.asset_id)
+            .await
     }
 
     pub async fn refresh_index_for_product(
@@ -1308,7 +1315,7 @@ impl CatalogService {
             .fetch_chain_summary(product.asset_id, product.asset_version_id)
             .await?;
         let metrics = self
-            .recalculate_metrics(product.id, product.asset_id)
+            .recalculate_metrics(product.id, listing.id, product.asset_id)
             .await?;
         let public = Self::is_public_product(
             listing.asset_review_approved(),
@@ -1480,6 +1487,18 @@ impl CatalogService {
         chain_summary: &CatalogChainSummary,
         metrics: &CatalogMarketplaceMetrics,
     ) -> CatalogResult<()> {
+        let preview_fields = if product.preview_available {
+            self.fetch_schema_preview_fields(
+                product.asset_id,
+                product.asset_version_id,
+                MAX_SEARCH_DATA_FIELDS,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        let data_fields = collect_search_data_fields(&preview_fields, MAX_SEARCH_DATA_FIELDS);
+        let data_fields_text = data_fields.join(" ");
         let text = [
             product.title.clone(),
             product.subtitle.clone().unwrap_or_default(),
@@ -1489,6 +1508,7 @@ impl CatalogService {
             seller_profile.display_name.clone(),
             listing.tags.join(" "),
             listing.delivery_modes.join(" "),
+            data_fields_text,
         ]
         .join(" ")
         .trim()
@@ -1533,7 +1553,7 @@ impl CatalogService {
             "keywords": keywords,
             "tags": normalized_tags.clone(),
             "categories": category_ids,
-            "data_fields": [],
+            "data_fields": data_fields.clone(),
             "delivery_modes": listing.delivery_modes.clone(),
             "quality_score": product.quality_score,
             "chain_verified": product.chain_verified,
@@ -2340,6 +2360,14 @@ impl CatalogService {
         let sales_plans = self
             .fetch_sales_plans_for_listing(product.listing_id)
             .await?;
+        let preview = self
+            .fetch_preview_summary(
+                product.asset_id,
+                product.asset_version_id,
+                product.sample_available,
+                product.preview_available,
+            )
+            .await?;
         let seller_profile = self.fetch_seller_profile_by_id(product.seller_id).await?;
         let metrics = self.fetch_marketplace_metrics(product.id).await?;
         let quality_summary = self
@@ -2353,6 +2381,7 @@ impl CatalogService {
             product,
             quality_summary,
             chain_proof_summary: chain_summary.summary,
+            preview,
             seller_profile,
             sales_plans,
             metrics,
@@ -2553,6 +2582,92 @@ impl CatalogService {
         Ok(json!({}))
     }
 
+    async fn fetch_preview_summary(
+        &self,
+        asset_id: Uuid,
+        asset_version_id: Option<Uuid>,
+        sample_available: bool,
+        preview_available: bool,
+    ) -> CatalogResult<CatalogPreviewSummary> {
+        let fields = if preview_available {
+            self.fetch_schema_preview_fields(asset_id, asset_version_id, MAX_PREVIEW_FIELDS)
+                .await?
+        } else {
+            Vec::new()
+        };
+        Ok(CatalogPreviewSummary {
+            sample_available,
+            preview_available,
+            fields,
+        })
+    }
+
+    async fn fetch_schema_preview_fields(
+        &self,
+        asset_id: Uuid,
+        asset_version_id: Option<Uuid>,
+        max_fields: usize,
+    ) -> CatalogResult<Vec<CatalogPreviewField>> {
+        if max_fields == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                t.table_name,
+                c.canonical_name,
+                c.arrow_type,
+                c.description,
+                c.ordinal
+            FROM data_asset_tables t
+            JOIN data_asset_table_columns c ON c.table_id = t.id
+            WHERE t.asset_id = $1
+              AND t.version_id = COALESCE(
+                $2::uuid,
+                (SELECT current_version_id FROM data_assets WHERE id = $1)
+              )
+            ORDER BY t.table_name ASC, c.ordinal ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(asset_id)
+        .bind(asset_version_id)
+        .bind(max_fields as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+
+        let fields = rows
+            .into_iter()
+            .filter_map(|row| {
+                let name = row
+                    .try_get::<String, _>("canonical_name")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(CatalogPreviewField {
+                    table_name: row.try_get("table_name").ok(),
+                    name,
+                    field_type: row
+                        .try_get::<String, _>("arrow_type")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    description: row
+                        .try_get::<Option<String>, _>("description")
+                        .ok()
+                        .flatten()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty()),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(fields)
+    }
+
     async fn fetch_chain_summary(
         &self,
         asset_id: Uuid,
@@ -2621,26 +2736,34 @@ impl CatalogService {
     async fn recalculate_metrics(
         &self,
         product_id: Uuid,
+        listing_id: Uuid,
         asset_id: Uuid,
     ) -> CatalogResult<CatalogMarketplaceMetrics> {
         let row = sqlx::query(
             r#"
             SELECT
               (SELECT COUNT(1)::bigint FROM catalog_impressions WHERE product_id = $1) AS view_count,
+              (SELECT MAX(created_at) FROM catalog_impressions WHERE product_id = $1) AS last_viewed_at,
               (SELECT COUNT(1)::bigint FROM catalog_clicks WHERE product_id = $1) AS click_count,
+              (SELECT COUNT(1)::bigint FROM catalog_favorites WHERE product_id = $1) AS favorite_count,
               (SELECT COUNT(DISTINCT o.id)::bigint
                  FROM order_items oi
                  JOIN orders o ON o.id = oi.order_id
-                WHERE oi.asset_id = $2) AS order_count,
+                WHERE oi.listing_id = $2) AS order_count,
               (SELECT COUNT(DISTINCT o.id)::bigint
                  FROM order_items oi
                  JOIN orders o ON o.id = oi.order_id
-                WHERE oi.asset_id = $2 AND o.status = 'paid') AS paid_order_count,
-              (SELECT COUNT(1)::bigint FROM delivery_download_access_logs WHERE asset_id = $2) AS download_delivery_count,
-              (SELECT COUNT(1)::bigint FROM api_call_access_logs WHERE asset_id = $2) AS api_call_count
+                WHERE oi.listing_id = $2 AND o.status = 'paid') AS paid_order_count,
+              (SELECT MAX(o.created_at)
+                 FROM order_items oi
+                 JOIN orders o ON o.id = oi.order_id
+                WHERE oi.listing_id = $2) AS last_ordered_at,
+              (SELECT COUNT(1)::bigint FROM delivery_download_access_logs WHERE asset_id = $3) AS download_delivery_count,
+              (SELECT COUNT(1)::bigint FROM api_call_access_logs WHERE asset_id = $3) AS api_call_count
             "#,
         )
         .bind(product_id)
+        .bind(listing_id)
         .bind(asset_id)
         .fetch_optional(&self.pool)
         .await
@@ -2652,6 +2775,10 @@ impl CatalogService {
         let click_count = row
             .as_ref()
             .and_then(|r| r.try_get::<i64, _>("click_count").ok())
+            .unwrap_or_default();
+        let favorite_count = row
+            .as_ref()
+            .and_then(|r| r.try_get::<i64, _>("favorite_count").ok())
             .unwrap_or_default();
         let order_count = row
             .as_ref()
@@ -2669,17 +2796,31 @@ impl CatalogService {
             .as_ref()
             .and_then(|r| r.try_get::<i64, _>("api_call_count").ok())
             .unwrap_or_default();
+        let last_viewed_at = row
+            .as_ref()
+            .and_then(|r| {
+                r.try_get::<Option<OffsetDateTime>, _>("last_viewed_at")
+                    .ok()
+            })
+            .flatten();
+        let last_ordered_at = row
+            .as_ref()
+            .and_then(|r| {
+                r.try_get::<Option<OffsetDateTime>, _>("last_ordered_at")
+                    .ok()
+            })
+            .flatten();
         Ok(CatalogMarketplaceMetrics {
             product_id,
             view_count,
             click_count,
-            favorite_count: 0,
+            favorite_count,
             order_count,
             paid_order_count,
             download_delivery_count,
             api_call_count,
-            last_viewed_at: None,
-            last_ordered_at: None,
+            last_viewed_at,
+            last_ordered_at,
             popularity_score: view_count as f64
                 + click_count as f64 * 2.0
                 + order_count as f64 * 5.0,
@@ -2877,14 +3018,28 @@ impl CatalogService {
         if buyer_id == product.seller_id {
             return Err(CatalogError::PurchaseSelfForbidden);
         }
-        let buyer_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM users WHERE id = $1 LIMIT 1")
+        let buyer_row =
+            sqlx::query("SELECT status, email_verified_at FROM users WHERE id = $1 LIMIT 1")
                 .bind(buyer_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(map_db_error)?;
+        let buyer_status = buyer_row
+            .as_ref()
+            .and_then(|row| row.try_get::<String, _>("status").ok());
         if !matches!(buyer_status.as_deref(), Some("active")) {
             return Err(CatalogError::PurchaseBuyerInactive);
+        }
+        let buyer_email_verified = buyer_row
+            .as_ref()
+            .and_then(|row| {
+                row.try_get::<Option<OffsetDateTime>, _>("email_verified_at")
+                    .ok()
+            })
+            .flatten()
+            .is_some();
+        if !buyer_email_verified {
+            return Err(CatalogError::PurchaseBuyerEmailNotVerified);
         }
         let listing_status = self
             .fetch_listing(product.asset_id, product.asset_version_id)
@@ -3329,6 +3484,24 @@ fn compute_freshness_score(
     (-std::f64::consts::LN_2 * (age_seconds / half_life_seconds))
         .exp()
         .clamp(0.0, 1.0)
+}
+
+fn collect_search_data_fields(fields: &[CatalogPreviewField], limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(fields.len().min(limit));
+    for field in fields {
+        let normalized = normalize_catalog_slug(&field.name);
+        if normalized.is_empty() || out.contains(&normalized) {
+            continue;
+        }
+        out.push(normalized);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 fn map_db_error(_err: impl std::fmt::Display) -> CatalogError {
@@ -4023,5 +4196,54 @@ mod tests {
         let ref_at = now - time::Duration::hours(24);
         let score = compute_freshness_score(ref_at, 24, now);
         assert!((score - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn collect_search_data_fields_deduplicates_and_normalizes() {
+        let fields = vec![
+            CatalogPreviewField {
+                table_name: Some("main".to_string()),
+                name: "City Name".to_string(),
+                field_type: "utf8".to_string(),
+                description: None,
+            },
+            CatalogPreviewField {
+                table_name: Some("main".to_string()),
+                name: "city-name".to_string(),
+                field_type: "utf8".to_string(),
+                description: None,
+            },
+            CatalogPreviewField {
+                table_name: Some("main".to_string()),
+                name: "Temperature".to_string(),
+                field_type: "float64".to_string(),
+                description: None,
+            },
+        ];
+        let out = collect_search_data_fields(&fields, 10);
+        assert_eq!(
+            out,
+            vec!["city-name".to_string(), "temperature".to_string()]
+        );
+    }
+
+    #[test]
+    fn collect_search_data_fields_respects_limit() {
+        let fields = vec![
+            CatalogPreviewField {
+                table_name: None,
+                name: "a".to_string(),
+                field_type: "int64".to_string(),
+                description: None,
+            },
+            CatalogPreviewField {
+                table_name: None,
+                name: "b".to_string(),
+                field_type: "int64".to_string(),
+                description: None,
+            },
+        ];
+        let out = collect_search_data_fields(&fields, 1);
+        assert_eq!(out, vec!["a".to_string()]);
     }
 }

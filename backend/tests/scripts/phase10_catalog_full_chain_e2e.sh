@@ -206,6 +206,10 @@ detail_body="$(body_of "$detail_resp")"
 echo "$detail_body" | jq -e '.sales_plans | length >= 1' >/dev/null || fail "detail missing sales_plans"
 echo "$detail_body" | jq -e '.quality_summary != null' >/dev/null || fail "detail missing quality summary"
 echo "$detail_body" | jq -e '.chain_proof_summary != null' >/dev/null || fail "detail missing chain proof summary"
+echo "$detail_body" | jq -e '.preview.sample_available | type == "boolean"' >/dev/null || fail "detail missing preview.sample_available"
+echo "$detail_body" | jq -e '.preview.preview_available | type == "boolean"' >/dev/null || fail "detail missing preview.preview_available"
+echo "$detail_body" | jq -e '.preview.fields | type == "array"' >/dev/null || fail "detail missing preview.fields"
+echo "$detail_body" | jq -e '[.preview.fields[] | has("name") and has("type")] | all' >/dev/null || fail "preview fields shape invalid"
 if echo "$detail_body" | grep -Eqi '(minio_object_key|provider_credential|download_token|buyer_id)'; then
   fail "detail leaks sensitive fields"
 fi
@@ -253,6 +257,18 @@ fi
 
 purchase_slug="$(body_of "$detail_resp" | jq -r '.product.public_slug // .public_slug // empty')"
 [[ -n "$purchase_slug" && "$purchase_slug" != "null" ]] || fail "purchase slug missing"
+buyer_email_verified_at="$(psql "$PG_URL" -Atc "select coalesce(to_char(email_verified_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), '') from users where username='${BUYER_USERNAME}' limit 1;")"
+[[ -n "$buyer_email_verified_at" ]] || fail "buyer email_verified_at missing before unverified guard checks"
+psql "$PG_URL" -v ON_ERROR_STOP=1 -c "update users set email_verified_at = null, updated_at = now() where username='${BUYER_USERNAME}';" >/dev/null
+
+purchase_intent_unverified_resp="$(request POST "/api/v1/catalog/products/${purchase_slug}/purchase-intents" "$(jq -n --arg spid "$sales_plan_id" '{sales_plan_id:$spid,quantity:1}')" "$BUYER_TOKEN")"
+assert_status "$(status_of "$purchase_intent_unverified_resp")" 403 "purchase intent denied for unverified buyer"
+order_unverified_resp="$(request POST /api/v1/orders "$(jq -n --arg lid "$listing_id" --arg spid "$sales_plan_id" --arg spvid "$sales_plan_version_id" '{listing_id:$lid,sales_plan_id:$spid,sales_plan_version_id:$spvid,quantity:1}')" "$BUYER_TOKEN" "Idempotency-Key: catalog-unverified-order-${RUN_SUFFIX}")"
+assert_status "$(status_of "$order_unverified_resp")" 403 "order create denied for unverified buyer"
+
+psql "$PG_URL" -v ON_ERROR_STOP=1 -c "update users set email_verified_at='${buyer_email_verified_at}'::timestamptz, updated_at = now() where username='${BUYER_USERNAME}';" >/dev/null
+pass "email verification guard enforced for purchase intent and order create"
+
 purchase_intent_resp="$(request POST "/api/v1/catalog/products/${purchase_slug}/purchase-intents" "$(jq -n --arg spid "$sales_plan_id" '{sales_plan_id:$spid,quantity:1}')" "$BUYER_TOKEN")"
 assert_status "$(status_of "$purchase_intent_resp")" 200 "purchase intent"
 echo "$(body_of "$purchase_intent_resp")" | jq -e '.can_purchase == true' >/dev/null || fail "purchase intent not purchaseable"
@@ -274,8 +290,15 @@ search_query_count="$(psql "$PG_URL" -Atc "select count(1) from catalog_search_q
 [[ "${search_query_count:-0}" -ge 1 ]] || fail "search query logs not recorded"
 pass "catalog search/detail tracking recorded"
 
+seller_metrics_after_view_resp="$(request GET "/api/v1/seller/marketplace/products/${catalog_product_id}/metrics" "" "$SELLER_TOKEN")"
+assert_status "$(status_of "$seller_metrics_after_view_resp")" 200 "seller metrics after detail views"
+echo "$(body_of "$seller_metrics_after_view_resp")" | jq -e '.last_viewed_at != null' >/dev/null || fail "last_viewed_at not updated after detail views"
+
 favorite_add_resp="$(request POST "/api/v1/me/marketplace/favorites/${catalog_product_id}" "" "$BUYER_TOKEN")"
 assert_status "$(status_of "$favorite_add_resp")" 200 "buyer add favorite"
+seller_metrics_after_favorite_resp="$(request GET "/api/v1/seller/marketplace/products/${catalog_product_id}/metrics" "" "$SELLER_TOKEN")"
+assert_status "$(status_of "$seller_metrics_after_favorite_resp")" 200 "seller metrics after favorite"
+echo "$(body_of "$seller_metrics_after_favorite_resp")" | jq -e '.favorite_count >= 1' >/dev/null || fail "favorite_count not updated after adding favorite"
 favorite_list_resp="$(request GET "/api/v1/me/marketplace/favorites" "" "$BUYER_TOKEN")"
 assert_status "$(status_of "$favorite_list_resp")" 200 "buyer list favorites"
 echo "$(body_of "$favorite_list_resp")" | jq -e 'map(select(.product.id == "'"$catalog_product_id"'")) | length >= 1' >/dev/null || fail "favorite list missing product"
@@ -294,6 +317,10 @@ pass "order created order_id=$order_id"
 
 order_paid_resp="$(request POST "/api/v1/orders/${order_id}/payments/mock/pay" "" "$BUYER_TOKEN" "Idempotency-Key: catalog-pay-$(date +%s)")"
 assert_status "$(status_of "$order_paid_resp")" 200 "mock pay order"
+seller_metrics_after_order_resp="$(request GET "/api/v1/seller/marketplace/products/${catalog_product_id}/metrics" "" "$SELLER_TOKEN")"
+assert_status "$(status_of "$seller_metrics_after_order_resp")" 200 "seller metrics after order"
+echo "$(body_of "$seller_metrics_after_order_resp")" | jq -e '.order_count >= 1' >/dev/null || fail "order_count not updated after order"
+echo "$(body_of "$seller_metrics_after_order_resp")" | jq -e '.last_ordered_at != null' >/dev/null || fail "last_ordered_at not updated after order"
 
 hide_resp="$(request POST "/api/v1/admin/catalog/products/${catalog_product_id}/hide" '{"reason":"phase10 test hide"}' "$ADMIN_TOKEN")"
 assert_status "$(status_of "$hide_resp")" 200 "admin hide catalog product"

@@ -260,6 +260,8 @@ impl DefaultAuthorizationService {
             "asset:suspend",
             "asset_file:upload_own",
             "asset_file:download_raw_own",
+            "catalog:purchase_intent",
+            "order:create",
             "authz:role_assign",
             "authz:role_revoke",
         ];

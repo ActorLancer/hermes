@@ -49,6 +49,16 @@ export type CatalogProductDetail = CatalogProductCard & {
   } | null;
   quality_summary?: Record<string, unknown>;
   chain_proof_summary?: Record<string, unknown>;
+  preview: {
+    sample_available: boolean;
+    preview_available: boolean;
+    fields: Array<{
+      table_name?: string | null;
+      name: string;
+      type: string;
+      description?: string | null;
+    }>;
+  };
   sales_plans: Array<{
     id: string;
     name: string;

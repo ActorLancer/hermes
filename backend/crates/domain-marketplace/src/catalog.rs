@@ -185,9 +185,26 @@ pub struct CatalogProductDetail {
     pub description: Option<String>,
     pub quality_summary: Value,
     pub chain_proof_summary: Value,
+    pub preview: CatalogPreviewSummary,
     pub seller_profile: Option<CatalogSellerPublicProfile>,
     pub sales_plans: Vec<SalesPlanSummary>,
     pub metrics: Option<CatalogMarketplaceMetrics>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CatalogPreviewSummary {
+    pub sample_available: bool,
+    pub preview_available: bool,
+    pub fields: Vec<CatalogPreviewField>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CatalogPreviewField {
+    pub table_name: Option<String>,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

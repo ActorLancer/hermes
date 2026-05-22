@@ -32,6 +32,27 @@ impl PaymentService {
             .await
             .map_err(|_| AppPaymentError::Internal)?;
 
+        let buyer_row =
+            sqlx::query("SELECT status, email_verified_at FROM users WHERE id = $1 LIMIT 1")
+                .bind(buyer_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| AppPaymentError::Internal)?
+                .ok_or(AppPaymentError::Forbidden)?;
+        let buyer_status: String = buyer_row
+            .try_get("status")
+            .map_err(|_| AppPaymentError::Internal)?;
+        if buyer_status != "active" {
+            return Err(AppPaymentError::Forbidden);
+        }
+        let buyer_email_verified = buyer_row
+            .try_get::<Option<time::OffsetDateTime>, _>("email_verified_at")
+            .map_err(|_| AppPaymentError::Internal)?
+            .is_some();
+        if !buyer_email_verified {
+            return Err(AppPaymentError::Forbidden);
+        }
+
         let listing_row = sqlx::query(
             r#"
             SELECT id, seller_id, asset_id, asset_version_id, status::text AS status,

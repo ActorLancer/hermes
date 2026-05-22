@@ -40,6 +40,7 @@ mod m20260522_000037_add_license_chain_projection_events;
 mod m20260522_000038_phase10_catalog_marketplace;
 mod m20260522_000039_phase10_catalog_me_features;
 mod m20260522_000040_catalog_search_freshness;
+mod m20260522_000041_catalog_metrics_query_indexes;
 
 pub struct Migrator;
 
@@ -87,6 +88,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260522_000038_phase10_catalog_marketplace::Migration),
             Box::new(m20260522_000039_phase10_catalog_me_features::Migration),
             Box::new(m20260522_000040_catalog_search_freshness::Migration),
+            Box::new(m20260522_000041_catalog_metrics_query_indexes::Migration),
         ]
     }
 }

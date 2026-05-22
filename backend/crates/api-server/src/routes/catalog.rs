@@ -48,6 +48,9 @@ fn map_catalog_error(err: CatalogError) -> ApiError {
             ApiError::forbidden("buyer cannot purchase own product")
         }
         CatalogError::PurchaseBuyerInactive => ApiError::forbidden("buyer is not active"),
+        CatalogError::PurchaseBuyerEmailNotVerified => {
+            ApiError::forbidden("buyer email is not verified")
+        }
         CatalogError::PurchaseListingOffline => ApiError::bad_request("listing offline"),
         CatalogError::PurchaseAssetNotApproved => ApiError::bad_request("asset not approved"),
         CatalogError::PurchaseAssetNotSellable => ApiError::bad_request("asset not sellable"),
