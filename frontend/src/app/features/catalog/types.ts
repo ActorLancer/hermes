@@ -69,9 +69,13 @@ export type CatalogSearchResponse = {
 export type CatalogPurchaseIntentResponse = {
   can_purchase: boolean;
   product_id: string;
+  listing_id: string;
   sales_plan_id: string;
+  quantity: number;
+  subtotal_amount: string;
   price_snapshot: {
     price_cents: number;
+    price_amount: string;
     currency: string;
   };
   next: {

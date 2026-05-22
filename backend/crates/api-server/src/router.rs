@@ -17,7 +17,7 @@ use crate::{
         auth::{admin_auth_router, auth_router},
         authz::{admin_authz_router, me_authz_router},
         catalog::{
-            admin_catalog_router, public_catalog_router, purchase_intent_router,
+            admin_catalog_router, me_catalog_router, public_catalog_router, purchase_intent_router,
             seller_catalog_router,
         },
         chain::{admin_chain_router, buyer_chain_router, public_chain_router},
@@ -106,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", notification_router(state.clone()))
         .nest("/api/v1", order_payment_router(state.clone()))
         .nest("/api/v1/me", me_authz_router(state.clone()))
+        .nest("/api/v1/me", me_catalog_router(state.clone()))
         .nest("/api/v1/admin", admin_auth_router(state.clone()))
         .nest("/api/v1/admin", admin_authz_router(state.clone()))
         .nest("/api/v1/admin", admin_chain_router(state.clone()))

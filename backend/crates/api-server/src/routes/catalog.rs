@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    extractors::current_user::{AdminUser, BuyerUser, SellerUser},
+    extractors::current_user::{AdminUser, BuyerUser, OptionalAuthenticatedUser, SellerUser},
     routes::assets::require_permission,
     state::AppState,
 };
@@ -164,6 +164,20 @@ pub fn purchase_intent_router(state: AppState) -> Router<AppState> {
         .with_state(state)
 }
 
+pub fn me_catalog_router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/marketplace/favorites", get(list_me_marketplace_favorites))
+        .route(
+            "/marketplace/favorites/{product_id}",
+            post(add_me_marketplace_favorite).delete(remove_me_marketplace_favorite),
+        )
+        .route(
+            "/marketplace/recently-viewed",
+            get(list_me_marketplace_recently_viewed),
+        )
+        .with_state(state)
+}
+
 pub fn seller_catalog_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route(
@@ -247,9 +261,10 @@ pub async fn list_public_products(
 pub async fn get_public_product_detail(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    OptionalAuthenticatedUser(user): OptionalAuthenticatedUser,
 ) -> Result<Json<CatalogProductDetail>, ApiError> {
     let out = catalog_service(&state)?
-        .get_public_product_by_slug(&slug)
+        .get_public_product_by_slug(&slug, user.map(|u| u.user_id))
         .await
         .map_err(map_asset_error)?;
     Ok(Json(out))
@@ -319,6 +334,88 @@ pub async fn create_purchase_intent(
     .await?;
     let out = catalog_service(&state)?
         .create_purchase_intent(user.user_id, &slug, req)
+        .await
+        .map_err(map_asset_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(get, path = "/api/v1/me/marketplace/favorites", tag = "catalog-me", security(("bearerAuth"=[])), responses((status=200, body=[app_marketplace::CatalogFavoriteSummary])))]
+pub async fn list_me_marketplace_favorites(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+) -> Result<Json<Vec<app_marketplace::CatalogFavoriteSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "catalog:favorite_read",
+        ResourceKind::Catalog,
+        None,
+    )
+    .await?;
+    let out = catalog_service(&state)?
+        .list_me_favorites(user.user_id)
+        .await
+        .map_err(map_asset_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(post, path = "/api/v1/me/marketplace/favorites/{product_id}", tag = "catalog-me", security(("bearerAuth"=[])), params(("product_id"=Uuid, Path)), responses((status=200, body=app_marketplace::CatalogFavoriteSummary)))]
+pub async fn add_me_marketplace_favorite(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+    Path(product_id): Path<Uuid>,
+) -> Result<Json<app_marketplace::CatalogFavoriteSummary>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "catalog:favorite_write",
+        ResourceKind::Catalog,
+        Some(product_id),
+    )
+    .await?;
+    let out = catalog_service(&state)?
+        .add_me_favorite(user.user_id, product_id)
+        .await
+        .map_err(map_asset_error)?;
+    Ok(Json(out))
+}
+
+#[utoipa::path(delete, path = "/api/v1/me/marketplace/favorites/{product_id}", tag = "catalog-me", security(("bearerAuth"=[])), params(("product_id"=Uuid, Path)), responses((status=200)))]
+pub async fn remove_me_marketplace_favorite(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+    Path(product_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "catalog:favorite_write",
+        ResourceKind::Catalog,
+        Some(product_id),
+    )
+    .await?;
+    catalog_service(&state)?
+        .remove_me_favorite(user.user_id, product_id)
+        .await
+        .map_err(map_asset_error)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[utoipa::path(get, path = "/api/v1/me/marketplace/recently-viewed", tag = "catalog-me", security(("bearerAuth"=[])), responses((status=200, body=[app_marketplace::CatalogRecentlyViewedSummary])))]
+pub async fn list_me_marketplace_recently_viewed(
+    State(state): State<AppState>,
+    BuyerUser(user): BuyerUser,
+) -> Result<Json<Vec<app_marketplace::CatalogRecentlyViewedSummary>>, ApiError> {
+    require_permission(
+        &state,
+        &user,
+        "catalog:recently_viewed_read",
+        ResourceKind::Catalog,
+        None,
+    )
+    .await?;
+    let out = catalog_service(&state)?
+        .list_me_recently_viewed(user.user_id)
         .await
         .map_err(map_asset_error)?;
     Ok(Json(out))

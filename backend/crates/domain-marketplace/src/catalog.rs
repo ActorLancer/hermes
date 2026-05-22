@@ -231,10 +231,21 @@ pub struct CatalogPurchaseIntentResponse {
     pub product_id: Uuid,
     pub listing_id: Uuid,
     pub sales_plan_id: Uuid,
-    pub price_snapshot: String,
-    pub currency: String,
+    pub price_snapshot: CatalogPurchasePriceSnapshot,
+    pub next: CatalogPurchaseIntentNext,
     pub quantity: i32,
     pub subtotal_amount: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CatalogPurchasePriceSnapshot {
+    pub price_cents: i64,
+    pub price_amount: String,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CatalogPurchaseIntentNext {
     pub create_order_endpoint: String,
 }
 
@@ -292,6 +303,18 @@ pub struct CatalogHideProductRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CatalogRestoreProductRequest {
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CatalogFavoriteSummary {
+    pub product: CatalogProductCard,
+    pub favorited_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CatalogRecentlyViewedSummary {
+    pub product: CatalogProductCard,
+    pub viewed_at: OffsetDateTime,
 }
 
 pub fn normalize_catalog_slug(input: &str) -> String {

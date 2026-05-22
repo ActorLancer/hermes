@@ -5,16 +5,19 @@ use app_outbox::{NewOutboxEvent, OutboxWriter};
 use async_trait::async_trait;
 use domain_marketplace::{
     CatalogCategorySummary, CatalogCurationStatus, CatalogCurationSummary, CatalogFacetBucket,
-    CatalogFacets, CatalogHideProductRequest, CatalogIndexJobSummary, CatalogIndexJobType,
-    CatalogMarketplaceMetrics, CatalogProductCard, CatalogProductDetail, CatalogProductStatus,
-    CatalogPublicProfileUpsertRequest, CatalogPurchaseIntentRequest, CatalogPurchaseIntentResponse,
-    CatalogRestoreProductRequest, CatalogSearchResponse, CatalogSearchSort,
-    CatalogSellerPublicProfile, CatalogTagStatus, CatalogTagSummary, normalize_catalog_slug,
+    CatalogFacets, CatalogFavoriteSummary, CatalogHideProductRequest, CatalogIndexJobSummary,
+    CatalogIndexJobType, CatalogMarketplaceMetrics, CatalogProductCard, CatalogProductDetail,
+    CatalogProductStatus, CatalogPublicProfileUpsertRequest, CatalogPurchaseIntentNext,
+    CatalogPurchaseIntentRequest, CatalogPurchaseIntentResponse, CatalogPurchasePriceSnapshot,
+    CatalogRecentlyViewedSummary, CatalogRestoreProductRequest, CatalogSearchResponse,
+    CatalogSearchSort, CatalogSellerPublicProfile, CatalogTagStatus, CatalogTagSummary,
+    normalize_catalog_slug,
 };
 use infra_config::CatalogConfig;
 use infra_outbox_pg::PgOutboxRepository;
 use infra_redis::RedisState;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -156,6 +159,7 @@ impl CatalogService {
     pub async fn get_public_product_by_slug(
         &self,
         slug: &str,
+        viewer_user_id: Option<Uuid>,
     ) -> AppAssetResult<CatalogProductDetail> {
         let cache_key = catalog_product_detail_cache_key(&self.env, slug);
         if let Some(redis) = &self.redis
@@ -181,6 +185,9 @@ impl CatalogService {
                 )
                 .await;
         }
+        let _ = self
+            .record_public_detail_view(detail.product.id, viewer_user_id)
+            .await;
         Ok(detail)
     }
 
@@ -374,6 +381,7 @@ impl CatalogService {
         let profile = row_to_seller_public_profile(&row)?;
         append_catalog_event(
             &self.pool,
+            &self.env,
             &mut tx,
             "catalog.seller_profile.updated.v1",
             "catalog",
@@ -410,17 +418,141 @@ impl CatalogService {
         let amount = Decimal::from_str_exact(&plan.price_amount)
             .map_err(|_| AppAssetError::InvalidInput("invalid price_amount".to_string()))?;
         let subtotal = amount * Decimal::from(quantity);
+        let price_cents = decimal_amount_to_cents(amount)?;
         Ok(CatalogPurchaseIntentResponse {
             can_purchase: true,
             product_id: product.id,
             listing_id: plan.listing_id,
             sales_plan_id: plan.id,
-            price_snapshot: plan.price_amount,
-            currency: plan.currency,
+            price_snapshot: CatalogPurchasePriceSnapshot {
+                price_cents,
+                price_amount: plan.price_amount.clone(),
+                currency: plan.currency.clone(),
+            },
+            next: CatalogPurchaseIntentNext {
+                create_order_endpoint: "/api/v1/orders".to_string(),
+            },
             quantity,
             subtotal_amount: subtotal.round_dp(6).to_string(),
-            create_order_endpoint: "/api/v1/orders".to_string(),
         })
+    }
+
+    pub async fn list_me_favorites(
+        &self,
+        user_id: Uuid,
+    ) -> AppAssetResult<Vec<CatalogFavoriteSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name,
+                   f.created_at AS favorited_at
+            FROM catalog_favorites f
+            JOIN catalog_products cp ON cp.id = f.product_id
+            JOIN seller_public_profiles sp ON sp.seller_id = cp.seller_id
+            WHERE f.user_id = $1
+              AND cp.status = 'published'
+              AND cp.visibility = 'public'
+            ORDER BY f.created_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(CatalogFavoriteSummary {
+                    product: row_to_product_card(row)?,
+                    favorited_at: row.try_get("favorited_at").map_err(map_db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn add_me_favorite(
+        &self,
+        user_id: Uuid,
+        product_id: Uuid,
+    ) -> AppAssetResult<CatalogFavoriteSummary> {
+        let product_row = sqlx::query(
+            r#"
+            SELECT *
+            FROM catalog_products
+            WHERE id = $1
+              AND status = 'published'
+              AND visibility = 'public'
+            LIMIT 1
+            "#,
+        )
+        .bind(product_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_error)?
+        .ok_or(AppAssetError::NotFound)?;
+        let product = row_to_product_card(&product_row)?;
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO catalog_favorites (id, user_id, product_id, created_at, updated_at)
+            VALUES (gen_random_uuid(), $1, $2, NOW(), NOW())
+            ON CONFLICT (user_id, product_id) DO UPDATE
+            SET updated_at = NOW()
+            RETURNING created_at
+            "#,
+        )
+        .bind(user_id)
+        .bind(product_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+
+        Ok(CatalogFavoriteSummary {
+            product,
+            favorited_at: row.try_get("created_at").map_err(map_db_error)?,
+        })
+    }
+
+    pub async fn remove_me_favorite(&self, user_id: Uuid, product_id: Uuid) -> AppAssetResult<()> {
+        sqlx::query("DELETE FROM catalog_favorites WHERE user_id = $1 AND product_id = $2")
+            .bind(user_id)
+            .bind(product_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_error)?;
+        Ok(())
+    }
+
+    pub async fn list_me_recently_viewed(
+        &self,
+        user_id: Uuid,
+    ) -> AppAssetResult<Vec<CatalogRecentlyViewedSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT cp.*, sp.public_slug AS seller_public_slug, sp.display_name AS seller_display_name,
+                   rv.last_viewed_at
+            FROM catalog_recently_viewed rv
+            JOIN catalog_products cp ON cp.id = rv.product_id
+            JOIN seller_public_profiles sp ON sp.seller_id = cp.seller_id
+            WHERE rv.user_id = $1
+              AND cp.status = 'published'
+              AND cp.visibility = 'public'
+            ORDER BY rv.last_viewed_at DESC
+            LIMIT 100
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(CatalogRecentlyViewedSummary {
+                    product: row_to_product_card(row)?,
+                    viewed_at: row.try_get("last_viewed_at").map_err(map_db_error)?,
+                })
+            })
+            .collect()
     }
 
     pub async fn list_seller_products(
@@ -509,6 +641,7 @@ impl CatalogService {
         let product = row_to_product_card(&row)?;
         append_catalog_event(
             &self.pool,
+            &self.env,
             &mut tx,
             "catalog.product.unpublished.v1",
             "catalog",
@@ -546,6 +679,7 @@ impl CatalogService {
         let product = row_to_product_card(&row)?;
         append_catalog_event(
             &self.pool,
+            &self.env,
             &mut tx,
             "catalog.product.indexed.v1",
             "catalog",
@@ -2397,6 +2531,51 @@ impl CatalogService {
         })
     }
 
+    async fn record_public_detail_view(
+        &self,
+        product_id: Uuid,
+        viewer_user_id: Option<Uuid>,
+    ) -> AppAssetResult<()> {
+        if !self.config.enable_impressions {
+            return Ok(());
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO catalog_impressions (
+                id, product_id, user_id, anonymous_id, request_id, source, created_at, updated_at
+            ) VALUES (gen_random_uuid(), $1, $2, NULL, NULL, 'product_detail', NOW(), NOW())
+            "#,
+        )
+        .bind(product_id)
+        .bind(viewer_user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_db_error)?;
+
+        if let Some(user_id) = viewer_user_id {
+            sqlx::query(
+                r#"
+                INSERT INTO catalog_recently_viewed (
+                    id, user_id, product_id, first_viewed_at, last_viewed_at, view_count, created_at, updated_at
+                ) VALUES (
+                    gen_random_uuid(), $1, $2, NOW(), NOW(), 1, NOW(), NOW()
+                )
+                ON CONFLICT (user_id, product_id) DO UPDATE
+                SET last_viewed_at = NOW(),
+                    view_count = catalog_recently_viewed.view_count + 1,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(user_id)
+            .bind(product_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_db_error)?;
+        }
+        Ok(())
+    }
+
     async fn validate_purchase_intent(
         &self,
         product: &CatalogProductCard,
@@ -2429,6 +2608,16 @@ impl CatalogService {
             .await?;
         if !listing_status.listing_online() {
             return Err(AppAssetError::InvalidInput("listing offline".to_string()));
+        }
+        if !listing_status.asset_review_approved() {
+            return Err(AppAssetError::InvalidInput(
+                "asset not approved".to_string(),
+            ));
+        }
+        if !listing_status.asset_status_sellable() {
+            return Err(AppAssetError::InvalidInput(
+                "asset not sellable".to_string(),
+            ));
         }
         if !listing_status.asset_version_active() {
             return Err(AppAssetError::InvalidInput(
@@ -2717,6 +2906,10 @@ impl ListingContext {
             Some("approved") | Some("auto_approved")
         )
     }
+
+    fn asset_status_sellable(&self) -> bool {
+        matches!(self.asset_status.as_deref(), Some("approved"))
+    }
 }
 
 fn snapshot_reason_for_job(job: &CatalogIndexJobSummary, listing: &ListingContext) -> String {
@@ -2750,6 +2943,7 @@ fn map_db_error(_err: impl std::fmt::Display) -> AppAssetError {
 
 async fn append_catalog_event(
     pool: &PgPool,
+    env: &str,
     tx: &mut Transaction<'_, sqlx::Postgres>,
     event_type: &str,
     aggregate_type: &str,
@@ -2757,7 +2951,7 @@ async fn append_catalog_event(
     actor_user_id: Option<Uuid>,
     payload: Value,
 ) -> AppAssetResult<()> {
-    let subject = format!("hermes.dev.{event_type}");
+    let subject = format!("hermes.{env}.{event_type}");
     PgOutboxRepository::new(pool.clone())
         .append_in_tx(
             tx,
@@ -2790,6 +2984,7 @@ async fn append_catalog_outbox_event(
     let mut tx = pool.begin().await.map_err(|_| AppAssetError::Internal)?;
     append_catalog_event(
         pool,
+        env,
         &mut tx,
         event_type,
         aggregate_type,
@@ -2799,7 +2994,6 @@ async fn append_catalog_outbox_event(
     )
     .await?;
     tx.commit().await.map_err(|_| AppAssetError::Internal)?;
-    let _ = env;
     Ok(())
 }
 
@@ -3087,6 +3281,13 @@ fn row_to_sales_plan_summary(row: &PgRow) -> AppAssetResult<SalesPlanSummary> {
         created_at: row.try_get("created_at").map_err(map_db_error)?,
         updated_at: row.try_get("updated_at").map_err(map_db_error)?,
     })
+}
+
+fn decimal_amount_to_cents(amount: Decimal) -> AppAssetResult<i64> {
+    let cents = (amount * Decimal::from(100)).round_dp(0);
+    cents
+        .to_i64()
+        .ok_or_else(|| AppAssetError::InvalidInput("price amount out of range".to_string()))
 }
 
 async fn load_facets(

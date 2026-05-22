@@ -76,6 +76,13 @@ pass "search cache key created"
 
 step "warm seller cache"
 seller_resp="$("${CURL[@]}" "$API_BASE/api/v1/public/catalog/sellers/$seller_slug")"
+if ! echo "$seller_resp" | jq -e '.public_slug == "'"$seller_slug"'"' >/dev/null 2>&1; then
+  refreshed_detail="$("${CURL[@]}" "$API_BASE/api/v1/public/catalog/products/$detail_slug")"
+  seller_slug="$(echo "$refreshed_detail" | jq -r '.seller_profile.public_slug // .product.seller_public_slug // empty')"
+  [[ -n "$seller_slug" && "$seller_slug" != "null" ]] || fail "seller response mismatch"
+  seller_pattern="*:catalog:seller:${seller_slug}"
+  seller_resp="$("${CURL[@]}" "$API_BASE/api/v1/public/catalog/sellers/$seller_slug")"
+fi
 echo "$seller_resp" | jq -e '.public_slug == "'"$seller_slug"'"' >/dev/null || fail "seller response mismatch"
 seller_keys="$(redis-cli -u "$REDIS_URL" --scan --pattern "$seller_pattern" | sed '/^$/d' | wc -l | tr -d ' ')"
 [[ "$seller_keys" -ge 1 ]] || fail "seller cache key not created"

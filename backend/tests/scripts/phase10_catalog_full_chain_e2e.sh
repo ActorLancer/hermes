@@ -246,13 +246,33 @@ profile_put="$(request PUT /api/v1/seller/public-profile "$(jq -n --arg slug "ca
 assert_status "$(status_of "$profile_put")" 200 "seller public profile upsert"
 profile_get="$(request GET /api/v1/seller/public-profile "" "$SELLER_TOKEN")"
 assert_status "$(status_of "$profile_get")" 200 "seller public profile get"
+latest_seller_slug="$(body_of "$profile_get" | jq -r '.public_slug // empty')"
+if [[ -n "$latest_seller_slug" && "$latest_seller_slug" != "null" ]]; then
+  seller_slug="$latest_seller_slug"
+fi
 
 purchase_slug="$(body_of "$detail_resp" | jq -r '.product.public_slug // .public_slug // empty')"
 [[ -n "$purchase_slug" && "$purchase_slug" != "null" ]] || fail "purchase slug missing"
 purchase_intent_resp="$(request POST "/api/v1/catalog/products/${purchase_slug}/purchase-intents" "$(jq -n --arg spid "$sales_plan_id" '{sales_plan_id:$spid,quantity:1}')" "$BUYER_TOKEN")"
 assert_status "$(status_of "$purchase_intent_resp")" 200 "purchase intent"
 echo "$(body_of "$purchase_intent_resp")" | jq -e '.can_purchase == true' >/dev/null || fail "purchase intent not purchaseable"
-echo "$(body_of "$purchase_intent_resp")" | jq -e '(.price_snapshot.currency? // .currency? // "") == "CNY"' >/dev/null || fail "price snapshot currency mismatch"
+echo "$(body_of "$purchase_intent_resp")" | jq -e '.price_snapshot.currency == "CNY"' >/dev/null || fail "price snapshot currency mismatch"
+echo "$(body_of "$purchase_intent_resp")" | jq -e '.next.create_order_endpoint == "/api/v1/orders"' >/dev/null || fail "create order endpoint mismatch"
+
+buyer_detail_view_resp="$(request GET "/api/v1/public/catalog/products/${detail_slug}" "" "$BUYER_TOKEN")"
+assert_status "$(status_of "$buyer_detail_view_resp")" 200 "buyer detail view for recently-viewed"
+
+favorite_add_resp="$(request POST "/api/v1/me/marketplace/favorites/${catalog_product_id}" "" "$BUYER_TOKEN")"
+assert_status "$(status_of "$favorite_add_resp")" 200 "buyer add favorite"
+favorite_list_resp="$(request GET "/api/v1/me/marketplace/favorites" "" "$BUYER_TOKEN")"
+assert_status "$(status_of "$favorite_list_resp")" 200 "buyer list favorites"
+echo "$(body_of "$favorite_list_resp")" | jq -e 'map(select(.product.id == "'"$catalog_product_id"'")) | length >= 1' >/dev/null || fail "favorite list missing product"
+favorite_delete_resp="$(request DELETE "/api/v1/me/marketplace/favorites/${catalog_product_id}" "" "$BUYER_TOKEN")"
+assert_status "$(status_of "$favorite_delete_resp")" 200 "buyer remove favorite"
+
+recently_viewed_resp="$(request GET "/api/v1/me/marketplace/recently-viewed" "" "$BUYER_TOKEN")"
+assert_status "$(status_of "$recently_viewed_resp")" 200 "buyer recently viewed"
+echo "$(body_of "$recently_viewed_resp")" | jq -e 'map(select(.product.public_slug == "'"$detail_slug"'")) | length >= 1' >/dev/null || fail "recently viewed missing viewed product"
 
 order_resp="$(request POST /api/v1/orders "$(jq -n --arg lid "$listing_id" --arg spid "$sales_plan_id" --arg spvid "$sales_plan_version_id" '{listing_id:$lid,sales_plan_id:$spid,sales_plan_version_id:$spvid,quantity:1}')" "$BUYER_TOKEN" "Idempotency-Key: catalog-order-$(date +%s)")"
 assert_status "$(status_of "$order_resp")" 200 "create order"
