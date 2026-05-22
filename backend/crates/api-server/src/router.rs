@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seller_profile_returns_501() {
+    async fn legacy_me_seller_profile_route_returns_404() {
         let state = test_state().await;
         let user_id = Uuid::now_v7();
         seed_user(&state, user_id, "seller_test", "seller").await;
@@ -787,7 +787,7 @@ mod tests {
             )
             .await
             .expect("response should be returned");
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

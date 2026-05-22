@@ -11,14 +11,13 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    extractors::current_user::{AdminUser, AuthenticatedUser, SellerUser},
+    extractors::current_user::{AdminUser, AuthenticatedUser},
     state::AppState,
 };
 
 pub fn me_authz_router(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()
         .route("/permissions", get(me_permissions))
-        .route("/seller-profile", post(seller_profile))
         .with_state(state)
 }
 
@@ -332,35 +331,4 @@ pub async fn revoke_user_role(
         user_id,
         roles: roles.into_iter().map(|r| r.role_code.to_string()).collect(),
     }))
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct SellerProfileRequest {
-    pub reason: Option<String>,
-}
-
-// TODO(NOT IMPLEMENTED): 不属于 Phase 3.2 范围的设计要求
-// 卖家入驻/资料提交等功能需要完整实现这个接口
-#[utoipa::path(
-    post,
-    path = "/api/v1/me/seller-profile",
-    tag = "authz",
-    security(("bearerAuth" = [])),
-    summary = "Apply for seller role",
-    description = "Placeholder endpoint for seller profile submission. Returns 501 Not Implemented until seller onboarding is built.",
-    responses(
-        (status = 501, description = "Not implemented yet"),
-        (status = 401, description = "Authentication required")
-    )
-)]
-pub async fn seller_profile(
-    SellerUser(_user): SellerUser,
-) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
-    Ok((
-        axum::http::StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({
-            "message": "seller profile is not yet available",
-            "status": "not_implemented"
-        })),
-    ))
 }

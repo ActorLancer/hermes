@@ -2,8 +2,7 @@ use utoipa::OpenApi;
 
 use super::ApiDocProvider;
 use crate::routes::authz::{
-    AssignRoleRequest, MePermissionsResponse, PermissionResponse, RoleResponse,
-    SellerProfileRequest, UserRolesResponse,
+    AssignRoleRequest, MePermissionsResponse, PermissionResponse, RoleResponse, UserRolesResponse,
 };
 
 #[derive(OpenApi)]
@@ -15,7 +14,6 @@ use crate::routes::authz::{
         crate::routes::authz::get_user_roles,
         crate::routes::authz::assign_user_role,
         crate::routes::authz::revoke_user_role,
-        crate::routes::authz::seller_profile,
     ),
     components(
         schemas(
@@ -24,7 +22,6 @@ use crate::routes::authz::{
             PermissionResponse,
             UserRolesResponse,
             AssignRoleRequest,
-            SellerProfileRequest,
         )
     ),
     tags((name = "authz", description = "Authorization and permission management endpoints"))
